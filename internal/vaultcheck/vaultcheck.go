@@ -17,10 +17,13 @@ import (
 
 // Check returns why a module's New refuses the *api.Client client - whose address is address, and
 // whose configuration's HttpClient httpClient returns - and the KV engine's mountPath: the first of
-// Address, TLSVerification, Redirects (unless allowRedirects) and MountPath to refuse; "" when none
-// does.
+// Address, SRVLookup, TLSVerification, Redirects (unless allowRedirects) and MountPath to refuse; ""
+// when none does.
 func Check(address string, client any, httpClient func() *http.Client, allowRedirects bool, mountPath string) string {
 	reason := Address(address)
+	if reason == "" {
+		reason = SRVLookup(address, client)
+	}
 	if reason == "" {
 		reason = TLSVerification(httpClient())
 	}
@@ -50,6 +53,25 @@ func Address(address string) string {
 		return fmt.Sprintf("the Vault client's address '%s' must not hold credentials, a query or a fragment.", address)
 	}
 	return ""
+}
+
+// SRVLookup returns why the *api.Client client, whose address is address, is refused for choosing
+// the host its requests go to from DNS SRV records. With SRVLookup set (VAULT_SRV_LOOKUP) and no
+// port in its address, the client sends each request to the first target a _http._tcp SRV record
+// for the address's host names, keeping the scheme - and Go verifies the server's certificate
+// against that target, not the address. Whoever can answer the DNS query could then name a host of
+// their own, with a certificate of its own, and be sent the token. An address with a port is never
+// looked up, and is accepted, as is a client this can't read the setting from: one made by a version
+// of the client that has none.
+func SRVLookup(address string, client any) string {
+	u, err := url.Parse(address)
+	if err != nil || u.Port() != "" {
+		return ""
+	}
+	if field := configField(client, "SRVLookup"); field.Kind() != reflect.Bool || !field.Bool() {
+		return ""
+	}
+	return fmt.Sprintf("the Vault client looks its host up in DNS SRV records (SRVLookup, as VAULT_SRV_LOOKUP sets), which would send the Vault token to whatever host a DNS answer names for '%s'. Give the address its port, e.g. https://vault.example.com:8200, or turn SRV lookup off.", address)
 }
 
 // TLSVerification returns why a Vault client's HTTP client is refused for not verifying the server's
@@ -106,19 +128,25 @@ func Redirects(client any, httpClient func() *http.Client) string {
 // read. known is false when this version of the client keeps it elsewhere, which the modules treat
 // as following redirects.
 func DisablesRedirects(client any) (disables, known bool) {
-	c := reflect.ValueOf(client)
-	if c.Kind() != reflect.Pointer || c.IsNil() || c.Elem().Kind() != reflect.Struct {
-		return false, false
-	}
-	config := c.Elem().FieldByName("config")
-	if config.Kind() != reflect.Pointer || config.IsNil() || config.Elem().Kind() != reflect.Struct {
-		return false, false
-	}
-	field := config.Elem().FieldByName("DisableRedirects")
+	field := configField(client, "DisableRedirects")
 	if field.Kind() != reflect.Bool {
 		return false, false
 	}
 	return field.Bool(), true
+}
+
+// configField is the field name of the configuration the *api.Client client was made with, read by
+// reflection - read only - or the zero Value when this version of the client has no such field.
+func configField(client any, name string) reflect.Value {
+	c := reflect.ValueOf(client)
+	if c.Kind() != reflect.Pointer || c.IsNil() || c.Elem().Kind() != reflect.Struct {
+		return reflect.Value{}
+	}
+	config := c.Elem().FieldByName("config")
+	if config.Kind() != reflect.Pointer || config.IsNil() || config.Elem().Kind() != reflect.Struct {
+		return reflect.Value{}
+	}
+	return config.Elem().FieldByName(name)
 }
 
 // followsHTTPRedirects reports whether httpClient would follow a redirect from Vault to another host:

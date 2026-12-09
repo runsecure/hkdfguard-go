@@ -75,6 +75,11 @@ type Options struct {
 	// wherever the redirect points. Set it only when every address a redirect could lead to may see
 	// the token, such as an HA cluster whose standbys redirect to the active node rather than
 	// forward. Default false: no redirect is ever followed, and one is reported as an *Error.
+	//
+	// Even with it set, the redirect *api.Client follows is refused when it points to an address a
+	// request may never go to - anything but https, or http on a loopback address. Redirects the
+	// client's own HTTP client follows (a CheckRedirect that lets them through) are out of the
+	// wrapper's sight, and are not checked.
 	AllowRedirects bool
 }
 
@@ -149,7 +154,8 @@ var _ hkdfguard.KeyWrapper = (*KeyWrapper)(nil)
 // No call is made until the wrapper is used.
 //
 // It fails with ErrInvalidArgument when client is nil; its address isn't https (or http on a
-// loopback address or a Unix socket), or holds credentials, a query or a fragment; its HTTP client
+// loopback address or a Unix socket), or holds credentials, a query or a fragment; it looks its
+// host up in DNS SRV records (SRVLookup) and its address has no port; its HTTP client
 // follows redirects and Options.AllowRedirects isn't set; keyName isn't 1-MaxKeyNameLength ASCII
 // letters, digits, '-', '_' and '.' (and not "." or ".."); the mount path isn't one; or the
 // context is too long or not UTF-8.
@@ -175,6 +181,9 @@ func New(client *api.Client, keyName string, options Options) (*KeyWrapper, erro
 		return nil, invalidArgument("The context is %d bytes in UTF-8; at most %d are allowed.", len(options.Context), MaxContextLength)
 	}
 	if err := checkAddress(client.Address()); err != nil {
+		return nil, err
+	}
+	if err := checkSRVLookup(client); err != nil {
 		return nil, err
 	}
 	if reason := vaultcheck.TLSVerification(client.CloneConfig().HttpClient); reason != "" {
