@@ -2,7 +2,7 @@ module github.com/runsecure/hkdfguard-go/keywrapping/hashicorpvault
 
 go 1.27.1
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 replace (
 	github.com/runsecure/hkdfguard-go => ../..
@@ -13,12 +13,12 @@ require (
 	github.com/hashicorp/vault/api v1.23.0
 	github.com/runsecure/hkdfguard-go v0.9.1
 	github.com/runsecure/hkdfguard-go/securefile v0.9.1
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.8 // indirect
+	github.com/go-jose/go-jose/v4 v4.1.9 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
 	github.com/hashicorp/go-multierror v1.1.1 // indirect
@@ -31,7 +31,7 @@ require (
 	github.com/mitchellh/go-homedir v1.1.0 // indirect
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/ryanuber/go-glob v1.0.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 )
