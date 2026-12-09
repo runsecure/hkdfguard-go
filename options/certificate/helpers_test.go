@@ -322,6 +322,14 @@ func encryptedPKCS8PEM(t *testing.T, key crypto.Signer, password string, iterati
 // password, or by none when password is nil.
 func encodePFX(t *testing.T, key crypto.Signer, password *string, certificates ...*x509.Certificate) []byte {
 	t.Helper()
+	return encodePFXWithKeyBag(t, key, password, false, certificates...)
+}
+
+// encodePFXWithKeyBag is encodePFX, with the key left in a plain key bag when plainKey is set, even
+// under a password - as openssl pkcs12 -export -keypbe NONE writes it: the password then keys the
+// MAC and encrypts the certificates, and the key is plaintext.
+func encodePFXWithKeyBag(t *testing.T, key crypto.Signer, password *string, plainKey bool, certificates ...*x509.Certificate) []byte {
+	t.Helper()
 	bag := func(id asn1.ObjectIdentifier, value []byte) []byte {
 		return mustMarshal(t, struct {
 			ID    asn1.ObjectIdentifier
@@ -370,7 +378,10 @@ func encodePFX(t *testing.T, key crypto.Signer, password *string, certificates .
 			Content     asn1.RawValue
 		}{oidData, algorithm, asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, Bytes: ciphertext}}})
 		infos = append(infos, rawContentInfo{oidEncryptedData, explicit0(encrypted)})
-		if key != nil {
+		if key != nil && plainKey {
+			der, _ := x509.MarshalPKCS8PrivateKey(key)
+			infos = append(infos, data(sequenceOf([][]byte{bag(oidKeyBag, der)})))
+		} else if key != nil {
 			der, _ := x509.MarshalPKCS8PrivateKey(key)
 			keyAlgorithm, keyCiphertext := pbes2Encrypt(t, *password, 2048, der)
 			shrouded := mustMarshal(t, struct {
@@ -426,3 +437,24 @@ func encodePFX(t *testing.T, key crypto.Signer, password *string, certificates .
 }
 
 func ptr(s string) *string { return &s }
+
+// withoutMAC is a PKCS#12 file with its MacData removed: the file as anyone can write it, with no
+// password to key a MAC with.
+func withoutMAC(t *testing.T, pfx []byte) []byte {
+	t.Helper()
+	var parsed struct {
+		Version  int
+		AuthSafe asn1.RawValue
+		MacData  asn1.RawValue `asn1:"optional"`
+	}
+	if rest, err := asn1.Unmarshal(pfx, &parsed); err != nil || len(rest) != 0 {
+		t.Fatalf("not a PKCS#12 file: %v", err)
+	}
+	if len(parsed.MacData.FullBytes) == 0 {
+		t.Fatal("the PKCS#12 file has no MAC to remove")
+	}
+	return mustMarshal(t, struct {
+		Version  int
+		AuthSafe asn1.RawValue
+	}{parsed.Version, asn1.RawValue{FullBytes: parsed.AuthSafe.FullBytes}})
+}

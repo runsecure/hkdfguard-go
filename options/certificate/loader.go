@@ -275,7 +275,9 @@ func fromPKCS12(path string, password []byte, hasPassword bool) (*Certificate, e
 	if !hasPassword {
 		password = nil
 	}
-	contents, err := decodePKCS12(data, password)
+	// hasPassword, not the password's length: a file given a password must be protected by it, even
+	// an empty one.
+	contents, err := decodeProtectedPKCS12(data, password, hasPassword)
 	if err != nil {
 		return nil, err
 	}

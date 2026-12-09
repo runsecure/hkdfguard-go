@@ -6,8 +6,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -128,9 +130,20 @@ func (c *windowsCertificate) Close() error {
 	return err
 }
 
+// From wincrypt.h and winerror.h, defined here so they don't depend on which of them
+// golang.org/x/sys/windows names: the flag that has CryptAcquireCertificatePrivateKey compare the
+// key it finds with the certificate's public key, and the error it fails with when they differ.
+const (
+	cryptAcquireCompareKeyFlag               = 0x00000004
+	errBadPublicKey            syscall.Errno = 0x80090015 // NTE_BAD_PUBLIC_KEY
+)
+
 // PrivateKey acquires the certificate's private key as a CNG key handle, silently - a key that
 // would need a dialog to open fails instead. A key only a legacy CryptoAPI provider holds is
-// refused: re-import it into a CNG key storage provider.
+// refused: re-import it into a CNG key storage provider. So is a key that isn't the certificate's:
+// the certificate only names its key's provider and container, a property of the store entry that
+// can name another key, and every signature would then be made with a key the certificate doesn't
+// vouch for.
 func (c *windowsCertificate) PrivateKey() (privateKey, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -143,7 +156,10 @@ func (c *windowsCertificate) PrivateKey() (privateKey, error) {
 		callerFree bool
 	)
 	err := windows.CryptAcquireCertificatePrivateKey(c.context,
-		windows.CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG|windows.CRYPT_ACQUIRE_SILENT_FLAG, nil, &handle, &keySpec, &callerFree)
+		windows.CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG|windows.CRYPT_ACQUIRE_SILENT_FLAG|cryptAcquireCompareKeyFlag, nil, &handle, &keySpec, &callerFree)
+	if errors.Is(err, errBadPublicKey) {
+		return nil, fmt.Errorf("%w: the private key its store entry names isn't the certificate's: %w", ErrNoPrivateKey, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: its private key can't be opened through CNG: %w", ErrNoPrivateKey, err)
 	}

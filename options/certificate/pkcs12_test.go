@@ -337,3 +337,64 @@ func TestAnIterationCount_IsBounded(t *testing.T) {
 		t.Fatal("a file's total isn't bounded")
 	}
 }
+
+// A file given a password must be protected by it: without a MAC, whoever can write the file could
+// put a key and certificate of their own in it without knowing the password.
+func TestAPfxWithNoMAC_IsRefusedWhenItHasAPassword(t *testing.T) {
+	certificate := selfSigned(t, testKey(), testSubject, -10, 300)
+	for name, pfx := range map[string][]byte{
+		"a plain key":     withoutMAC(t, encodePFX(t, testKey(), nil, certificate)),
+		"a shrouded key":  withoutMAC(t, encodePFX(t, testKey(), ptr(testPassword), certificate)),
+		"no key":          withoutMAC(t, encodePFX(t, nil, nil, certificate)),
+		"an empty secret": withoutMAC(t, encodePFX(t, testKey(), nil, certificate)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			password := []byte(testPassword)
+			if name == "an empty secret" {
+				password = nil // a password secret that holds nothing is still a password
+			}
+			if _, err := decodeProtectedPKCS12(pfx, password, true); !errors.Is(err, ErrInvalidFile) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+
+	// Through the loader, with the password its secret holds.
+	path := writeFile(t, "tls.pfx", withoutMAC(t, encodePFX(t, testKey(), nil, certificate)))
+	loader := loaderFor(newFakePasswords(), platformWindows, nil)
+	if _, err := loader.Load(pfxOptions(path, "tls-password", false, true), ""); !errors.Is(err, ErrInvalidFile) {
+		t.Fatalf("through the loader: got %v", err)
+	}
+}
+
+// Without a password there is nothing to key a MAC with: such a file is read as before, for
+// AllowUnprotectedPrivateKey.
+func TestAPfxWithNoMAC_IsReadWhenItHasNoPassword(t *testing.T) {
+	certificate := selfSigned(t, testKey(), testSubject, -10, 300)
+	contents, err := decodePKCS12(withoutMAC(t, encodePFX(t, testKey(), nil, certificate)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(contents.certificates) != 1 || len(contents.keys) != 1 {
+		t.Fatalf("%d certificates, %d keys", len(contents.certificates), len(contents.keys))
+	}
+}
+
+// A password that only keys the MAC leaves the key plaintext on disk - what a plain PEM key given
+// a password is refused for.
+func TestAPfxWhoseKeyIsNotEncrypted_IsRefusedWhenItHasAPassword(t *testing.T) {
+	certificate := selfSigned(t, testKey(), testSubject, -10, 300)
+	pfx := encodePFXWithKeyBag(t, testKey(), ptr(testPassword), true, certificate)
+
+	if _, err := decodePKCS12(pfx, []byte(testPassword)); !errors.Is(err, ErrInvalidFile) {
+		t.Fatalf("got %v", err)
+	}
+	// The same file is well formed: only the protection is missing.
+	contents, err := decodeProtectedPKCS12(pfx, []byte(testPassword), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(contents.keys) != 1 {
+		t.Fatalf("%d keys", len(contents.keys))
+	}
+}

@@ -168,7 +168,9 @@ func concatenateOctetStrings(der []byte) ([]byte, error) {
 			return nil, errBadBER
 		}
 		length, lengthLen, err := berLength(der[1:])
-		if err != nil || 1+lengthLen+length > len(der) {
+		// Compared by subtraction: on a 32-bit int, 1+lengthLen+length can overflow. berLength has
+		// already checked that lengthLen fits in der[1:].
+		if err != nil || length > len(der)-1-lengthLen {
 			hkdfguard.Wipe(out)
 			return nil, errBadBER
 		}

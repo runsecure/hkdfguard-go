@@ -605,7 +605,9 @@ clock is `LoaderOptions.Now`.
   libraries take the password as a string, which can't be wiped: PBES2 (PBKDF2 with HMAC-SHA-1/2,
   AES-CBC or 3DES-CBC), PKCS#12's own 3DES, HMAC-SHA-1/2 integrity MACs, and BER as well as DER -
   what OpenSSL 3, .NET and Windows write. Legacy RC2/RC4 files (`openssl -legacy`), public-key
-  PKCS#12 contents and the PBMAC1 MAC are refused with `ErrUnsupported`. A file key is wiped on
+  PKCS#12 contents and the PBMAC1 MAC are refused with `ErrUnsupported`. A PKCS#12 file given a
+  password must be protected by it: one with no integrity MAC (`openssl pkcs12 -nomac`), or whose
+  key isn't encrypted (`-keypbe NONE`), is refused with `ErrInvalidFile`. A file key is wiped on
   `Close` as far as Go lets it be reached: `crypto/rsa` and `crypto/ecdsa` keep precomputed copies
   of their own until the garbage collector frees them.
 
