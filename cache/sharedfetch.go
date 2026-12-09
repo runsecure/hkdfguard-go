@@ -2,8 +2,13 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
+
+// errFetchPanicked is what the lookups waiting on a fetch that panicked are told: not that the name
+// is missing, which a Collection would answer from a later source.
+var errFetchPanicked = errors.New("cache: the fetch this lookup was waiting on panicked")
 
 // sharedFetches runs at most one fetch per key at a time: a lookup that misses while a fetch of the
 // same key is running waits for that fetch instead of starting another, so a burst of lookups for
@@ -56,15 +61,24 @@ func (s *sharedFetches) do(ctx context.Context, key string, run func(ctx context
 	}
 }
 
-// run makes fetch f, then releases every lookup waiting on it, whatever the outcome.
+// run makes fetch f, then releases every lookup waiting on it, whatever the outcome. If run panics,
+// the panic carries on to the lookup that started the fetch, and those waiting on it fail with
+// errFetchPanicked.
 func (s *sharedFetches) run(ctx context.Context, key string, f *fetch, run func(ctx context.Context) (bool, error)) (populated bool, err error) {
+	returned := false
 	defer func() {
-		f.populated, f.err = populated, err
-		f.cancelled = err != nil && ctx.Err() != nil
+		if returned {
+			f.populated, f.err = populated, err
+			f.cancelled = err != nil && ctx.Err() != nil
+		} else {
+			f.err = errFetchPanicked
+		}
 		s.mu.Lock()
 		delete(s.running, key)
 		s.mu.Unlock()
 		close(f.done)
 	}()
-	return run(ctx)
+	populated, err = run(ctx)
+	returned = true
+	return populated, err
 }

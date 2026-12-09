@@ -194,7 +194,7 @@ func (c *ResolvingProtectedCacheCollection) decrypt(ctx context.Context, name st
 func (c *ResolvingProtectedCacheCollection) MaxDecryptedLength(ctx context.Context, name string) (int, bool, error) {
 	key := storeKey(name)
 	for {
-		if maxLength, ok := c.resolved.maxDecryptedLength(key); ok {
+		if maxLength, ok := c.resolved.maxDecryptedLength(ctx, key); ok {
 			return maxLength, true, nil
 		}
 
@@ -408,13 +408,30 @@ func (s *resolvedStore) set(ctx context.Context, key string, plaintext []byte) e
 	return nil
 }
 
+// load returns the value stored under key, and false if there is none. One whose key the ring has
+// retired - a superseded ephemeral key whose retention ran out - can never be read again: it is
+// dropped and reported as not there, so the lookup resolves its template again, under the current
+// key.
+func (s *resolvedStore) load(ctx context.Context, key string) (*hkdfguard.KeyTrackingValue, bool) {
+	entry, ok := s.entries.Load(key)
+	if !ok {
+		return nil, false
+	}
+	value := entry.(*hkdfguard.KeyTrackingValue)
+	if _, held := s.ring.TryGet(ctx, value.KeyVersion); !held {
+		// Only this entry: one stored meanwhile stays.
+		s.entries.CompareAndDelete(key, entry)
+		return nil, false
+	}
+	return value, true
+}
+
 // decrypt decrypts the value stored under key into result, or returns 0 if there is none.
 func (s *resolvedStore) decrypt(ctx context.Context, key string, result []byte) (int, error) {
-	entry, ok := s.entries.Load(key)
+	value, ok := s.load(ctx, key)
 	if !ok {
 		return 0, nil
 	}
-	value := entry.(*hkdfguard.KeyTrackingValue)
 	aad, err := hkdfguard.CacheAAD(key)
 	if err != nil {
 		return 0, err
@@ -427,12 +444,12 @@ func (s *resolvedStore) decrypt(ctx context.Context, key string, result []byte) 
 }
 
 // maxDecryptedLength is the stored ciphertext's length - an upper bound on the plaintext's.
-func (s *resolvedStore) maxDecryptedLength(key string) (int, bool) {
-	entry, ok := s.entries.Load(key)
+func (s *resolvedStore) maxDecryptedLength(ctx context.Context, key string) (int, bool) {
+	value, ok := s.load(ctx, key)
 	if !ok {
 		return 0, false
 	}
-	return len(entry.(*hkdfguard.KeyTrackingValue).Value), true
+	return len(value.Value), true
 }
 
 func (s *resolvedStore) remove(key string) bool {
