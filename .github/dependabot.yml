@@ -1,0 +1,54 @@
+# Dependabot version updates. Pull requests are opened against develop, never main: main only
+# moves by merging develop, so a release is always something CI has already built there.
+#
+# GitHub reads this file from the default branch (main), so a change here takes effect only once
+# it has been merged to main.
+#
+# This repository's own modules require each other at the release version and are replaced by
+# their directories; those requirements are set by hand when a release is tagged (see "Continuous
+# integration and releases" in README.md), so Dependabot leaves them alone.
+
+version: 2
+updates:
+  - package-ecosystem: gomod
+    target-branch: develop
+    directories:
+      - /
+      - /cache/awssecretsmanager
+      - /cache/azurekeyvault
+      - /cache/filepersecret
+      - /cache/googlesecretmanager
+      - /cache/hashicorpvault
+      - /cache/jsonsecretsfile
+      - /cryptoprovider/aesgcm256
+      - /integration
+      - /integration/configurationresolver
+      - /keywrapping/awskms
+      - /keywrapping/azurekeyvault
+      - /keywrapping/googlekms
+      - /keywrapping/hashicorpvault
+      - /keywrapping/nativev1
+      - /options/certificate
+      - /pipeline
+      - /pipeline/awssecretsmanager
+      - /pipeline/azurekeyvault
+      - /pipeline/googlesecretmanager
+      - /pipeline/hashicorpvault
+      - /securefile
+      - /systemdcredentials
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "github.com/runsecure/hkdfguard-go"
+      - dependency-name: "github.com/runsecure/hkdfguard-go/*"
+    groups:
+      # One pull request for all the modules, rather than one per dependency per module.
+      go-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: github-actions
+    target-branch: develop
+    directory: /
+    schedule:
+      interval: weekly
