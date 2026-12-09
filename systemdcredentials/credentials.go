@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
 // CredentialsDirectoryVariable is the environment variable systemd names a service's credentials
@@ -15,6 +17,10 @@ const CredentialsDirectoryVariable = "CREDENTIALS_DIRECTORY"
 
 // MaxNameLength is the longest credential name.
 const MaxNameLength = 255
+
+// MaxEncryptedLength is the largest encrypted credential file Decrypt reads: room for MaxLength
+// bytes once encrypted and base64-encoded, with their header.
+const MaxEncryptedLength = 2 * MaxLength
 
 // Credentials encrypts and decrypts Linux credentials with systemd-creds, which binds each to this
 // machine's host key, its TPM, or both (Options.Key), and to its name: a credential renamed fails
@@ -25,6 +31,9 @@ type Credentials struct {
 	userScope      bool
 	timeout        time.Duration
 	runner         runner
+	// readEncrypted reads an encrypted credential file, refusing one from a location that isn't
+	// trusted; the tests read theirs from wherever they are.
+	readEncrypted func(ctx context.Context, path string) ([]byte, error)
 }
 
 // New returns Credentials that run systemd-creds as options say. It fails with
@@ -64,7 +73,11 @@ func newWithRunner(options Options, runner runner) (*Credentials, error) {
 	case timeout < 0:
 		return nil, fmt.Errorf("%w: the timeout must be positive, not %v", ErrInvalidArgument, options.Timeout)
 	}
-	return &Credentials{executablePath: path, key: key, userScope: options.UserScope, timeout: timeout, runner: runner}, nil
+	trust := options.Trust
+	return &Credentials{executablePath: path, key: key, userScope: options.UserScope, timeout: timeout, runner: runner,
+		readEncrypted: func(ctx context.Context, path string) ([]byte, error) {
+			return securefile.ReadTrustedFile(ctx, path, trust, MaxEncryptedLength)
+		}}, nil
 }
 
 // IsValidName reports whether name can be a credential's name: 1-MaxNameLength ASCII letters,
@@ -114,6 +127,12 @@ func (c *Credentials) Encrypt(ctx context.Context, name string, plaintext []byte
 // under another name fails, as does one encrypted on another machine. Close the Credential once
 // used, which wipes it.
 //
+// The file is read here, not by systemd-creds, and only from where no one but root and
+// Options.Trust could have written or replaced it (securefile.ReadTrustedFile, up to
+// MaxEncryptedLength bytes); what was read is handed to systemd-creds on its standard input, so
+// the file checked is the file decrypted. One that isn't there, or isn't trusted, fails with a
+// *securefile.KeyFileError (fs.ErrNotExist; securefile.ErrUntrusted) before systemd-creds runs.
+//
 // Decrypting a system credential directly needs what encrypting it used: root, for the host key,
 // and access to the TPM for a TPM-bound one. An unprivileged service reads it through
 // LoadCredentialEncrypted= instead (ReadLoadedCredential), or uses Options.UserScope credentials.
@@ -128,8 +147,12 @@ func (c *Credentials) Decrypt(ctx context.Context, name, inputPath string) (*Cre
 	if c.userScope {
 		arguments = append(arguments, "--user")
 	}
-	arguments = append(arguments, "decrypt", inputPath, "-")
-	return c.run(ctx, "decrypt", arguments, nil)
+	encrypted, err := c.readEncrypted(ctx, inputPath)
+	if err != nil {
+		return nil, err
+	}
+	arguments = append(arguments, "decrypt", "-", "-")
+	return c.run(ctx, "decrypt", arguments, encrypted)
 }
 
 func (c *Credentials) run(ctx context.Context, verb string, arguments []string, stdin []byte) (*Credential, error) {

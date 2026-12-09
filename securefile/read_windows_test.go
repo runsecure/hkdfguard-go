@@ -140,7 +140,36 @@ func TestWindowsKeyFile_RefusesAPathThroughAJunction(t *testing.T) {
 	system32(t, "cmd.exe", "/c", "mklink", "/J", junction, real)
 
 	_, err := readKeyFile(t, filepath.Join(junction, "v1.key"), trustCurrentUser(t))
-	requireKeyFileError(t, err, ErrUntrusted, "it opens", filepath.Join(real, "v1.key"))
+	// Refused as a link before anything is opened through it, so never by where it leads.
+	requireKeyFileError(t, err, ErrUntrusted, "'"+junction+"' is a symbolic link, junction or other reparse point")
+}
+
+func TestWindowsKeyFile_RefusesAFileThatIsASymbolicLink(t *testing.T) {
+	directory := windowsKeyDirectory(t)
+	target := filepath.Join(directory, "real.key")
+	writeKeyFile(t, target, wrapped())
+	link := filepath.Join(directory, "v1.key")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("this account may not create symbolic links: %v", err)
+	}
+
+	_, err := readKeyFile(t, link, trustCurrentUser(t))
+	requireKeyFileError(t, err, ErrUntrusted, "'"+link+"' is a symbolic link, junction or other reparse point")
+}
+
+// A link to another machine is refused as a link: the server it names is never looked up, which
+// would take seconds to fail and, for a real one, would sign this account in to it.
+func TestWindowsKeyFile_RefusesALinkToAnotherMachine_WithoutContactingIt(t *testing.T) {
+	directory := windowsKeyDirectory(t)
+	link := filepath.Join(directory, "remote")
+	if err := os.Symlink(`\\hkdfguard-no-such-server.invalid\share\keys`, link); err != nil {
+		t.Skipf("this account may not create symbolic links: %v", err)
+	}
+
+	for _, path := range []string{filepath.Join(link, "v1.key"), filepath.Join(link, "LONGNA~1", "v1.key")} {
+		_, err := readKeyFile(t, path, trustCurrentUser(t))
+		requireKeyFileError(t, err, ErrUntrusted, "'"+link+"' is a symbolic link, junction or other reparse point")
+	}
 }
 
 func TestWindowsKeyFile_ExpandsAShortName_AndChecksTheRealPath(t *testing.T) {

@@ -630,7 +630,10 @@ context is cancelled, is killed with its whole process group. `ReadLoadedCredent
 credential systemd decrypted for the service (`LoadCredentialEncrypted=`) from its in-memory
 credentials directory under /run. `systemdcredentials.Source` is a
 `hkdfguard.ProtectedReadOnlyCache` over both - loaded credentials first, then encrypted files - for
-`options/certificate`'s password, say:
+`options/certificate`'s password, say. `Decrypt` reads the encrypted file itself, through
+`securefile.ReadTrustedFile`, and passes it to `systemd-creds` on stdin: a file that anyone but root
+(or `Options.Trust`) could have replaced is refused (`securefile.ErrUntrusted`), since the
+encryption doesn't say who made it - anyone with access to the TPM can seal a TPM-only credential.
 
 ```go
 credentials, err := systemdcredentials.New(systemdcredentials.Options{})
@@ -644,7 +647,7 @@ A name is 1-255 ASCII letters, digits, `.`, `_` and `-`, not `.` or `..` and not
 key) or TPM access; an unprivileged service uses `LoadCredentialEncrypted=` or `--user` credentials
 (`Options.UserScope`, systemd 256+). The unit tests run a fake `systemd-creds`, and the process
 runner against the test binary itself, on any OS; the real `systemd-creds` round trip runs on Linux
-when `HKDFGUARD_TEST_SYSTEMD_CREDS` is 1. Depends on the root module only.
+when `HKDFGUARD_TEST_SYSTEMD_CREDS` is 1. Depends on the root module and `securefile`.
 
 ### `securefile` (separate module)
 
@@ -658,7 +661,9 @@ location checks to any other file - secret files, certificates - with only a cal
 limit, read at most one byte past whatever the file reports: the port of the .NET `TrustedFile`.
 
 - **Windows:** the file must be on a local fixed drive, reached through real folders (no symbolic
-  link, junction, mount point or substituted drive; 8.3 short names are expanded first), and it
+  link, junction, mount point or substituted drive; 8.3 short names are expanded first). Each
+  folder, and the file, is checked for being a link from the drive root down before anything is
+  opened through it, so a link to another machine is refused without contacting it. It
   and every folder above it must be owned by, and modifiable only by, SYSTEM, Administrators,
   TrustedInstaller or a trusted principal. Owner and DACL are read with `golang.org/x/sys/windows`
   (no cgo); the file's own through the handle it is read from, opened with read sharing only.
@@ -668,7 +673,11 @@ limit, read at most one byte past whatever the file reports: the port of the .NE
   `O_NOFOLLOW` and must still be a regular file. ACL write grants count too: on Linux every named
   user and group a group-writable item's POSIX access ACL lets write must be trusted; on macOS
   every user and group an allow entry of any item's extended ACL (`chmod +a`) lets write, delete,
-  rewrite the ACL or take ownership must be, so `everyone allow write` is refused.
+  rewrite the ACL or take ownership must be, so `everyone allow write` is refused. Each must also
+  be on a filesystem where that ownership is this machine's to enforce: a network filesystem (NFS,
+  SMB, 9p, Ceph and the like), a folder shared with a virtual machine's host, a macOS volume
+  mounted with ownership ignored, and a FUSE filesystem served by anyone but root or a trusted user
+  are refused.
 - **Everywhere, for a key file:** 1 to `hkdfguard.MaxWrappedKeyBytes` bytes, and not what looks
   like an unwrapped key (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its
   hex or base64). A trusted file is held only to its caller's limit, and may be empty.

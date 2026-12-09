@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io/fs"
+	"strconv"
 	"strings"
 )
 
@@ -49,6 +50,120 @@ type unixFileStatus struct {
 	// needs reading. On macOS it is an extended ACL (darwinACLWriters), which is independent of the
 	// mode bits and so is read whatever the mode.
 	aclWriters []aclWriter
+	// filesystem is what the item is stored on. The zero value is a local filesystem, where the
+	// owner and mode above are this machine's kernel's to enforce. It isn't read for a symbolic
+	// link, which is stored in a directory that was itself checked.
+	filesystem unixFilesystem
+}
+
+// unixFilesystemKind is how far a filesystem's owners and permissions can be relied on.
+type unixFilesystemKind int
+
+const (
+	// filesystemLocal: this machine's kernel stores and enforces every owner and mode.
+	filesystemLocal unixFilesystemKind = iota
+	// filesystemNetwork: another machine (a file server, or a virtual machine's host) holds the
+	// files, and decides who may write them whatever lstat reports here.
+	filesystemNetwork
+	// filesystemOwnersIgnored: a macOS volume mounted with ownership ignored, where whoever asks is
+	// treated as each file's owner.
+	filesystemOwnersIgnored
+	// filesystemUserSpace: a FUSE filesystem, where the process serving it makes up every owner,
+	// mode and file.
+	filesystemUserSpace
+)
+
+// unixFilesystem is the filesystem an item is on: statfs's answer, reduced to what the rules need.
+type unixFilesystem struct {
+	kind unixFilesystemKind
+	// name is its type, for messages ("nfs", "fuse", "exfat").
+	name string
+	// daemonUser is the user a user-space filesystem is served by, when daemonKnown: the mount's
+	// user_id on Linux, its f_owner on macOS.
+	daemonUser  uint32
+	daemonKnown bool
+}
+
+// linuxFuseMagic is FUSE_SUPER_MAGIC, statfs's f_type for every FUSE filesystem.
+const linuxFuseMagic = 0x65735546
+
+// linuxRemoteFilesystems are the statfs f_type values (linux/magic.h, and the out-of-tree drivers'
+// own) of filesystems whose files another machine holds: network filesystems, and the folders a
+// virtual machine shares with its host.
+var linuxRemoteFilesystems = map[uint32]string{
+	0x6969:     "nfs",
+	0x517b:     "smb",
+	0xff534d42: "cifs",
+	0xfe534d42: "smb2",
+	0x01021997: "9p",
+	0x00c36400: "ceph",
+	0x5346414f: "afs",
+	0x6b414653: "afs",
+	0x73757245: "coda",
+	0x564c:     "ncp",
+	0x0bd00bd0: "lustre",
+	0x47504653: "gpfs",
+	0x786f4256: "vboxsf",
+	0xbacbacbc: "vmhgfs",
+}
+
+// linuxFilesystem classifies a Linux filesystem by statfs's f_type. A FUSE filesystem's daemon is
+// still to be found (fuseMountUser); every type not listed is local.
+func linuxFilesystem(magic uint32) unixFilesystem {
+	if magic == linuxFuseMagic {
+		return unixFilesystem{kind: filesystemUserSpace, name: "fuse"}
+	}
+	if name, ok := linuxRemoteFilesystems[magic]; ok {
+		return unixFilesystem{kind: filesystemNetwork, name: name}
+	}
+	return unixFilesystem{}
+}
+
+// fuseMountUser finds, in the text of /proc/self/mountinfo, the user serving the FUSE filesystem
+// whose device number is major:minor - its user_id mount option, as this process's user namespace
+// sees it (so the root of a rootless container is 0 inside it). ok is false when no FUSE mount has
+// that device number, or it names no user.
+func fuseMountUser(mountinfo string, major, minor uint32) (user uint32, ok bool) {
+	device := fmt.Sprintf("%d:%d", major, minor)
+	for line := range strings.SplitSeq(mountinfo, "\n") {
+		// "36 35 0:42 / /mnt rw,nosuid shared:1 - fuse.sshfs host:/ rw,user_id=1000,group_id=1000"
+		before, after, found := strings.Cut(line, " - ")
+		if !found {
+			continue
+		}
+		mount, superblock := strings.Fields(before), strings.Fields(after)
+		if len(mount) < 3 || mount[2] != device || len(superblock) < 3 || !strings.HasPrefix(superblock[0], "fuse") {
+			continue
+		}
+		for option := range strings.SplitSeq(superblock[2], ",") {
+			if value, isUser := strings.CutPrefix(option, "user_id="); isUser {
+				id, err := strconv.ParseUint(value, 10, 32)
+				return uint32(id), err == nil
+			}
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+// macOS statfs f_flags (sys/mount.h).
+const (
+	darwinMountLocal           = 0x0000_1000 // MNT_LOCAL: stored on this machine
+	darwinMountIgnoreOwnership = 0x0020_0000 // MNT_IGNORE_OWNERSHIP (MNT_UNKNOWNPERMISSIONS)
+)
+
+// darwinFilesystem classifies a macOS filesystem by statfs's f_flags, f_fstypename and f_owner (the
+// user who mounted it).
+func darwinFilesystem(flags uint32, typeName string, owner uint32) unixFilesystem {
+	switch {
+	case flags&darwinMountLocal == 0:
+		return unixFilesystem{kind: filesystemNetwork, name: typeName}
+	case flags&darwinMountIgnoreOwnership != 0:
+		return unixFilesystem{kind: filesystemOwnersIgnored, name: typeName}
+	case strings.Contains(strings.ToLower(typeName), "fuse"):
+		return unixFilesystem{kind: filesystemUserSpace, name: typeName, daemonUser: owner, daemonKnown: true}
+	}
+	return unixFilesystem{}
 }
 
 // aclWriter is a user or group an ACL entry lets write: a named entry of a POSIX access ACL
@@ -117,7 +232,9 @@ type unixReadLinkFunc func(path string) (target string, ok bool, err error)
 // then the ACL's mask, so a write grant there would otherwise go unseen). On macOS, any of them may
 // carry an extended ACL (chmod +a) only if every user and group an allow entry lets write is
 // trusted too: "everyone" is gid 12, so "everyone allow write" is refused unless that group is
-// listed. A symbolic link is followed only if a trusted user owns it, and its target is then checked in turn - so macOS's root-owned /etc to private/etc
+// listed. Each must also be on a filesystem whose owners and modes mean what they say here: not a
+// network filesystem or a folder shared with a virtual machine's host, not a macOS volume mounted
+// with ownership ignored, and not a FUSE filesystem unless root or a trusted user serves it. A symbolic link is followed only if a trusted user owns it, and its target is then checked in turn - so macOS's root-owned /etc to private/etc
 // works, and a link anyone else made doesn't. Nothing under /tmp, /var/tmp or another
 // world-writable directory passes, sticky or not.
 //
@@ -218,6 +335,24 @@ func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, r
 }
 
 func requireTrusted(candidate string, status unixFileStatus, trust KeyFileTrust, path string) error {
+	// First: on these, the owner and mode checked below aren't what decides who can write.
+	switch filesystem := status.filesystem; filesystem.kind {
+	case filesystemNetwork:
+		return untrustedUnix(path, "'%s' is on a network or host-shared filesystem (%s), where another machine decides who may write a file, "+
+			"whatever owner and mode it shows here", candidate, filesystem.name)
+	case filesystemOwnersIgnored:
+		return untrustedUnix(path, "'%s' is on a volume mounted with ownership ignored (%s), where every user is treated as a file's owner",
+			candidate, filesystem.name)
+	case filesystemUserSpace:
+		if !filesystem.daemonKnown {
+			return untrustedUnix(path, "'%s' is on a user-space filesystem (%s), and the user serving it - who decides what every file on it holds - "+
+				"could not be found", candidate, filesystem.name)
+		}
+		if !trust.isTrustedUser(filesystem.daemonUser) {
+			return untrustedUnix(path, "'%s' is on a user-space filesystem (%s) served by uid %d, not root or a trusted user, "+
+				"and whoever serves it decides what every file on it holds", candidate, filesystem.name, filesystem.daemonUser)
+		}
+	}
 	if !trust.isTrustedUser(status.ownerID) {
 		return untrustedUnix(path, "'%s' is owned by uid %d, not root or a trusted user", candidate, status.ownerID)
 	}
