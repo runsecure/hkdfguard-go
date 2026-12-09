@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -23,9 +24,10 @@ const (
 )
 
 // openOnPlatform wires the windowsrules.go rules to real files through Win32, then hands consume a
-// read function over the open file and the full path to name in its messages; exercised by the
+// read function over the open file, the full path to name in its messages, and when the open file
+// was last written (from its handle, so it is this file's and no other's); exercised by the
 // Windows-only real-file tests. noun is what the messages call the file ("key file").
-func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(read readFunc, name string) error) error {
+func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(read readFunc, name string, modified time.Time) error) error {
 	trusted, err := trustedPrincipals(trust, canonicalSID, accountName)
 	if err != nil {
 		return err
@@ -94,13 +96,18 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 		}
 	}
 
+	var information windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(file, &information); err != nil {
+		return readFailure(full, noun, err)
+	}
+
 	return consume(func(buffer []byte) (int, error) {
 		var read uint32
 		if err := windows.ReadFile(file, buffer, &read, nil); err != nil {
 			return 0, readFailure(full, noun, err)
 		}
 		return int(read), nil
-	}, full)
+	}, full, time.Unix(0, information.LastWriteTime.Nanoseconds()))
 }
 
 // verifyNoLinkOnPath refuses a path on which a folder, or the file itself, is a symbolic link,

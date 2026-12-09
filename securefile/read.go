@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // keyFileNoun and trustedFileNoun are what the platform reads call the file in their messages.
@@ -44,19 +45,33 @@ type readFunc func([]byte) (int, error)
 // be trusted, ErrInvalidTrust; a platform other than Windows, Linux or Apple silicon macOS,
 // ErrUnsupportedPlatform.
 func ReadTrustedKeyFile(ctx context.Context, path string, trust KeyFileTrust) ([]byte, error) {
+	contents, _, err := ReadTrustedKeyFileWithModTime(ctx, path, trust)
+	return contents, err
+}
+
+// ReadTrustedKeyFileWithModTime is ReadTrustedKeyFile, also returning when the key file was last
+// modified - its age, for a limit on how long one key file encrypts. The time is taken from the
+// open file the contents were read from, after it passed every check, never by looking the path
+// up again: it can only be the time of the file that was read.
+//
+// Only an account trusted to write the key file can set that time, but any of them can: it is as
+// trustworthy as the file, and no more.
+func ReadTrustedKeyFileWithModTime(ctx context.Context, path string, trust KeyFileTrust) ([]byte, time.Time, error) {
 	if err := checkReadable(ctx, path, keyFileNoun); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	var contents []byte
-	err := openOnPlatform(path, trust, keyFileNoun, func(read readFunc, name string) error {
+	var modified time.Time
+	err := openOnPlatform(path, trust, keyFileNoun, func(read readFunc, name string, fileModified time.Time) error {
 		var err error
 		contents, err = readContents(read, name)
+		modified = fileModified
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
-	return contents, nil
+	return contents, modified, nil
 }
 
 // checkReadable refuses, before anything is examined, a read whose context has ended, an empty

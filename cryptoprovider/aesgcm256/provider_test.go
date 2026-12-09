@@ -595,3 +595,68 @@ func TestClose_WhileTheKeyWrapperHangs_ReturnsWithoutWaitingForIt(t *testing.T) 
 		t.Errorf("Encrypt after Close: %v", err)
 	}
 }
+
+func TestRefresh_WhenTheKeyWrapperRevealsADifferentKey_NeverUsesIt_AndCountsAFailedRefresh(t *testing.T) {
+	logger, logs := newCapturingLogger()
+	key := randomKey(t)
+	wrapper := &fakeKeyWrapper{fixedKey: bytes.Clone(key)}
+	p, r := newTestProvider(t, wrapper, hkdfguard.FailClosedAfter(2), WithLogger(logger))
+	ciphertext := mustEncrypt(t, p, []byte("under the first key"), nil)
+
+	wrapper.revealADifferentKey()
+	r.tick(t) // failure 1: the key in use is still the one New revealed
+
+	if got := mustDecrypt(t, p, ciphertext, nil); string(got) != "under the first key" {
+		t.Errorf("decrypted %q after a refresh revealed another key", got)
+	}
+	failures := logs.withEventID(3)
+	if len(failures) != 1 {
+		t.Fatalf("refresh failures logged: %d, want 1", len(failures))
+	}
+
+	r.tick(t) // failure 2: fails closed like any other refresh failure
+	if !p.KeyAccessSuspended() {
+		t.Fatal("not suspended after two refreshes revealed another key")
+	}
+
+	// The key wrapper reveals the original key again: service resumes under it.
+	wrapper.revealKey(key)
+	r.tick(t)
+	if p.KeyAccessSuspended() {
+		t.Fatal("still suspended after the original key was revealed again")
+	}
+	if got := mustDecrypt(t, p, ciphertext, nil); string(got) != "under the first key" {
+		t.Errorf("decrypted %q", got)
+	}
+}
+
+func TestRefresh_AHungKeyWrapperThatHonorsItsContext_IsCancelledAtTheDeadline_SoTheNextRefreshStartsAfresh(t *testing.T) {
+	wrapper := &fakeKeyWrapper{fixedKey: randomKey(t), honorContext: true}
+	p, r := newTestProvider(t, wrapper, hkdfguard.FailClosedAfter(100), withRefreshTimeout(50*time.Millisecond))
+	ciphertext := mustEncrypt(t, p, []byte("survives"), nil)
+	release := make(chan struct{}) // never closed: only the deadline ends a hung call
+	wrapper.hangUntil(release)
+	callsBefore, _ := wrapper.calls()
+
+	// Each refresh hangs, is cancelled at its deadline and returns - so later ticks make new calls
+	// rather than waiting on the first for ever.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.tick(t)
+		if calls, _ := wrapper.calls(); calls >= callsBefore+3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			calls, _ := wrapper.calls()
+			t.Fatalf("%d unwrap calls: a cancelled reveal still blocks later refreshes", calls-callsBefore)
+		}
+	}
+
+	// The key wrapper recovers and the very next refresh succeeds.
+	wrapper.hangUntil(nil)
+	for p.consecutiveFailuresForTest(r, t) != 0 && time.Now().Before(deadline) {
+	}
+	if got := mustDecrypt(t, p, ciphertext, nil); string(got) != "survives" {
+		t.Errorf("decrypted %q", got)
+	}
+}

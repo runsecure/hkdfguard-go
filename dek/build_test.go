@@ -405,3 +405,54 @@ func TestBuild_PutsNoAgeLimitOnEphemeralKeys(t *testing.T) {
 		t.Error("an ephemeral key has a deadline")
 	}
 }
+
+// modTimeReportingWrapper is a KeyWrapper that also reports each key file's modification time
+// from the file it read (hkdfguard.KeyFileModTimeReader).
+type modTimeReportingWrapper struct {
+	nopKeyWrapper
+	contents   []byte
+	modified   time.Time
+	plainReads int
+}
+
+func (w *modTimeReportingWrapper) ReadKeyFile(context.Context, string) ([]byte, error) {
+	w.plainReads++
+	return w.contents, nil
+}
+
+func (w *modTimeReportingWrapper) ReadKeyFileWithModTime(context.Context, string) ([]byte, time.Time, error) {
+	return w.contents, w.modified, nil
+}
+
+func TestBuild_TakesAKeyFilesAgeFromTheKeyWrappersOwnRead_WhenItReportsOne(t *testing.T) {
+	// The file on disk was written just now; the wrapper says the file it read is 400 days old.
+	// The wrapper's answer is about the bytes Build uses, so it is the one believed.
+	path := writeKeyFile(t, []byte("on disk"))
+	reported := time.Now().Add(-400 * day).Truncate(time.Second)
+	wrapper := &modTimeReportingWrapper{contents: []byte("wrapped"), modified: reported}
+	config := baseConfig(&recordingFactory{t: t})
+	config.KeyWrapper = wrapper
+	config.KeyFiles = map[int]string{1: path}
+
+	deadline, ok := keyAt(t, mustBuild(t, config), 1).Deadline()
+
+	if !ok || !deadline.RefuseAt.Equal(reported.Add(365*day)) {
+		t.Errorf("refuses at %v (%v), want %v", deadline.RefuseAt, ok, reported.Add(365*day))
+	}
+	if wrapper.plainReads != 0 {
+		t.Errorf("the key file was also read %d times without its modification time", wrapper.plainReads)
+	}
+}
+
+func TestBuild_WithAKeyWrapperThatReportsTheAge_NeverLooksThePathUpItself(t *testing.T) {
+	wrapper := &modTimeReportingWrapper{contents: []byte("wrapped"), modified: time.Now()}
+	config := baseConfig(&recordingFactory{t: t})
+	config.KeyWrapper = wrapper
+	config.KeyFiles = map[int]string{1: filepath.Join(t.TempDir(), "only-the-wrapper-can-see-this.key")}
+
+	ring, err := Build(bg, config)
+	if err != nil {
+		t.Fatalf("Build looked the path up itself: %v", err)
+	}
+	_ = ring.Close()
+}

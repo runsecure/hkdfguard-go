@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/runsecure/hkdfguard-go"
 	"golang.org/x/sys/windows"
@@ -252,4 +253,29 @@ func shortPath(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return windows.UTF16ToString(buffer[:length])
+}
+
+func TestWindowsKeyFile_ReportsTheModificationTimeOfTheFileItRead(t *testing.T) {
+	key := wrapped()
+	path := filepath.Join(windowsKeyDirectory(t), "v1.key")
+	writeKeyFile(t, path, key)
+	written := time.Now().Add(-400 * 24 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(path, written, written); err != nil {
+		t.Fatal(err)
+	}
+
+	got, modified, err := ReadTrustedKeyFileWithModTime(t.Context(), path, trustCurrentUser(t))
+
+	if err != nil || !bytes.Equal(got, key) {
+		t.Fatalf("read %x, %v; want the key", got, err)
+	}
+	if !modified.Equal(written) {
+		t.Errorf("modified %v, want %v", modified, written)
+	}
+
+	_, modified, err = ReadTrustedKeyFileWithModTime(t.Context(), path, AdministratorsOnly())
+	requireKeyFileError(t, err, ErrUntrusted)
+	if !modified.IsZero() {
+		t.Errorf("modified %v for a file that was refused", modified)
+	}
 }

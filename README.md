@@ -128,6 +128,9 @@ re-revealed in the background, fail-closed refresh policy, per-key encryption bu
 `PipelineDataProtector`. Ciphertext is byte-compatible with the .NET port. Failures callers act on
 use the cipher-neutral errors in `hkdfguard` (`ErrAuthenticationFailed`, `ErrKeyAccessSuspended`,
 `ErrEncryptionLimitReached`, `ErrClosed`), so another cipher module can replace it unchanged.
+Each background refresh has one refresh interval to finish: its context ends then, so a network
+KMS call that hangs is cancelled and the next refresh starts afresh. A refresh that reveals a
+different key than the provider started with is never used and counts as a failed refresh.
 
 #### Encryption budget
 

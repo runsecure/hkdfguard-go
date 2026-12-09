@@ -82,10 +82,14 @@ func newRegistryKey() []byte {
 // budgetFor returns the budget for key, shared by every provider in this process that reveals the
 // same DEK - two KeyRings built from one key file draw on one count, not two.
 func budgetFor(key []byte) *encryptionBudget {
+	budget, _ := budgetsByKey.LoadOrStore(string(keyID(key)), defaultBudget())
+	return budget.(*encryptionBudget)
+}
+
+// keyID identifies key within this process: its HMAC under registryKey. Two keys are the same
+// exactly when their ids are, and an id says nothing about the key outside this process.
+func keyID(key []byte) []byte {
 	mac := hmac.New(sha256.New, registryKey)
 	mac.Write(key)
-	id := string(mac.Sum(nil))
-
-	budget, _ := budgetsByKey.LoadOrStore(id, defaultBudget())
-	return budget.(*encryptionBudget)
+	return mac.Sum(nil)
 }

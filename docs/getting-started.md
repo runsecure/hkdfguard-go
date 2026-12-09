@@ -376,7 +376,8 @@ after it was last written (`KeyFileMaxAgeDays` in `dek.Config` or in `appsetting
 anywhere from 1 to 3650). A warning is logged at 90% of that age. After it, encrypting fails with
 `hkdfguard.ErrEncryptionLimitReached`, and values under that key file still decrypt. The age is the
 file's modification time, so copy key files with their timestamps kept (`cp -p`, `rsync -t`). A
-plain copy resets the clock.
+plain copy resets the clock. The network KMS key wrappers take that time from the file they
+read; with the native key wrapper the path is looked up again after the read.
 
 > This step makes the key file the key your program encrypts with, so you can watch a value survive
 > a restart. In an application, key files hold what your deployment pipeline encrypted, and are

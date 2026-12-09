@@ -2,6 +2,7 @@ package aesgcm256
 
 import (
 	"context"
+	"crypto/hmac"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,7 +31,9 @@ var ErrInvalidExpiry = errors.New("aesgcm256: invalid expiry")
 // finished.
 //
 // A refresh re-reveals the same DEK, so it is a periodic check that the KEK is still accessible,
-// not a bound on how long the DEK exists in memory. What happens when that check fails is the
+// not a bound on how long the DEK exists in memory. A refresh that reveals a different key than
+// New did is a failed refresh: the key in use never changes under a provider. What happens when
+// that check fails is the
 // hkdfguard.RefreshFailurePolicy: failing closed (the default) zeroes the key after that many
 // consecutive failures and suspends Encrypt/Decrypt - they fail with
 // hkdfguard.ErrKeyAccessSuspended - until a later refresh succeeds; failing open keeps the last
@@ -44,6 +47,7 @@ type Provider struct {
 	policy  hkdfguard.RefreshFailurePolicy
 	logger  *slog.Logger
 	budget  *encryptionBudget
+	keyID   []byte // of the key New revealed; every refresh must reveal the same one
 
 	current atomic.Pointer[session] // nil while suspended or after Close
 	swapMu  sync.Mutex              // serializes swapping current with Close
@@ -142,6 +146,7 @@ func New(ctx context.Context, wrapper hkdfguard.KeyWrapper, wrapped []byte, expi
 		policy:         policy,
 		logger:         o.logger,
 		budget:         first.budget,
+		keyID:          first.id,
 		cancel:         cancel,
 		done:           make(chan struct{}),
 		afterRefresh:   o.afterRefresh,
@@ -178,11 +183,13 @@ func reveal(ctx context.Context, wrapper hkdfguard.KeyWrapper, wrapped []byte, b
 	if budget == nil {
 		budget = budgetFor(key)
 	}
+	id := keyID(key)
 	s, err := newSession(key, budget, logger)
 	if err != nil {
 		hkdfguard.Wipe(key)
 		return nil, err
 	}
+	s.id = id
 	return s, nil
 }
 
@@ -276,6 +283,10 @@ func (p *Provider) refreshLoop(ctx context.Context, ticks <-chan time.Time, tick
 // time, or had still not returned from an earlier one.
 var errRefreshTimedOut = errors.New("aesgcm256: the key wrapper did not reveal the key in time")
 
+// errRefreshKeyChanged is the failure recorded for a refresh whose key wrapper revealed a
+// different key from the same wrapped payload than it did when the provider was created.
+var errRefreshKeyChanged = errors.New("aesgcm256: the key wrapper revealed a different key than it did when this provider was created; it is not used")
+
 type revealResult struct {
 	session *session
 	err     error
@@ -284,9 +295,11 @@ type revealResult struct {
 // refreshOnce re-reveals the key, waiting at most one refresh interval for the key wrapper. A
 // wrapper that hangs rather than failing (a busy TPM resource manager, a keychain prompt nobody
 // can answer, a KMS endpoint that never replies) must still count towards the refresh-failure
-// policy, or a revoked KEK would never suspend key access. A reveal that misses its deadline is
-// abandoned, not cancelled - a native call can't be - and until it returns no new one starts, so
-// a stuck wrapper never accumulates calls; each tick in the meantime is a failed refresh.
+// policy, or a revoked KEK would never suspend key access. The reveal's context ends at the same
+// deadline, so a wrapper that honors it - a network KMS client - gives up there and the next tick
+// starts afresh. One that can't - a native call - is abandoned, and until it returns no new one
+// starts, so a stuck wrapper never accumulates calls; each tick in the meantime is a failed
+// refresh.
 func (p *Provider) refreshOnce(ctx context.Context) {
 	ctx, span := diagnostics.CryptoProviderAESGCM256.Start(ctx, diagnostics.SpanCryptoProviderAESGCM256BackgroundRefresh)
 	defer span.End()
@@ -307,10 +320,12 @@ func (p *Provider) refreshOnce(ctx context.Context) {
 	results := make(chan revealResult) // unbuffered: a result is delivered only to a waiting refresh
 	giveUp := make(chan struct{})
 	finished := make(chan struct{})
+	revealCtx, cancelReveal := context.WithTimeout(ctx, p.refreshTimeout)
+	defer cancelReveal()
 	go func() {
 		defer close(finished)
 		defer hkdfguard.Wipe(wrapped)
-		s, err := reveal(ctx, p.wrapper, wrapped, p.budget, p.logger)
+		s, err := reveal(revealCtx, p.wrapper, wrapped, p.budget, p.logger)
 		select {
 		case results <- revealResult{s, err}:
 		case <-giveUp:
@@ -342,7 +357,20 @@ func (p *Provider) refreshOnce(ctx context.Context) {
 			// Shutdown: Close cancelled us; whatever the in-flight refresh failed with is moot.
 			return
 		}
+		if errors.Is(revealCtx.Err(), context.DeadlineExceeded) {
+			// The wrapper gave up at the deadline, just before this stopped waiting for it.
+			p.refreshFailed(ctx, span, fmt.Errorf("%w: no answer within %v (%v)", errRefreshTimedOut, p.refreshTimeout, result.err))
+			return
+		}
 		p.refreshFailed(ctx, span, result.err)
+		return
+	}
+
+	// The same payload must reveal the same key. A different one - a wrapper or KMS that has been
+	// replaced or is misbehaving - is zeroed and never used, and counts as a failed refresh.
+	if !hmac.Equal(result.session.id, p.keyID) {
+		result.session.close()
+		p.refreshFailed(ctx, span, errRefreshKeyChanged)
 		return
 	}
 
