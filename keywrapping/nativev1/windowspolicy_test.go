@@ -244,7 +244,10 @@ func TestWinAModuleMappedFromAnyOtherFile_IsRefused(t *testing.T) {
 }
 
 func TestWinTheMinimumVersionOrLater_IsAccepted_WhateverTheRevision(t *testing.T) {
-	for _, version := range [][3]uint16{{0, 9, 0}, {0, 9, 1}, {0, 10, 0}, {1, 0, 0}} {
+	if winMinimumLibraryVersion != [3]uint16{0, 9, 2} {
+		t.Fatalf("minimum is %v, want 0.9.2", winMinimumLibraryVersion)
+	}
+	for _, version := range [][3]uint16{{0, 9, 2}, {0, 9, 3}, {0, 10, 0}, {1, 0, 0}} {
 		if err := winRequireMinimumVersion("test", version, true); err != nil {
 			t.Errorf("%v: %v", version, err)
 		}
@@ -252,8 +255,8 @@ func TestWinTheMinimumVersionOrLater_IsAccepted_WhateverTheRevision(t *testing.T
 }
 
 func TestWinAnOlderVersion_OrNoVersionResource_IsRefused(t *testing.T) {
-	for _, version := range [][3]uint16{{0, 8, 9}, {0, 0, 0}, {0, 8, 65535}} {
-		requireUntrusted(t, winRequireMinimumVersion("test", version, true), "older than the minimum", "0.9.0")
+	for _, version := range [][3]uint16{{0, 9, 1}, {0, 9, 0}, {0, 8, 9}, {0, 0, 0}, {0, 8, 65535}} {
+		requireUntrusted(t, winRequireMinimumVersion("test", version, true), "older than the minimum", "0.9.2")
 	}
-	requireUntrusted(t, winRequireMinimumVersion("test", [3]uint16{}, false), "no readable version resource", "0.9.0")
+	requireUntrusted(t, winRequireMinimumVersion("test", [3]uint16{}, false), "no readable version resource", "0.9.2")
 }

@@ -10,21 +10,25 @@ import (
 
 // The macOS loader's decisions, kept free of system calls (they are passed in) so they can be
 // checked against simulated filesystems on any platform. The loader (kms_darwin.go) loads the
-// library from one of its two install locations and nowhere else:
+// library from its system install location and nowhere else:
 //
-//  1. Location. The system install, macSystemDirectory, is used whenever it exists; the per-user
-//     install, ~/.hkdfguard/v1, only when there is no system install. The home folder comes from
-//     the account database (getpwuid), never from $HOME, so whoever sets the process's
-//     environment can't choose where the library is loaded from. Anything running as the user
-//     can write to the user's home, so a per-user file must never override a root-owned system
-//     one. If the system install exists but fails a check, loading fails - it never falls back.
-//     Nor does it fall back when the system install merely can't be examined: only "nothing is
-//     there" (ENOENT, ENOTDIR) counts as "not installed".
+//  1. Location. The system install, macSystemDirectory, which only root can write. The per-user
+//     install, ~/.hkdfguard/v1, is not loaded: anything running as the user can replace that
+//     file, and - see "What rule 4 can't do" below - can do so between its verification and its
+//     loading, which no check here can prevent. A binary built with the
+//     hkdfguard_macos_user_install tag (macUserInstallAllowed) does load it, for a developer's
+//     own machine, and then only when there is no system install: a per-user file must never
+//     override a root-owned system one. Its home folder comes from the account database
+//     (getpwuid), never from $HOME, so whoever sets the process's environment can't choose where
+//     the library is loaded from. The choice is made when the binary is built, never by anything
+//     the running process reads. If the system install exists but fails a check, loading fails -
+//     it never falls back. Nor does it fall back when the system install merely can't be
+//     examined: only "nothing is there" (ENOENT, ENOTDIR) counts as "not installed".
 //  2. Path integrity. No component of the path, from the file up to /, may be a symbolic link, or
 //     writable by anyone other than its owner - except that the system directories above an
 //     install (/, /Library, /Library/Application Support, /Users) may also be writable by the
 //     wheel or admin group when root owns them. Every component of a system install must be owned
-//     by root; of a user install, by root or the current user.
+//     by root; of a user install (in a build that allows one), by root or the current user.
 //  3. Code signature. The file's signature must be valid and satisfy macCodeRequirement, and a
 //     second pass with revocation checking must not report the signing certificate revoked.
 //     Its version - LC_ID_DYLIB's current_version, which the signature covers - must be at
@@ -42,14 +46,20 @@ import (
 // has no call that does both at once; a mismatch is found only after the loaded file's
 // initializers have run. So the checks in rule 4 catch a file replaced or rewritten around the
 // load, but code already running as the file's owner can defeat them. For the system install that
-// owner is root. For the per-user install it is the user: that install is exactly as trustworthy
-// as everything else running under the account, and a production host uses the system install.
+// owner is root, who needs no race to control this process. For the per-user install it is the
+// user - every other program the account runs - and that is why rule 1 leaves it out of every
+// build that doesn't ask for it by tag: with only root-owned files loaded, nothing short of root
+// can get between the verification and the load.
 
 const (
 	macFileName               = "libhkdfguard.dylib"
 	macSystemDirectory        = "/Library/Application Support/HkdfGuard/v1"
 	macUserDirectoryUnderHome = ".hkdfguard/v1"
 	macSystemPath             = macSystemDirectory + "/" + macFileName
+
+	// macUserInstallBuildTag is the Go build tag that makes a binary load the per-user install
+	// (rule 1).
+	macUserInstallBuildTag = "hkdfguard_macos_user_install"
 
 	// macTeamID is the Apple team ID the library must be signed by: the certificate's subject OU
 	// (and codesign's TeamIdentifier).
@@ -68,10 +78,10 @@ const (
 	macMinimumMajorVersion = 13
 
 	// macMinimumLibraryVersion is the oldest native library release this package loads, in
-	// Mach-O's packed form (major<<16 | minor<<8 | patch): 0.9.0. A release that fixes a security
+	// Mach-O's packed form (major<<16 | minor<<8 | patch): 0.9.2. A release that fixes a security
 	// problem in the library raises it, so an older, genuinely signed copy can't be put back in
 	// its place.
-	macMinimumLibraryVersion uint32 = 0<<16 | 9<<8 | 0
+	macMinimumLibraryVersion uint32 = 0<<16 | 9<<8 | 2
 
 	// macVersionReadLimit bounds how much of the file is read to find its version.
 	macVersionReadLimit = 64 * 1024
@@ -117,9 +127,10 @@ func macRequireSupportedPlatform(goarch, osVersion string) error {
 	return nil
 }
 
-// macChoosePath returns the system install if it exists, otherwise the user install if that
-// exists. probe is lstat's result for a path: 0 if it exists, else the errno.
-func macChoosePath(probe func(string) int, homeDirectory string) (path string, isSystem bool, err error) {
+// macChoosePath returns the system install if it exists. Otherwise, when allowUserInstall is true
+// (macUserInstallAllowed: the binary was built to), it returns the user install if that exists.
+// probe is lstat's result for a path: 0 if it exists, else the errno.
+func macChoosePath(probe func(string) int, homeDirectory string, allowUserInstall bool) (path string, isSystem bool, err error) {
 	present, err := macIsPresent(macSystemPath, probe, "system-wide")
 	if err != nil {
 		return "", false, err
@@ -130,7 +141,17 @@ func macChoosePath(probe func(string) int, homeDirectory string) (path string, i
 
 	user := macUserPath(homeDirectory)
 	// Only an absolute home: a relative one would resolve against the working directory.
-	if strings.HasPrefix(homeDirectory, "/") {
+	hasHome := strings.HasPrefix(homeDirectory, "/")
+	if !allowUserInstall {
+		// Looked at only to say why it isn't used; whatever the probe reports, it is never loaded.
+		if hasHome && probe(user) == 0 {
+			return "", false, notInstalled("The HkdfGuard native KMS library is not installed system-wide, at '%s'. There is a per-user copy at '%s', but it is not loaded: anything running as this user could replace it between its verification and its loading. Install the native package system-wide. (On a developer's own machine only, a binary built with -tags %s loads the per-user copy.)",
+				macSystemPath, user, macUserInstallBuildTag)
+		}
+		return "", false, notInstalled("The HkdfGuard native KMS library is not installed. Install it system-wide, at '%s'; it is never loaded from anywhere else.", macSystemPath)
+	}
+
+	if hasHome {
 		present, err := macIsPresent(user, probe, "per-user")
 		if err != nil {
 			return "", false, err
@@ -140,7 +161,7 @@ func macChoosePath(probe func(string) int, homeDirectory string) (path string, i
 		}
 	}
 
-	return "", false, notInstalled("The HkdfGuard native KMS library is not installed. Install it at '%s' (system-wide) or '%s' (this user); it is never loaded from anywhere else.", macSystemPath, user)
+	return "", false, notInstalled("The HkdfGuard native KMS library is not installed. Install it at '%s' (system-wide) or '%s' (this user; loaded because this binary was built with -tags %s); it is never loaded from anywhere else.", macSystemPath, user, macUserInstallBuildTag)
 }
 
 // macIsPresent: ENOENT and ENOTDIR mean nothing is installed there. Anything else (EACCES, ELOOP,

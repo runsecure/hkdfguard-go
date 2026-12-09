@@ -10,19 +10,26 @@
 // only from there after verification:
 //
 //	Windows: %ProgramFiles%\HkdfGuard\v1\HkdfGuard.dll
-//	macOS:   /Library/Application Support/HkdfGuard/v1/libhkdfguard.dylib, or
-//	         ~/.hkdfguard/v1/libhkdfguard.dylib (only when there is no system install)
+//	macOS:   /Library/Application Support/HkdfGuard/v1/libhkdfguard.dylib
 //	Linux:   /usr/lib/<multiarch>/libhkdfguard.so.1, or /usr/lib64/libhkdfguard.so.1
 //
 // Verification checks the ownership and permissions of every path component, the platform code
 // signature (Authenticode on Windows, Developer ID on macOS) and whether its certificate has been
 // revoked, the dynamic linker's environment, and - after loading - which file the dynamic linker
-// actually mapped. The macOS per-user install is for a developer's own machine: anything running
-// as that user can replace the file, and can do so between its verification and its loading, so
-// it is only as trustworthy as the account. A production host uses the system install. The Linux library is not
-// content-pinned: a release's authenticity is verified with Sigstore/cosign when the package is
-// installed, so path integrity is what the loader enforces there. Any failed check returns an error wrapping ErrUntrusted; there is deliberately no
-// fallback and no override.
+// actually mapped. The library must also be release 0.9.2 or later on every platform: its signed
+// version on Windows and macOS, and the installed libhkdfguard1 package's version, as dpkg records
+// it, on Linux.
+//
+// The macOS per-user install, ~/.hkdfguard/v1/libhkdfguard.dylib, is not loaded: anything running
+// as that user can replace the file, and can do so between its verification and its loading,
+// which macOS gives no way to prevent. A developer without a system install can build with
+// -tags hkdfguard_macos_user_install to load it (only when there is no system install); such a
+// binary trusts everything the account runs and must never be deployed.
+//
+// The Linux library is not content-pinned: a release's authenticity is verified with
+// Sigstore/cosign when the package is installed, so path integrity is what the loader enforces
+// there, and a library dpkg has no installed record of is refused. Any failed check returns an
+// error wrapping ErrUntrusted; there is deliberately no fallback and no run-time override.
 //
 // On macOS and Linux the library is loaded through cgo (dlopen), so those builds need
 // CGO_ENABLED=1 and a C toolchain. Windows needs neither.

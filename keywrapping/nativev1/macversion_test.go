@@ -149,16 +149,18 @@ func TestMacDylibCurrentVersion_ReadsLCIDDylib_FromAThinArm64Image(t *testing.T)
 }
 
 func TestMacRequireMinimumVersion_AcceptsTheMinimumAndAbove_RefusesBelow(t *testing.T) {
-	if macMinimumLibraryVersion != version(0, 9, 0) {
-		t.Fatalf("minimum is %s, want 0.9.0", macFormatVersion(macMinimumLibraryVersion))
+	if macMinimumLibraryVersion != version(0, 9, 2) {
+		t.Fatalf("minimum is %s, want 0.9.2", macFormatVersion(macMinimumLibraryVersion))
 	}
-	for _, v := range []uint32{version(0, 9, 0), version(0, 9, 1), version(0, 10, 0), version(1, 0, 0)} {
+	for _, v := range []uint32{version(0, 9, 2), version(0, 9, 3), version(0, 10, 0), version(1, 0, 0)} {
 		if err := macRequireMinimumVersion("/lib.dylib", thinImage(machoCPUARM64, idDylib(v))); err != nil {
 			t.Errorf("%s: %v", macFormatVersion(v), err)
 		}
 	}
-	err := macRequireMinimumVersion("/lib.dylib", thinImage(machoCPUARM64, idDylib(version(0, 8, 0))))
-	requireUntrusted(t, err, "0.8.0", "0.9.0", "/lib.dylib")
+	for _, v := range []uint32{version(0, 9, 1), version(0, 9, 0), version(0, 8, 255), version(0, 0, 0)} {
+		err := macRequireMinimumVersion("/lib.dylib", thinImage(machoCPUARM64, idDylib(v)))
+		requireUntrusted(t, err, macFormatVersion(v), "0.9.2", "/lib.dylib")
+	}
 }
 
 func TestMacDylibCurrentVersion_RefusesWhatIsNotAWellFormedArm64Dylib(t *testing.T) {
@@ -239,7 +241,7 @@ func TestMacHomeFromAccount_OnlyAnAbsoluteHomeFromASuccessfulLookup(t *testing.T
 func TestMacChoosePath_WithNoUsableHome_ConsidersOnlyTheSystemInstall(t *testing.T) {
 	probed := []string{}
 	probe := func(path string) int { probed = append(probed, path); return errnoENOENT }
-	_, _, err := macChoosePath(probe, macHomeFromAccount("", false))
+	_, _, err := macChoosePath(probe, macHomeFromAccount("", false), true)
 	if !errors.Is(err, ErrNotInstalled) {
 		t.Fatalf("error = %v, want ErrNotInstalled", err)
 	}

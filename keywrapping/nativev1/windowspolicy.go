@@ -180,9 +180,10 @@ func winRevocationDecision(path string, status uint32) error {
 }
 
 // winMinimumLibraryVersion is the oldest Windows native library release this package loads
-// (major, minor, patch): 0.9.0, the first to carry a version resource. A release that fixes a
-// security issue raises it, so a genuinely signed older release is refused rather than loaded.
-var winMinimumLibraryVersion = [3]uint16{0, 9, 0}
+// (major, minor, patch): 0.9.2. A release that fixes a security issue raises it, so a genuinely
+// signed older release is refused rather than loaded. (Releases before 0.9.0 carry no version
+// resource at all, and are refused for that.)
+var winMinimumLibraryVersion = [3]uint16{0, 9, 2}
 
 // winRequireMinimumVersion refuses a library whose file version - major, minor and patch from its
 // signed version resource; ok is false when it has none or it can't be read - is below

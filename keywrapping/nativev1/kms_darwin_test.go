@@ -20,7 +20,7 @@ import (
 
 func TestDarwin_TheInstalledLibrary_PassesEveryCheck(t *testing.T) {
 	home, _ := os.UserHomeDir()
-	path, isSystem, err := macChoosePath(darwinProbe, home)
+	path, isSystem, err := macChoosePath(darwinProbe, home, macUserInstallAllowed)
 	if err != nil {
 		t.Skipf("the native library is not installed: %v", err)
 	}
@@ -210,7 +210,7 @@ func platformTestEnvironment() testEnvironment {
 // would choose.
 func darwinProvisioningTool() (string, error) {
 	home, _ := os.UserHomeDir()
-	path, _, err := macChoosePath(darwinProbe, home)
+	path, _, err := macChoosePath(darwinProbe, home, macUserInstallAllowed)
 	if err != nil {
 		return "", err
 	}

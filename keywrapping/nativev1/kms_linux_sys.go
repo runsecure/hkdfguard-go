@@ -3,6 +3,7 @@
 package nativev1
 
 import (
+	"io"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -16,6 +17,33 @@ import (
 func linuxTrustedFile(path string) (string, error) {
 	resolved, _, err := linuxResolveTrusted(path, fileRegular, linuxStatus, linuxReadLink, false)
 	return resolved, err
+}
+
+// linuxReadPackageStatus reads dpkg's status file, which says which release the installed library
+// is and so must pass the same path checks as the library itself. It returns nothing, and no
+// error, on a host with no dpkg database.
+func linuxReadPackageStatus() ([]byte, error) {
+	resolved, found, err := linuxResolveTrusted(linuxPackageStatusPath, fileRegular, linuxStatus, linuxReadLink, true)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, nil
+	}
+
+	file, err := os.Open(resolved)
+	if err != nil {
+		return nil, untrustedCause(err, "could not open '%s' to find the installed %s package's version", resolved, linuxPackageName)
+	}
+	defer file.Close()
+	status, err := io.ReadAll(io.LimitReader(file, linuxPackageStatusLimit+1))
+	if err != nil {
+		return nil, untrustedCause(err, "could not read '%s' to find the installed %s package's version", resolved, linuxPackageName)
+	}
+	if len(status) > linuxPackageStatusLimit {
+		return nil, untrusted("'%s' is larger than %d bytes; refusing to read it to find the installed %s package's version.", resolved, linuxPackageStatusLimit, linuxPackageName)
+	}
+	return status, nil
 }
 
 // The statx fields the checks need.

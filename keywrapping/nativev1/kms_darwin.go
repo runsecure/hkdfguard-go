@@ -129,7 +129,7 @@ func loadPlatformLibrary() (kmsLibrary, error) {
 		return nil, err
 	}
 
-	path, isSystem, err := macChoosePath(darwinProbe, darwinAccountHome())
+	path, isSystem, err := macChoosePath(darwinProbe, darwinAccountHome(), macUserInstallAllowed)
 	if err != nil {
 		return nil, err
 	}

@@ -36,7 +36,7 @@ Two separate things are installed:
 | Part | Where it comes from | What it does |
 |---|---|---|
 | The Go modules | `go get github.com/runsecure/hkdfguard-go`, `.../cryptoprovider/aesgcm256` and `.../keywrapping/nativev1` | Everything your code calls |
-| The native library and its `hkdfguard` tool | The HkdfGuard native package: `%ProgramFiles%\HkdfGuard\v1` on Windows, `/Library/Application Support/HkdfGuard/v1` (or `~/.hkdfguard/v1`) on macOS | Hold and use the KEK |
+| The native library and its `hkdfguard` tool | The HkdfGuard native package: `%ProgramFiles%\HkdfGuard\v1` on Windows, `/Library/Application Support/HkdfGuard/v1` on macOS | Hold and use the KEK |
 
 The Go library loads the native library only from that location, and only after checking the
 folder's ownership and permissions and the library's code signature. It never searches `PATH`,
@@ -60,10 +60,12 @@ certificate has been revoked, fetching revocation data if the host can reach it.
 revocation stops the load; an offline host still starts.
 
 **macOS:** install the native package system-wide, to `/Library/Application Support/HkdfGuard/v1`.
-(A per-user install at `~/.hkdfguard/v1` is also loaded, but only when there is no system-wide
-one. Its home folder is your account's, from the account database; setting `$HOME` doesn't move
-it. Either install must be version 0.9.0 or later. Anything running as you can replace a per-user
-install, so use it on your own development machine and install system-wide in production.)
+It must be version 0.9.2 or later. A per-user install at `~/.hkdfguard/v1` is not loaded: anything
+running as you can replace it, even between the moment it is checked and the moment it is loaded.
+If you can't install system-wide on your own development machine, build with
+`-tags hkdfguard_macos_user_install`; that binary loads the per-user install when there is no
+system-wide one (from your account's home folder, as the account database gives it; setting
+`$HOME` doesn't move it). Never deploy a binary built with that tag.
 
 > **TODO (maintainer):** give the package's file name and where to download it.
 

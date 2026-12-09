@@ -163,8 +163,9 @@ hints beside it). The Go library reports the same codes in its `*nativev1.Status
 ## macOS
 
 Installed system-wide at `/Library/Application Support/HkdfGuard/v1`, or per user at
-`~/.hkdfguard/v1`, beside `libhkdfguard.dylib`. The KEK is a Secure Enclave key, so it needs
-Apple silicon and macOS 13 or later.
+`~/.hkdfguard/v1`, beside `libhkdfguard.dylib`. The Go library loads only the system-wide
+install, unless the binary was built with `-tags hkdfguard_macos_user_install`. The KEK is a
+Secure Enclave key, so it needs Apple silicon and macOS 13 or later.
 
 ```text
 hkdfguard provision --service-name|-sn <name>
