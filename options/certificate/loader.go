@@ -284,7 +284,7 @@ func hasThumbprint(certificate *x509.Certificate, thumbprint string) bool {
 		sum := sha256.Sum256(certificate.Raw)
 		actual = hex.EncodeToString(sum[:])
 	} else {
-		sum := sha1.Sum(certificate.Raw) // #nosec G401 -- see the import
+		sum := sha1.Sum(certificate.Raw) // #nosec G401 -- this is solely for legacy thumbprint support // NOSONAR
 		actual = hex.EncodeToString(sum[:])
 	}
 	return subtle.ConstantTimeCompare([]byte(actual), []byte(thumbprint)) == 1
