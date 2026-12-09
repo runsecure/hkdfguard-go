@@ -176,14 +176,16 @@ func TestABinarySecret_IsCachedAsItsBytes(t *testing.T) {
 	}
 }
 
-func TestAPayloadWithoutAChecksum_IsAccepted(t *testing.T) {
-	c, fake, _ := newCache(t)
+func TestAPayloadWithoutAChecksum_IsRefused_AndZeroed(t *testing.T) {
+	c, fake, stub := newCache(t)
 	fake.setString("item", "value")
 	fake.rewrite(func(response *secretmanagerpb.AccessSecretVersionResponse) { response.Payload.DataCrc32C = nil })
 
-	if got := decryptString(t, c, "item"); got != "value" {
-		t.Errorf("got %q", got)
+	_, err := c.Decrypt(t.Context(), "item", make([]byte, 16))
+	if !errors.Is(err, ErrInvalidResponse) || !strings.Contains(err.Error(), "without its CRC32C") {
+		t.Fatalf("got %v; want ErrInvalidResponse", err)
 	}
+	requireZeroed(t, stub.payloads(), 1)
 }
 
 func TestAPayloadThatDoesNotMatchItsChecksum_IsRefused_AndZeroed(t *testing.T) {

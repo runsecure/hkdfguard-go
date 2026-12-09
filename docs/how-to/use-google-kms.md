@@ -144,7 +144,9 @@ if err != nil {
   client honours.
 - **Keep the client's debug logging off.** Setting `GOOGLE_SDK_GO_LOGGING_LEVEL=debug`, or giving
   the client a logger, makes it log every request and response in full - the keys the wrapper sends
-  and receives included.
+  and receives included. `New` fails with `ErrInvalidArgument` while the variable is `debug`, unless
+  sensitive logging is on (`diagnostics.KeyWrapping.SetSensitiveLogging(true)`, for debugging on a
+  key you will rotate); it can't see a logger you gave the client.
 
 The wrapper reaches the client through the small `googlekms.Client` interface (`Encrypt` and
 `Decrypt`), which `*kms.KeyManagementClient` satisfies, so tests can use a fake.

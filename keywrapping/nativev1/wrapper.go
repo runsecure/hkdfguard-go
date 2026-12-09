@@ -203,13 +203,17 @@ func checkCall(ctx context.Context, input, result []byte) error {
 }
 
 // complete turns a native status into a byte count or a *StatusError. A success claiming more
-// bytes than result holds (or a negative count) is refused rather than trusted.
+// bytes than result holds, a negative count or none at all is refused rather than trusted: an empty
+// wrapped DEK would be written to a key file nothing can read.
 func (w *KeyWrapper) complete(op string, status, written int32, result []byte) (int, error) {
 	if status != statusOK {
 		return 0, &StatusError{Op: op, Service: w.service, Status: status, Description: w.library.describeStatus(status)}
 	}
 	if written < 0 || int(written) > len(result) {
 		return 0, fmt.Errorf("nativev1: native KMS %s for service '%s' reported %d bytes written into a %d-byte buffer", op, w.service, written, len(result))
+	}
+	if written == 0 {
+		return 0, fmt.Errorf("nativev1: native KMS %s for service '%s' reported success but wrote nothing", op, w.service)
 	}
 	return int(written), nil
 }

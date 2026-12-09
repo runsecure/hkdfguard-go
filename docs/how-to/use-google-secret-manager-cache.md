@@ -28,7 +28,7 @@ It never lists secrets or versions, so the application needs only `secretmanager
 | A name Secret Manager can't hold | Anything but 1-255 ASCII letters, digits, hyphens and underscores (such as `ConnectionStrings:Admin`, `prod/db` or a resource name) is reported missing without a call |
 | The payload | Cached as its bytes; a JSON object's members also as `name#key` (see [Secrets holding several keys](#secrets-holding-several-keys)) |
 | A secret that doesn't exist, has no versions, or is empty | Reported missing (`Decrypt` returns 0, `MaxDecryptedLength` returns `ok == false`) and looked up again next time |
-| A response naming another secret, or whose payload doesn't match its CRC32C | Refused with `googlesecretmanager.ErrInvalidResponse`, and nothing is cached |
+| A response naming another secret, or whose payload doesn't match its CRC32C or comes without one | Refused with `googlesecretmanager.ErrInvalidResponse`, and nothing is cached |
 | Any other failure | Returned with the client's error wrapped, and nothing is cached |
 | A new secret version | Not picked up: a cached value is kept for the life of the cache. Create a new cache to read it |
 
@@ -161,7 +161,7 @@ of the response's own. The cache:
 
 1. **Checks the response** before using it: it must name a version of the secret asked for (Google
    answers with the project's number, so only the secret ID is compared), and its payload must match
-   the CRC32C Google returns with it.
+   the CRC32C Google returns with it - a payload that comes without one is refused.
 2. **Encrypts the payload and zeroes it**, refused or not.
 3. **Over gRPC, zeroes the buffer the response was received into.** grpc-go reads each message into
    buffers from its pool (or, for a message under 1 KiB, the heap), decodes it, and returns them to

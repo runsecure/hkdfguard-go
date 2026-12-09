@@ -51,10 +51,15 @@ func isASCIILetterOrDigit(c byte) bool {
 // Response returns why an AccessSecretVersion response for the secret name is refused: its resource
 // name, responseName, isn't a version of that secret (its project comes back as a number, so only
 // the secret ID can be compared), or its payload doesn't match checksum, the payload's DataCrc32C
-// (nil when the response has none).
+// (nil when the response has none). Secret Manager sends a checksum with every payload, so a payload
+// without one is refused too - nothing would show it corrupted; only a response with no payload, or
+// an empty one, may come without.
 func Response(name, responseName string, checksum *int64, payload []byte) string {
 	if secret, ok := SecretOfVersion(responseName); !ok || secret != name {
 		return fmt.Sprintf("Secret Manager answered a request for secret '%s' with '%s'.", name, responseName)
+	}
+	if checksum == nil && len(payload) > 0 {
+		return fmt.Sprintf("The payload of secret '%s' came without its CRC32C, so it can't be checked for corruption in transit.", name)
 	}
 	if checksum != nil && *checksum != CRC32C(payload) {
 		return fmt.Sprintf("The payload of secret '%s' doesn't match its CRC32C: it was corrupted in transit.", name)

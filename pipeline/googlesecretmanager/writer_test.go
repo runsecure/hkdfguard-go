@@ -165,17 +165,10 @@ func TestAResponseForAnotherSecret_IsRefused(t *testing.T) {
 	}
 }
 
-func TestAResponseWithoutAPayload_HoldsNothing_AndOneWithoutAChecksum_IsAccepted(t *testing.T) {
-	w, fake, _, protector := newStubbed(t, "none", "unchecked")
+func TestAResponseWithoutAPayload_HoldsNothing(t *testing.T) {
+	w, fake, _, _ := newStubbed(t, "none")
 	fake.setString("none", "x")
-	fake.setString("unchecked", "s3cret")
-	fake.rewrite(func(r *secretmanagerpb.AccessSecretVersionResponse) {
-		if strings.Contains(r.Name, "/none/") {
-			r.Payload = nil
-		} else {
-			r.Payload.DataCrc32C = nil
-		}
-	})
+	fake.rewrite(func(r *secretmanagerpb.AccessSecretVersionResponse) { r.Payload = nil })
 
 	err := w.PullSecrets(t.Context())
 
@@ -183,8 +176,20 @@ func TestAResponseWithoutAPayload_HoldsNothing_AndOneWithoutAChecksum_IsAccepted
 	if !errors.As(err, &missing) || !slices.Equal(missing.SecretNames, []string{"none"}) {
 		t.Fatalf("PullSecrets: %v; want none missing", err)
 	}
-	if got := pipelinetest.Decrypt(t, protector, w.ProtectedSecrets()["unchecked"], "unchecked"); got != "s3cret" {
-		t.Fatalf("unchecked is %q", got)
+}
+
+func TestAPayloadWithoutAChecksum_IsRefused(t *testing.T) {
+	w, fake, _, _ := newStubbed(t, "unchecked")
+	fake.setString("unchecked", "s3cret")
+	fake.rewrite(func(r *secretmanagerpb.AccessSecretVersionResponse) { r.Payload.DataCrc32C = nil })
+
+	err := w.PullSecrets(t.Context())
+
+	if !errors.Is(err, ErrInvalidResponse) || !strings.Contains(err.Error(), "without its CRC32C") {
+		t.Fatalf("PullSecrets: %v; want ErrInvalidResponse", err)
+	}
+	if _, ok := w.ProtectedSecrets()["unchecked"]; ok {
+		t.Error("the unchecked payload was kept")
 	}
 }
 

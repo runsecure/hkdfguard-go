@@ -47,9 +47,14 @@ func loadPlatformLibrary() (kmsLibrary, error) {
 		return nil, err
 	}
 
+	// What the dynamic linker read when the process started: os.Getenv shows only what the
+	// variables are now, and a process can clear LD_PRELOAD or LD_AUDIT after they took effect.
+	// Without it the check below would pass on the current environment alone, so an unreadable
+	// /proc (not mounted, or hidden by a sandbox) fails the load rather than weakens it.
 	initial, err := os.ReadFile("/proc/self/environ")
 	if err != nil {
-		initial = nil
+		return nil, untrustedCause(err, "the environment the process started with (/proc/self/environ) can't be read, "+
+			"so what the dynamic linker was told to load can't be checked")
 	}
 	environment := linuxReadEnvironment(os.LookupEnv, initial)
 	if err := linuxVerifyEnvironment(environment, func(p string, expected fileType) error {
