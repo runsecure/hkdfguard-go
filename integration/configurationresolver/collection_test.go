@@ -1,6 +1,7 @@
 package configurationresolver
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -486,4 +488,57 @@ func TestCollection_Members_RejectNilArguments(t *testing.T) {
 	}
 	wantPanic("Add(nil)", func() { collection.Add(nil) })
 	wantPanic("AddValueProvider(nil)", func() { collection.AddValueProvider(nil) })
+}
+
+// failingSecretStore is a cache.SecretStore whose every fetch fails the way a secret store's own
+// errors do: quoting the secret it was asked for, and the request URL holding it.
+type failingSecretStore struct{}
+
+func (failingSecretStore) IsValidName(string) bool { return true }
+func (failingSecretStore) Fetch(_ context.Context, name string, _ *cache.SecretSink) error {
+	return fmt.Errorf("couldn't read '%s': GET https://store/v1/%s: 503", name, name)
+}
+
+func TestCollection_AFailureFetchingATemplatesItem_IsRecordedWithoutThatItemsName_UnlessSensitiveLoggingIsOn(t *testing.T) {
+	for _, sensitive := range []bool{false, true} {
+		recorder := tracetest.NewSpanRecorder()
+		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		previousProvider := otel.GetTracerProvider()
+		otel.SetTracerProvider(provider)
+		previousLogging := diagnostics.Cache.SensitiveLoggingEnabled()
+		diagnostics.Cache.SetSensitiveLogging(sensitive)
+
+		remote, err := cache.NewRemote(newRing(t), failingSecretStore{}, cache.RemoteOptions{Matching: cache.Exact})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The name looked up is "conn"; the failure is about the secret its template names.
+		collection := newCollection(t, ResolvingOptions{}).
+			Add(newPlainSource("conn", "Host=db.internal;Password=${prod/Db#Api-Key}")).
+			Add(remote)
+
+		_, err = collection.Decrypt(bg, "conn", make([]byte, 64))
+		diagnostics.Cache.SetSensitiveLogging(previousLogging)
+		otel.SetTracerProvider(previousProvider)
+		_ = provider.Shutdown(bg)
+
+		if err == nil || !strings.Contains(err.Error(), "prod/Db") {
+			t.Fatalf("the caller's error should still name the secret: %v", err)
+		}
+		var recorded strings.Builder
+		for _, span := range recorder.Ended() {
+			recorded.WriteString(span.Status().Description + "\n")
+			for _, event := range span.Events() {
+				for _, attr := range event.Attributes {
+					recorded.WriteString(attr.Value.Emit() + "\n")
+				}
+			}
+		}
+		if !strings.Contains(recorded.String(), "503") {
+			t.Fatalf("sensitive=%v: no span recorded the failure: %q", sensitive, recorded.String())
+		}
+		if named := strings.Contains(strings.ToLower(recorded.String()), "prod/db"); named != sensitive {
+			t.Errorf("sensitive=%v: spans recorded %q", sensitive, recorded.String())
+		}
+	}
 }

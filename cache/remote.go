@@ -234,6 +234,24 @@ func unescapeCase(entry string) string {
 	return b.String()
 }
 
+// LoggedNames is every name a failure looking name up could quote (diagnostics.NameDeriver): name,
+// the secret it belongs to as the secret store is asked for it, and its key. A collection this
+// cache is a source of removes them all from the failure it records.
+func (c *RemoteCache) LoggedNames(name string) []string {
+	names := []string{name}
+	secret, key, hasKey := strings.Cut(name, string(KeySeparator))
+	names = append(names, secret)
+	if hasKey {
+		names = append(names, key)
+	} else if c.defaultKey != "" {
+		names = append(names, c.defaultKey)
+	}
+	if entry, ok := c.entryName(name); ok {
+		names = append(names, c.namesIn(entry)...)
+	}
+	return names
+}
+
 // namesIn is every name a failure looking up entry - a secret's entry name, and possibly '#' and a
 // case-escaped key - could quote: the entry name, the secret's own name, and the key, as given.
 func (c *RemoteCache) namesIn(entry string) []string {

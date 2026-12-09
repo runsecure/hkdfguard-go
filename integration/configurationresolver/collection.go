@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -160,14 +161,33 @@ func (c *ResolvingProtectedCacheCollection) Decrypt(ctx context.Context, name st
 	defer span.End()
 	telemetry.LogSensitiveOperation(span, diagnostics.SpanCacheDecrypt, diagnostics.AttrName.String(name))
 
-	n, err := c.decrypt(ctx, name, result)
+	var items []string
+	n, err := c.decrypt(ctx, name, result, &items)
 	if err != nil {
-		diagnostics.RecordError(span, telemetry.LoggedError(err, name))
+		diagnostics.RecordError(span, telemetry.LoggedError(err, c.loggedNames(name, items)...))
 	}
 	return n, err
 }
 
-func (c *ResolvingProtectedCacheCollection) decrypt(ctx context.Context, name string, result []byte) (int, error) {
+// loggedNames is every name a failure looking name up could quote: name, each item its template
+// named (the failure may be about fetching one of those, not name), and whatever a source derives
+// from any of them.
+func (c *ResolvingProtectedCacheCollection) loggedNames(name string, items []string) []string {
+	sources, _ := c.snapshot()
+	names := diagnostics.LoggedNames(name, sources...)
+	for _, item := range items {
+		for _, derived := range diagnostics.LoggedNames(item, sources...) {
+			if !slices.Contains(names, derived) {
+				names = append(names, derived)
+			}
+		}
+	}
+	return names
+}
+
+// decrypt is Decrypt without its span. items collects the names of the items in name's template,
+// once it has been read.
+func (c *ResolvingProtectedCacheCollection) decrypt(ctx context.Context, name string, result []byte, items *[]string) (int, error) {
 	key := storeKey(name)
 	for {
 		written, err := c.resolved.decrypt(ctx, key, result)
@@ -175,7 +195,7 @@ func (c *ResolvingProtectedCacheCollection) decrypt(ctx context.Context, name st
 			return written, err
 		}
 
-		where, source, err := c.locate(ctx, name)
+		where, source, err := c.locate(ctx, name, items)
 		if err != nil {
 			return 0, err
 		}
@@ -198,7 +218,7 @@ func (c *ResolvingProtectedCacheCollection) MaxDecryptedLength(ctx context.Conte
 			return maxLength, true, nil
 		}
 
-		where, source, err := c.locate(ctx, name)
+		where, source, err := c.locate(ctx, name, nil)
 		if err != nil {
 			return 0, false, err
 		}
@@ -233,8 +253,9 @@ func (c *ResolvingProtectedCacheCollection) snapshot() ([]hkdfguard.ProtectedRea
 }
 
 // locate finds name's value outside the resolved store, resolving and keeping it on the way when
-// it is a template.
-func (c *ResolvingProtectedCacheCollection) locate(ctx context.Context, name string) (location, hkdfguard.ProtectedReadOnlyCache, error) {
+// it is a template. items, when not nil, is given the names of the template's items as soon as
+// they are known, so a failure fetching one can be recorded without naming it.
+func (c *ResolvingProtectedCacheCollection) locate(ctx context.Context, name string, items *[]string) (location, hkdfguard.ProtectedReadOnlyCache, error) {
 	if source, ok := c.plain.Load(name); ok {
 		return locatedSource, source.(hkdfguard.ProtectedReadOnlyCache), nil
 	}
@@ -254,6 +275,9 @@ func (c *ResolvingProtectedCacheCollection) locate(ctx context.Context, name str
 		return c.remember(name, source, generation), source, nil
 	}
 	defer hkdfguard.Wipe(template)
+	if items != nil {
+		*items = reader.Keys()
+	}
 
 	bound := int64(length)
 	for _, key := range reader.Keys() {
