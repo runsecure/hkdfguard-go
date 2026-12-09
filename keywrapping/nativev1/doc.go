@@ -15,8 +15,11 @@
 //	Linux:   /usr/lib/<multiarch>/libhkdfguard.so.1, or /usr/lib64/libhkdfguard.so.1
 //
 // Verification checks the ownership and permissions of every path component, the platform code
-// signature (Authenticode on Windows, Developer ID on macOS), the dynamic linker's environment,
-// and - after loading - which file the dynamic linker actually mapped. The Linux library is not
+// signature (Authenticode on Windows, Developer ID on macOS) and whether its certificate has been
+// revoked, the dynamic linker's environment, and - after loading - which file the dynamic linker
+// actually mapped. The macOS per-user install is for a developer's own machine: anything running
+// as that user can replace the file, and can do so between its verification and its loading, so
+// it is only as trustworthy as the account. A production host uses the system install. The Linux library is not
 // content-pinned: a release's authenticity is verified with Sigstore/cosign when the package is
 // installed, so path integrity is what the loader enforces there. Any failed check returns an error wrapping ErrUntrusted; there is deliberately no
 // fallback and no override.

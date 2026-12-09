@@ -62,7 +62,8 @@ revocation stops the load; an offline host still starts.
 **macOS:** install the native package system-wide, to `/Library/Application Support/HkdfGuard/v1`.
 (A per-user install at `~/.hkdfguard/v1` is also loaded, but only when there is no system-wide
 one. Its home folder is your account's, from the account database; setting `$HOME` doesn't move
-it. Either install must be version 0.9.0 or later.)
+it. Either install must be version 0.9.0 or later. Anything running as you can replace a per-user
+install, so use it on your own development machine and install system-wide in production.)
 
 > **TODO (maintainer):** give the package's file name and where to download it.
 

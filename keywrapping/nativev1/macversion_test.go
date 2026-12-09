@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -63,6 +65,78 @@ func fatImage(slices map[uint32][]byte, order ...uint32) []byte {
 }
 
 const cpuX8664 uint32 = 0x01000007
+
+// loadDylib is a dylib_command of the given type naming a library.
+func loadDylib(cmd uint32, name string) []byte {
+	size := (24 + len(name) + 1 + 7) &^ 7
+	command := make([]byte, size)
+	binary.LittleEndian.PutUint32(command[0:], cmd)
+	binary.LittleEndian.PutUint32(command[4:], uint32(size))
+	binary.LittleEndian.PutUint32(command[8:], 24)
+	copy(command[24:], name)
+	return command
+}
+
+func TestMacDylibDependencies_ListsEveryLibraryTheImageLoads(t *testing.T) {
+	image := thinImage(machoCPUARM64,
+		idDylib(version(0, 9, 0)),
+		loadDylib(0xc, "/usr/lib/libSystem.B.dylib"),
+		otherCommand(),
+		loadDylib(0x80000018, "/System/Library/Frameworks/Security.framework/Versions/A/Security"),
+		loadDylib(0x8000001f, "/usr/lib/libobjc.A.dylib"),
+		loadDylib(0x20, "/usr/lib/libz.1.dylib"),
+		loadDylib(0x80000023, "/usr/lib/libc++.1.dylib"))
+	want := []string{"/usr/lib/libSystem.B.dylib", "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+		"/usr/lib/libobjc.A.dylib", "/usr/lib/libz.1.dylib", "/usr/lib/libc++.1.dylib"}
+
+	got, err := macDylibDependencies(image)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+
+	// The arm64 slice of a fat file, not the other architecture's.
+	fat := fatImage(map[uint32][]byte{
+		cpuX8664:      thinImage(cpuX8664, loadDylib(0xc, "/usr/lib/libintel.dylib")),
+		machoCPUARM64: image,
+	}, cpuX8664, machoCPUARM64)
+	if got, err := macDylibDependencies(fat); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("fat: got %q, %v", got, err)
+	}
+
+	// Its own name (LC_ID_DYLIB) is not something it loads.
+	if got, err := macDylibDependencies(thinImage(machoCPUARM64, idDylib(version(0, 9, 0)))); err != nil || len(got) != 0 {
+		t.Fatalf("no dependencies: got %q, %v", got, err)
+	}
+}
+
+func TestMacReadDependencies_RefusesLoadCommandsItCannotRead(t *testing.T) {
+	nameOffsetPastEnd := loadDylib(0xc, "/usr/lib/libSystem.B.dylib")
+	binary.LittleEndian.PutUint32(nameOffsetPastEnd[8:], uint32(len(nameOffsetPastEnd)))
+	nameOffsetInHeader := loadDylib(0xc, "/usr/lib/libSystem.B.dylib")
+	binary.LittleEndian.PutUint32(nameOffsetInHeader[8:], 8)
+	unterminated := loadDylib(0xc, "/usr/lib/libSystem.B.dylib")
+	for i := 24; i < len(unterminated); i++ {
+		unterminated[i] = 'x'
+	}
+	short := make([]byte, 16)
+	binary.LittleEndian.PutUint32(short[0:], 0xc)
+	binary.LittleEndian.PutUint32(short[4:], 16)
+
+	cases := map[string][]byte{
+		"name offset past the command": thinImage(machoCPUARM64, nameOffsetPastEnd),
+		"name offset in the header":    thinImage(machoCPUARM64, nameOffsetInHeader),
+		"unterminated name":            thinImage(machoCPUARM64, unterminated),
+		"empty name":                   thinImage(machoCPUARM64, loadDylib(0xc, "")),
+		"command too short":            thinImage(machoCPUARM64, short),
+		"not a Mach-O file":            []byte("#!/bin/sh\n"),
+	}
+	for name, data := range cases {
+		_, err := macReadDependencies("/lib.dylib", data)
+		if !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), "/lib.dylib") {
+			t.Errorf("%s: error = %v", name, err)
+		}
+	}
+}
 
 // version packs major.minor.patch the way Mach-O does.
 func version(major, minor, patch uint32) uint32 { return major<<16 | minor<<8 | patch }

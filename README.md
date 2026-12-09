@@ -160,7 +160,14 @@ the code signature (Authenticode / Developer ID), and the dynamic linker's envir
 loading, the file the OS actually mapped must be the verified one on every platform. On macOS
 the per-user location is found from the account database, never `$HOME`, and the library must be
 at least version 0.9.0 (its `LC_ID_DYLIB` current version, covered by the signature), so an older
-signed release can't be planted in its place. On Windows the same 0.9.0 floor applies to
+signed release can't be planted in its place. A second signature pass checks revocation and
+refuses a library whose signing certificate Apple has revoked; a host that can't reach Apple's
+revocation servers still starts. The load is refused if a `DYLD_LIBRARY_PATH` directory holds a
+file named like the library or like any library it uses, and the file mapped must be the same
+file (device and inode) that was verified, unmodified since. macOS can't verify and load in one
+step, so these checks catch a file swapped around the load but can't stop code already running
+as the file's owner: use the per-user install only on a developer's own machine, and the
+system-wide one in production. On Windows the same 0.9.0 floor applies to
 `HkdfGuard.dll`'s signed version resource, and a DLL with none is refused. On Linux, before
 loading, the process's own dynamic linker is asked in list mode (`ld.so --list`, what `ldd` uses)
 where it would find every library `libhkdfguard.so.1` pulls in; each must pass the same ownership
