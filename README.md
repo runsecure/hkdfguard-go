@@ -575,6 +575,12 @@ for development. `certificate.Validator` refuses a native source on another oper
 subject that isn't a distinguished name, a relative path and an unprotected key file, listing every
 failure in one `*certificate.ValidationError` (`certificate.ErrInvalidOptions`).
 
+A store certificate is chosen by subject: of those valid now, the one that expires last. Two
+optional `StoreOptions` fields narrow the choice, and the other ports don't have them yet:
+`Issuer` is the issuer distinguished name the certificate must carry, and `Thumbprint` pins one
+exact certificate by its SHA-256 (or SHA-1) hash. A pinned thumbprint doesn't follow a renewal.
+When the chosen certificate's private key can't be opened, the next match is tried.
+
 ```go
 loader := certificate.NewLoader(secrets, certificate.LoaderOptions{}) // secrets: any hkdfguard.ProtectedReadOnlyCache
 cert, err := loader.LoadContext(ctx, &certificate.Options{

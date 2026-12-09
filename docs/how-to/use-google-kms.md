@@ -130,6 +130,13 @@ if err != nil {
 }
 ```
 
+> **Security:** Always set a context, and use a different one for each application. Without one, a
+> wrapped DEK is bound only to the KMS key, so any key file wrapped under that key is accepted,
+> including one made for another application. A context does not bind the key's version in the key
+> ring: an older key file for the same application is still accepted in a newer version's slot.
+> Only the trust checks on where the key file is stored prevent that, so keep key files writable
+> by administrators and your deployment account alone.
+
 - **The context** is bound into every key file and must be given again, exactly, to reveal it.
   Use one value per application, so a key file made for one can't be used by another that shares
   the key. It isn't secret.

@@ -140,6 +140,13 @@ if err != nil {
 }
 ```
 
+> **Security:** Always set a context, and use a different one for each application. Without one, a
+> wrapped DEK is bound only to the KMS key, so any key file wrapped under that key is accepted,
+> including one made for another application. A context does not bind the key's version in the key
+> ring: an older key file for the same application is still accepted in a newer version's slot.
+> Only the trust checks on where the key file is stored prevent that, so keep key files writable
+> by administrators and your deployment account alone.
+
 - **Give key identifiers without a version.** Each key file records the versions Key Vault reports
   having used, so both keys can be rotated in Key Vault with no change here: new key files are made
   under the new versions, and old ones keep naming theirs. Keep an old version enabled for as long

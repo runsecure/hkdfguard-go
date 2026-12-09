@@ -192,10 +192,19 @@ func isHex(c byte) bool {
 
 // subjectOf is a certificate's subject, decoded, most specific relative name first.
 func subjectOf(certificate *x509.Certificate) (distinguishedName, error) {
+	return decodeName(certificate.RawSubject, "subject")
+}
+
+// issuerOf is the certificate's issuer, decoded as subjectOf decodes its subject.
+func issuerOf(certificate *x509.Certificate) (distinguishedName, error) {
+	return decodeName(certificate.RawIssuer, "issuer")
+}
+
+func decodeName(raw []byte, which string) (distinguishedName, error) {
 	var sequence pkix.RDNSequence
-	rest, err := asn1.Unmarshal(certificate.RawSubject, &sequence)
+	rest, err := asn1.Unmarshal(raw, &sequence)
 	if err != nil || len(rest) != 0 {
-		return nil, fmt.Errorf("the certificate's subject isn't a distinguished name: %v", err)
+		return nil, fmt.Errorf("the certificate's %s isn't a distinguished name: %v", which, err)
 	}
 	name := make(distinguishedName, 0, len(sequence))
 	for i := len(sequence) - 1; i >= 0; i-- {

@@ -542,3 +542,74 @@ func TestCollection_AFailureFetchingATemplatesItem_IsRecordedWithoutThatItemsNam
 		}
 	}
 }
+
+func TestCollection_AValuesOnlySource_AnswersItsValuesExactlyAsStored_AndLooksNothingUp(t *testing.T) {
+	trusted := newPlainSource("password", "s3cret")
+	// Whoever writes here tries to reveal a secret in another source, and stores a real secret
+	// that happens to hold the token's sequences.
+	writable := newPlainSource(
+		"greeting", "hello ${password}",
+		"generated", "a${b}c$${d}")
+	collection := newCollection(t, ResolvingOptions{}).Add(trusted).AddValuesOnly(writable)
+
+	for name, want := range map[string]string{"greeting": "hello ${password}", "generated": "a${b}c$${d}"} {
+		for range 2 {
+			if got := decryptString(t, collection, name); got != want {
+				t.Errorf("%s = %q, want it exactly as stored: %q", name, got, want)
+			}
+		}
+	}
+	if count := trusted.lengthLookupCount("b") + trusted.decryptCount("b") + trusted.decryptCount("password"); count != 0 {
+		t.Errorf("a values-only source's value made the collection look %d things up in another source", count)
+	}
+}
+
+func TestCollection_ATemplate_MayNameAValueInAValuesOnlySource(t *testing.T) {
+	templates := newPlainSource("conn", "Host=db.internal;Password=${password}")
+	// The secret itself holds "${": it is inserted as it is, never resolved again.
+	secrets := newPlainSource("password", "p${x}w")
+	collection := newCollection(t, ResolvingOptions{}).Add(templates).AddValuesOnly(secrets)
+
+	if got := decryptString(t, collection, "conn"); got != "Host=db.internal;Password=p${x}w" {
+		t.Errorf("conn = %q", got)
+	}
+}
+
+func TestCollection_ValuesOnlySources_KeepTheirPlaceInTheOrder(t *testing.T) {
+	// The first source holding a name answers it, values-only or not.
+	first := newPlainSource("shared", "literal ${password}")
+	second := newPlainSource("shared", "template ${password}", "password", "s3cret")
+	collection := newCollection(t, ResolvingOptions{}).AddValuesOnly(first).Add(second)
+
+	if got := decryptString(t, collection, "shared"); got != "literal ${password}" {
+		t.Errorf("shared = %q", got)
+	}
+}
+
+func TestCollection_AValueThatIsOnlyAnEscapedItem_ResolvesToTheLiteralText(t *testing.T) {
+	source := newPlainSource(
+		"literal", "$${not-an-item}",
+		"mixed", "$${literal} and ${host}",
+		"host", "db.internal")
+	collection := newCollection(t, ResolvingOptions{}).Add(source)
+
+	for name, want := range map[string]string{"literal": "${not-an-item}", "mixed": "${literal} and db.internal"} {
+		for range 2 {
+			if got := decryptString(t, collection, name); got != want {
+				t.Errorf("%s = %q, want %q", name, got, want)
+			}
+		}
+	}
+	if count := source.lengthLookupCount("not-an-item"); count != 0 {
+		t.Errorf("an escaped item was looked up %d times", count)
+	}
+}
+
+func TestCollection_AddValuesOnly_RejectsNil(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("AddValuesOnly(nil) did not panic")
+		}
+	}()
+	newCollection(t, ResolvingOptions{}).AddValuesOnly(nil)
+}

@@ -141,8 +141,21 @@ secrets.Add(local).
 	AddValueProvider(configurationresolver.ValueProviderBase{ByteValueProvider: mySettings})
 ```
 
-> **Security:** Any value in any source that holds `${...}` is a template, and a template can name
-> any value in any source. Add only sources you trust as much as the secrets they can reach.
+> **Security:** Any value that holds `${...}`, in any source added with `Add`, is a template, and a
+> template can name any value in any source. So whoever can write to an `Add` source can reveal
+> every source's secrets. Use `Add` only for sources you trust that much, and `AddValuesOnly` for
+> the rest.
+
+`AddValuesOnly` adds a source whose own values are never templates. Each is answered exactly as
+stored, `${` and all, and templates from other sources can still name them:
+
+```go
+secrets.Add(local).          // holds the templates
+	AddValuesOnly(vault) // holds secrets; nothing in it is ever expanded
+```
+
+Use it too for a source whose secrets may themselves contain `${`, such as generated passwords.
+In an `Add` source, write `$${name}` for the literal text `${name}`.
 
 Some things to know:
 
