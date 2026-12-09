@@ -768,3 +768,97 @@ func TestClients_VerifyTheChallengeResource_UnlessTheOptionsSayNot(t *testing.T)
 		t.Fatal(err)
 	}
 }
+
+// The signing key version a wrapped DEK records is outside its signature, so whoever can write a
+// key file chooses it: a wrapper told which version signs accepts no other.
+func TestUnwrap_UnderASigningVersionNamedAtConstruction_RefusesAnyOtherVersion_WithoutCallingKeyVault(t *testing.T) {
+	vault := newFakeVault(t)
+	pinned := vault.current(signName)
+	wrapper := newWrapperOver(t, vault, wrapKeyID, signKeyID+"/"+pinned)
+	dek := random(32)
+	wrapped := wrapWith(t, wrapper, dek)
+
+	// One the pinned version signed reveals.
+	revealed := make([]byte, 32)
+	if n, err := wrapper.Unwrap(t.Context(), wrapped, revealed); err != nil || n != 32 || !bytes.Equal(revealed, dek) {
+		t.Fatalf("%d, %v; want the DEK", n, err)
+	}
+
+	// One genuinely signed by another version of the same key - a version someone added - does not.
+	other := vault.rotate(t, signName)
+	byOther := wrapWith(t, newWrapper(t, vault), random(32))
+	if _, signedBy := envelopeVersions(t, byOther); signedBy != other {
+		t.Fatalf("signed by %s; want %s", signedBy, other)
+	}
+	calls := len(vault.recorded())
+	result := filled(32)
+	_, err := wrapper.Unwrap(t.Context(), byOther, result)
+	kvErr := requireKeyVaultError(t, err, fmt.Sprintf("The wrapped DEK records that version %s of '%s' signed it, which isn't a signing key version this wrapper accepts: ...", other, signName))
+	if kvErr.Op != "verify" || kvErr.KeyID != signKeyID+"/"+other || kvErr.Err != nil {
+		t.Errorf("Op %q, KeyID %q, Err %v", kvErr.Op, kvErr.KeyID, kvErr.Err)
+	}
+	if len(vault.recorded()) != calls {
+		t.Error("Key Vault was called")
+	}
+	if !hkdfguard.IsZero(result) {
+		t.Error("the result was not zeroed")
+	}
+}
+
+func TestUnwrap_AcceptsTheSigningVersionsListed_BesidesTheOneNamed(t *testing.T) {
+	vault := newFakeVault(t)
+	earlier := vault.current(signName)
+	dek := random(32)
+	before := wrapWith(t, newWrapper(t, vault), dek)
+	current := vault.rotate(t, signName)
+
+	// The identifier moved to the new version; key files signed by the earlier one are still in use.
+	wrapper := newWrapperOver(t, vault, wrapKeyID, signKeyID+"/"+current, Options{SigningKeyVersions: []string{strings.ToUpper(earlier)}})
+	revealed := make([]byte, 32)
+	if n, err := wrapper.Unwrap(t.Context(), before, revealed); err != nil || n != 32 || !bytes.Equal(revealed, dek) {
+		t.Fatalf("%d, %v; want the DEK signed by the listed version", n, err)
+	}
+	after := wrapWith(t, wrapper, random(32))
+	if _, err := wrapper.Unwrap(t.Context(), after, revealed); err != nil {
+		t.Fatalf("signed by the version named: %v", err)
+	}
+
+	// Listed without a version in the identifier, they are the only ones accepted.
+	onlyEarlier := newWrapperOver(t, vault, wrapKeyID, signKeyID, Options{SigningKeyVersions: []string{earlier}})
+	if _, err := onlyEarlier.Unwrap(t.Context(), before, revealed); err != nil {
+		t.Fatalf("signed by the only version listed: %v", err)
+	}
+	if _, err := onlyEarlier.Unwrap(t.Context(), after, revealed); !errors.Is(err, ErrKeyVault) {
+		t.Fatalf("signed by a version not listed: %v", err)
+	}
+}
+
+func TestNew_RefusesASigningKeyVersionThatIsntOne(t *testing.T) {
+	for _, version := range []string{"", "current", "0123456789abcdef", strings.Repeat("g", 32), strings.Repeat("a", 33)} {
+		_, err := New(wrapKeyID, signKeyID, &fakeCredential{}, Options{SigningKeyVersions: []string{version}})
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("%q: %v", version, err)
+		}
+	}
+}
+
+func TestUnwrap_RefusesAWrappedDEKOverTheKeyFileLimit_WithoutCallingKeyVault(t *testing.T) {
+	vault := newFakeVault(t)
+	wrapper := newWrapper(t, vault)
+	// Well formed, so only its size refuses it.
+	unsigned := mustBuild(t, vault.current(wrapName), random(hkdfguard.MaxWrappedKeyBytes))
+	oversized := make([]byte, len(unsigned)+keyVersionLength+signatureLength)
+	if _, err := write(unsigned, vault.current(signName), random(signatureLength), oversized, testFail); err != nil {
+		t.Fatal(err)
+	}
+	result := filled(32)
+
+	_, err := wrapper.Unwrap(t.Context(), oversized, result)
+	requireKeyVaultError(t, err, fmt.Sprintf("A wrapped DEK is at most %d bytes; got %d.", hkdfguard.MaxWrappedKeyBytes, len(oversized)))
+	if len(vault.recorded()) != 0 {
+		t.Error("Key Vault was called")
+	}
+	if !hkdfguard.IsZero(result) {
+		t.Error("the result was not zeroed")
+	}
+}

@@ -196,3 +196,30 @@ func TestNew_ChecksTheVaultCredentialAndOptions(t *testing.T) {
 		t.Fatalf("the defaults: %v", err)
 	}
 }
+
+// azsecrets takes only a 200 as success, and turns any other status into an error quoting the body:
+// a secret answered with another 2xx - by a proxy in front of Key Vault, say - must be out of the
+// body before the SDK sees it.
+func TestASecretAnsweredWithAnother2xx_NeverReachesTheSDK_OrItsError(t *testing.T) {
+	const secret = "s3cret-value-in-a-2xx"
+	for _, status := range []int{http.StatusCreated, http.StatusAccepted, http.StatusNonAuthoritativeInfo} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			vault := newFakeVault()
+			vault.rawBody = `{"value":"` + secret + `","id":"` + vaultURL + `secrets/Item/0123456789abcdef0123456789abcdef"}`
+			vault.rawStatus = status
+			w, err := New(vaultURL, fakeCredential{}, pipelinetest.NewProtector(t), []string{"Item"}, Options{ClientOptions: vault.options()})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := w.PullSecrets(t.Context()); err != nil && strings.Contains(err.Error(), secret) {
+				t.Fatalf("the error quotes the secret: %v", err)
+			}
+			for _, body := range vault.bodies() {
+				if strings.Contains(body, secret) {
+					t.Fatalf("the SDK was given the secret: %s", body)
+				}
+			}
+		})
+	}
+}

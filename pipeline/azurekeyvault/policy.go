@@ -28,7 +28,7 @@ var emptyObject = []byte("{}")
 
 // capturePolicy takes the secret out of a Get Secret response before azsecrets can turn it into a
 // string. It acts only on a request whose context carries a capture (ReadSecret's): it stops azcore
-// buffering that response, so a 200's body comes straight off the network into a buffer of the
+// buffering that response, so a 2xx's body comes straight off the network into a buffer of the
 // writer's own (pipeline.ReadBody), its value is encrypted - whole and by key - and the buffer
 // zeroed, and the SDK is given an empty object in its place. Any other response to such a request -
 // Key Vault's 401 challenge, an error - is buffered as azcore would have, for the SDK's error
@@ -52,7 +52,9 @@ func (capturePolicy) Do(req *policy.Request) (*http.Response, error) {
 	if err != nil || resp.Body == nil {
 		return resp, err
 	}
-	if resp.StatusCode != http.StatusOK {
+	// Every 2xx, not only 200: the SDK turns any other status into an *azcore.ResponseError quoting
+	// the body, so a 2xx body it refuses must already be blanked.
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		if _, err := runtime.Payload(resp); err != nil {
 			return resp, err
 		}
