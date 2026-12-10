@@ -13,8 +13,8 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.1
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys v1.6.0
-	github.com/runsecure/hkdfguard-go v0.9.1
-	github.com/runsecure/hkdfguard-go/securefile v0.9.1
+	github.com/runsecure/hkdfguard-go v0.9.2
+	github.com/runsecure/hkdfguard-go/securefile v0.9.2
 	golang.org/x/sys v0.51.0
 )
 
