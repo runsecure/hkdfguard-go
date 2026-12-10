@@ -20,6 +20,13 @@
 #
 # Usage: scripts/tag-release.sh
 
+# Run by bash, however it was started: zsh doesn't split words the way this relies on, and sh
+# (bash in POSIX mode) can't read process substitution. Before anything else, so nothing below is
+# read by the wrong shell.
+if [ -z "${BASH_VERSION:-}" ] || case ":${SHELLOPTS:-}:" in *:posix:*) true ;; *) false ;; esac; then
+    exec /usr/bin/env bash "$0" "$@"
+fi
+
 set -euo pipefail
 
 # The version to release, with the v.
@@ -54,6 +61,12 @@ MODULES=(
 REQUIRES_BRANCH="release/${VERSION}-requires"
 
 cd "$(dirname "$0")/.."
+
+# Go is needed by scripts/release-tag.sh and the module checks; its installer puts it here without
+# always adding it to PATH.
+if ! command -v go >/dev/null && [[ -x /usr/local/go/bin/go ]]; then
+    PATH="${PATH}:/usr/local/go/bin"
+fi
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -107,8 +120,8 @@ prepare_requires() {
     fi
     git rev-parse -q --verify "refs/heads/${REQUIRES_BRANCH}" >/dev/null &&
         die "a local branch ${REQUIRES_BRANCH} already exists but isn't on GitHub; push it, or delete it (git branch -D ${REQUIRES_BRANCH}) and run this again"
-    command -v go >/dev/null || die "go is not on PATH (export PATH=\"\$PATH:/usr/local/go/bin\")"
 
+    command -v go >/dev/null || die "go is not on PATH, and not in /usr/local/go/bin"
     echo "Creating ${REQUIRES_BRANCH} from origin/develop."
     git switch -q -c "${REQUIRES_BRANCH}" origin/develop
     git ls-files '*go.mod' | while read -r gomod; do
@@ -140,7 +153,9 @@ $(stale_requires)"
 # tag_and_push is step 2: tag main's commit, then push the tags GitHub doesn't have.
 tag_and_push() {
     checkout_main
-    local head dir tag remote to_create="" to_push=""
+    command -v go >/dev/null || die "go is not on PATH, and not in /usr/local/go/bin"
+    local head dir tag remote
+    local -a to_create=() to_push=()
     head="$(git rev-parse HEAD)"
     echo "on main at $(git log -1 --format='%h %s')"
 
@@ -151,38 +166,39 @@ tag_and_push() {
         if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             [[ $(git rev-parse "${tag}^{commit}") == "${head}" ]] || die "local tag ${tag} is not on main's HEAD; delete it (git tag -d ${tag}) and run this again"
         else
-            to_create="${to_create} ${tag}"
+            to_create+=("${tag}")
         fi
-        [[ -n ${remote} ]] || to_push="${to_push} ${tag}"
+        [[ -n ${remote} ]] || to_push+=("${tag}")
     done
 
-    if [[ -n ${to_create} ]]; then
+    # Each array is expanded only when it has entries: bash before 4.4 (macOS's is 3.2) calls an
+    # empty one unbound under set -u.
+    if [[ ${#to_create[@]} -gt 0 ]]; then
         # Check every module before creating any tag, so a failure leaves none behind.
-        for tag in ${to_create}; do
+        for tag in "${to_create[@]}"; do
             scripts/release-tag.sh "${tag}" >/dev/null || die "${tag} can't be released (scripts/release-tag.sh, above)"
         done
-        for tag in ${to_create}; do
+        for tag in "${to_create[@]}"; do
             git tag "${tag}"
         done
-        echo "tagged $(echo ${to_create} | wc -w | tr -d ' ') modules at ${VERSION}"
+        echo "tagged ${#to_create[@]} modules at ${VERSION}"
     fi
 
-    if [[ -z ${to_push} ]]; then
+    if [[ ${#to_push[@]} -eq 0 ]]; then
         echo "All ${#MODULES[@]} modules are tagged ${VERSION} on GitHub; nothing to do."
         return
     fi
 
-    local count answer=""
-    count="$(echo ${to_push} | wc -w | tr -d ' ')"
+    local answer=""
     echo
-    echo "Ready to push ${count} tags for ${VERSION}, on $(git log -1 --format='%h %s')."
+    echo "Ready to push ${#to_push[@]} tags for ${VERSION}, on $(git log -1 --format='%h %s')."
     echo "Each starts a release, and a published version can't be taken back."
     read -r -p "Push them now? [y/N] " answer || true
     if [[ ${answer} != [yY] && ${answer} != [yY][eE][sS] ]]; then
         echo "Not pushed. The tags are created here; run this again to push them."
         return
     fi
-    for tag in ${to_push}; do
+    for tag in "${to_push[@]}"; do
         git push -q origin "refs/tags/${tag}"
         echo "pushed ${tag}"
     done
