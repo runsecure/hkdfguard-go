@@ -1,6 +1,7 @@
 package azurekeyvault
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,9 +32,10 @@ type fakeVault struct {
 	unexpected []string          // every other request, as "METHOD path"
 	bodiesSeen []string          // every response body the SDK parsed
 
-	failWith int    // when set, an authorized Get Secret is answered with this status and an error body
-	rawBody  string // when set, an authorized Get Secret is answered with this body as it is
-	onGet    func() // runs inside every authorized Get Secret before it answers, e.g. to hold it open
+	failWith  int    // when set, an authorized Get Secret is answered with this status and an error body
+	rawBody   string // when set, an authorized Get Secret is answered with this body as it is
+	rawStatus int    // the status rawBody is answered with; 200 when zero
+	onGet     func() // runs inside every authorized Get Secret before it answers, e.g. to hold it open
 }
 
 func newFakeVault() *fakeVault { return &fakeVault{secrets: map[string]string{}} }
@@ -89,7 +91,7 @@ func (v *fakeVault) Do(req *http.Request) (*http.Response, error) {
 	name := path[1]
 	v.mu.Lock()
 	v.gets = append(v.gets, name)
-	onGet, failWith, rawBody := v.onGet, v.failWith, v.rawBody
+	onGet, failWith, rawBody, rawStatus := v.onGet, v.failWith, v.rawBody, v.rawStatus
 	value, found := v.secrets[strings.ToLower(name)]
 	v.mu.Unlock()
 	if onGet != nil {
@@ -99,7 +101,7 @@ func (v *fakeVault) Do(req *http.Request) (*http.Response, error) {
 	case failWith != 0:
 		return respond(req, failWith, `{"error":{"code":"Forbidden","message":"Refused in a test."}}`), nil
 	case rawBody != "":
-		return respond(req, http.StatusOK, rawBody), nil
+		return respond(req, cmp.Or(rawStatus, http.StatusOK), rawBody), nil
 	case !found:
 		return respond(req, http.StatusNotFound,
 			fmt.Sprintf(`{"error":{"code":"SecretNotFound","message":"A secret with (name/id) %s was not found in this key vault."}}`, name)), nil

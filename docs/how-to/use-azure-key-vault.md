@@ -140,11 +140,26 @@ if err != nil {
 }
 ```
 
+> **Security:** Always set a context, and use a different one for each application. Without one, a
+> wrapped DEK is bound only to the KMS key, so any key file wrapped under that key is accepted,
+> including one made for another application. A context does not bind the key's version in the key
+> ring: an older key file for the same application is still accepted in a newer version's slot.
+> Only the trust checks on where the key file is stored prevent that, so keep key files writable
+> by administrators and your deployment account alone.
+
 - **Give key identifiers without a version.** Each key file records the versions Key Vault reports
   having used, so both keys can be rotated in Key Vault with no change here: new key files are made
   under the new versions, and old ones keep naming theirs. Keep an old version enabled for as long
   as key files made with it are in use. To pin a version instead, add it to the identifier
   (`.../keys/myapp-wrap/<version>`).
+- **A version on the signing key identifier also limits which key files are accepted.** The signing
+  key version a key file records isn't covered by its signature, so with a version in the
+  identifier `Unwrap` refuses a key file recording any other - without it, someone able to add a
+  version to the signing key, but not to sign with yours, could sign a key file of their own. When
+  you move the identifier to a new version while key files signed by the earlier one are still in
+  use, list the earlier one in `Options.SigningKeyVersions`. With no version in the identifier and
+  none listed, any version of the signing key is accepted, so restrict who can create or import
+  versions of it.
 - **The context** is bound into every key file's signature and must be given again, exactly, to
   reveal it. Use one value per application, so a key file made for one can't be used by another
   that shares the keys. It isn't secret.

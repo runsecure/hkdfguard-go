@@ -128,6 +128,9 @@ re-revealed in the background, fail-closed refresh policy, per-key encryption bu
 `PipelineDataProtector`. Ciphertext is byte-compatible with the .NET port. Failures callers act on
 use the cipher-neutral errors in `hkdfguard` (`ErrAuthenticationFailed`, `ErrKeyAccessSuspended`,
 `ErrEncryptionLimitReached`, `ErrClosed`), so another cipher module can replace it unchanged.
+Each background refresh has one refresh interval to finish: its context ends then, so a network
+KMS call that hangs is cancelled and the next refresh starts afresh. A refresh that reveals a
+different key than the provider started with is never used and counts as a failed refresh.
 
 #### Encryption budget
 
@@ -157,16 +160,28 @@ Go port of `HkdfGuard.KeyWrapping.V1`: a `hkdfguard.KeyWrapper` over the OS's na
 library (TPM2 on Linux, Secure Enclave on macOS, Platform Crypto Provider on Windows). The library
 is loaded only from its fixed install location, after verifying path ownership and permissions,
 the code signature (Authenticode / Developer ID), and the dynamic linker's environment; after
-loading, the file the OS actually mapped must be the verified one on every platform. On macOS
-the per-user location is found from the account database, never `$HOME`, and the library must be
-at least version 0.9.0 (its `LC_ID_DYLIB` current version, covered by the signature), so an older
-signed release can't be planted in its place. On Windows the same 0.9.0 floor applies to
+loading, the file the OS actually mapped must be the verified one on every platform. Every
+platform's library must be release 0.9.2 or later. On macOS that is its `LC_ID_DYLIB` current
+version, covered by the signature, so an older
+signed release can't be planted in its place. A second signature pass checks revocation and
+refuses a library whose signing certificate Apple has revoked; a host that can't reach Apple's
+revocation servers still starts. The load is refused if a `DYLD_LIBRARY_PATH` directory holds a
+file named like the library or like any library it uses, and the file mapped must be the same
+file (device and inode) that was verified, unmodified since. macOS can't verify and load in one
+step, so these checks catch a file swapped around the load but can't stop code already running
+as the file's owner. The library is therefore loaded only from the system-wide install, which
+root owns; the per-user install (`~/.hkdfguard/v1`) is not loaded. A developer with no
+system-wide install can build with `-tags hkdfguard_macos_user_install` to load it (its location
+comes from the account database, never `$HOME`); never deploy a binary built that way. On
+Windows the same 0.9.2 floor applies to
 `HkdfGuard.dll`'s signed version resource, and a DLL with none is refused. On Linux, before
 loading, the process's own dynamic linker is asked in list mode (`ld.so --list`, what `ldd` uses)
 where it would find every library `libhkdfguard.so.1` pulls in; each must pass the same ownership
 checks, so a dependency found somewhere writable is refused before any of its code runs. The Linux
 library is not content-pinned; verify a release with Sigstore/cosign (`gh attestation verify`)
-before installing it.
+before installing it. It carries no version of its own either, so its 0.9.2 floor is checked
+against the installed `libhkdfguard1` package's version in dpkg's database
+(`/var/lib/dpkg/status`); a library dpkg has no installed record of is refused.
 
 Certificate revocation: on Windows, once the signature and its pins have passed, the loader asks
 WinVerifyTrust once more, now checking revocation across the signing chain and allowed to fetch
@@ -565,6 +580,12 @@ for development. `certificate.Validator` refuses a native source on another oper
 subject that isn't a distinguished name, a relative path and an unprotected key file, listing every
 failure in one `*certificate.ValidationError` (`certificate.ErrInvalidOptions`).
 
+A store certificate is chosen by subject: of those valid now, the one that expires last. Two
+optional `StoreOptions` fields narrow the choice, and the other ports don't have them yet:
+`Issuer` is the issuer distinguished name the certificate must carry, and `Thumbprint` pins one
+exact certificate by its SHA-256 (or SHA-1) hash. A pinned thumbprint doesn't follow a renewal.
+When the chosen certificate's private key can't be opened, the next match is tried.
+
 ```go
 loader := certificate.NewLoader(secrets, certificate.LoaderOptions{}) // secrets: any hkdfguard.ProtectedReadOnlyCache
 cert, err := loader.LoadContext(ctx, &certificate.Options{
@@ -630,7 +651,10 @@ context is cancelled, is killed with its whole process group. `ReadLoadedCredent
 credential systemd decrypted for the service (`LoadCredentialEncrypted=`) from its in-memory
 credentials directory under /run. `systemdcredentials.Source` is a
 `hkdfguard.ProtectedReadOnlyCache` over both - loaded credentials first, then encrypted files - for
-`options/certificate`'s password, say:
+`options/certificate`'s password, say. `Decrypt` reads the encrypted file itself, through
+`securefile.ReadTrustedFile`, and passes it to `systemd-creds` on stdin: a file that anyone but root
+(or `Options.Trust`) could have replaced is refused (`securefile.ErrUntrusted`), since the
+encryption doesn't say who made it - anyone with access to the TPM can seal a TPM-only credential.
 
 ```go
 credentials, err := systemdcredentials.New(systemdcredentials.Options{})
@@ -644,7 +668,7 @@ A name is 1-255 ASCII letters, digits, `.`, `_` and `-`, not `.` or `..` and not
 key) or TPM access; an unprivileged service uses `LoadCredentialEncrypted=` or `--user` credentials
 (`Options.UserScope`, systemd 256+). The unit tests run a fake `systemd-creds`, and the process
 runner against the test binary itself, on any OS; the real `systemd-creds` round trip runs on Linux
-when `HKDFGUARD_TEST_SYSTEMD_CREDS` is 1. Depends on the root module only.
+when `HKDFGUARD_TEST_SYSTEMD_CREDS` is 1. Depends on the root module and `securefile`.
 
 ### `securefile` (separate module)
 
@@ -658,7 +682,9 @@ location checks to any other file - secret files, certificates - with only a cal
 limit, read at most one byte past whatever the file reports: the port of the .NET `TrustedFile`.
 
 - **Windows:** the file must be on a local fixed drive, reached through real folders (no symbolic
-  link, junction, mount point or substituted drive; 8.3 short names are expanded first), and it
+  link, junction, mount point or substituted drive; 8.3 short names are expanded first). Each
+  folder, and the file, is checked for being a link from the drive root down before anything is
+  opened through it, so a link to another machine is refused without contacting it. It
   and every folder above it must be owned by, and modifiable only by, SYSTEM, Administrators,
   TrustedInstaller or a trusted principal. Owner and DACL are read with `golang.org/x/sys/windows`
   (no cgo); the file's own through the handle it is read from, opened with read sharing only.
@@ -668,7 +694,11 @@ limit, read at most one byte past whatever the file reports: the port of the .NE
   `O_NOFOLLOW` and must still be a regular file. ACL write grants count too: on Linux every named
   user and group a group-writable item's POSIX access ACL lets write must be trusted; on macOS
   every user and group an allow entry of any item's extended ACL (`chmod +a`) lets write, delete,
-  rewrite the ACL or take ownership must be, so `everyone allow write` is refused.
+  rewrite the ACL or take ownership must be, so `everyone allow write` is refused. Each must also
+  be on a filesystem where that ownership is this machine's to enforce: a network filesystem (NFS,
+  SMB, 9p, Ceph and the like), a folder shared with a virtual machine's host, a macOS volume
+  mounted with ownership ignored, and a FUSE filesystem served by anyone but root or a trusted user
+  are refused.
 - **Everywhere, for a key file:** 1 to `hkdfguard.MaxWrappedKeyBytes` bytes, and not what looks
   like an unwrapped key (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its
   hex or base64). A trusted file is held only to its caller's limit, and may be empty.

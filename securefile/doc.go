@@ -2,7 +2,7 @@
 // written or replaced it - the native library's hkdfguard_open_file checks, made in Go - for a key
 // wrapper with no native library to read through, such as keywrapping/awskms. It is the Go port of
 // the .NET HkdfGuard.SecureFile library, and applies the same rules as it and the Node, Python and
-// Java ports.
+// Java ports - and, beyond them, refuses filesystems whose ownership can't be relied on (below).
 //
 // ReadTrustedKeyFile reads; KeyFileTrust says who, besides the operating system's administrators,
 // may have written the file. ReadTrustedFile and ParseTrustedFile read any other file - a secret
@@ -10,7 +10,7 @@
 // of a key file's rules about its contents: only a length limit the caller sets (the Go port of the
 // .NET TrustedFile). It runs on Windows, Linux and Apple silicon Macs with no native
 // HkdfGuard library installed and without cgo: on Linux and macOS the checks are lstat, readlink,
-// open with O_NOFOLLOW and fstat (golang.org/x/sys/unix), plus the POSIX access ACL (lgetxattr) on
+// open with O_NOFOLLOW, fstat and statfs (golang.org/x/sys/unix), plus the POSIX access ACL (lgetxattr) on
 // Linux and the extended ACL (libSystem's acl_get_link_np, called as x/sys/unix calls libc) on
 // macOS; on Windows they are Win32 calls - owner
 // and DACL, reparse points, final path, drive type - made through golang.org/x/sys/windows.
@@ -22,7 +22,9 @@
 //
 //   - Windows: the file must be on a local fixed drive, reached through real folders (no symbolic
 //     link, junction, mount point or substituted drive; an 8.3 short name that exists is expanded
-//     first), and it and every folder above it must be owned by, and modifiable only by, SYSTEM,
+//     first). Every folder, and the file, is checked for being a link from the drive root down
+//     before anything is opened through it, so a link to another machine is refused without that
+//     machine being contacted. It and every folder above it must be owned by, and modifiable only by, SYSTEM,
 //     Administrators, TrustedInstaller or a trusted principal. The drive root is held only to what
 //     could rename or delete what is beneath it. The file's owner and DACL are read through the
 //     handle it is read from, opened with read sharing only.
@@ -35,6 +37,11 @@
 //     lets write, delete, add or remove entries, rewrite the ACL or take ownership must be - so
 //     "everyone allow write" is refused. Deny entries, and entries only passed on to new children,
 //     are ignored; an entry that can't be read or mapped to a user or group refuses the location.
+//     Each must also be on a filesystem where the owner and mode are this machine's to enforce:
+//     a network filesystem (NFS, SMB, 9p, Ceph, AFS, Lustre and the like), a folder a virtual
+//     machine shares with its host, and a macOS volume mounted with ownership ignored are refused,
+//     and so is a FUSE filesystem unless root or a trusted user serves it (on Linux the mount's
+//     user_id in /proc/self/mountinfo; on macOS the user who mounted it).
 //   - Everywhere: the contents must be 1 to hkdfguard.MaxWrappedKeyBytes bytes - never more than one
 //     byte past that is read - and must not look like an unwrapped key (32 raw bytes, optionally
 //     followed by one line ending (LF or CRLF), or a 32-byte key as hex or base64).

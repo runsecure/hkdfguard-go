@@ -8,14 +8,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // The macOS loader's system-call layer against the real filesystem and Security framework.
 
 func TestDarwin_TheInstalledLibrary_PassesEveryCheck(t *testing.T) {
 	home, _ := os.UserHomeDir()
-	path, isSystem, err := macChoosePath(darwinProbe, home)
+	path, isSystem, err := macChoosePath(darwinProbe, home, macUserInstallAllowed)
 	if err != nil {
 		t.Skipf("the native library is not installed: %v", err)
 	}
@@ -67,6 +72,106 @@ func TestDarwin_AUserWritableTemporaryDirectory_FailsTheLocationCheck(t *testing
 	requireUntrusted(t, macVerifyLocation(resolved, darwinStatus, []uint32{0}), "owned by uid")
 }
 
+func TestDarwin_TheKernelNamesTheFileMappedAtAnAddress(t *testing.T) {
+	// This test's own code is mapped from the test executable.
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(executable, &st); err != nil {
+		t.Fatal(err)
+	}
+	want := darwinIdentity(&st)
+	code := unsafe.Pointer(reflect.ValueOf(TestDarwin_TheKernelNamesTheFileMappedAtAnAddress).Pointer())
+
+	device, inode, known := darwinMappedFile(code)
+
+	if !known || device != want.device || inode != want.inode {
+		t.Errorf("mapped file = device %d, inode %d, known %v; the executable is device %d, inode %d", device, inode, known, want.device, want.inode)
+	}
+	if err := macVerifyMappedFile(executable, want, device, inode, known); err != nil {
+		t.Errorf("the executable's own code: %v", err)
+	}
+
+	if _, _, known := darwinMappedFile(nil); known {
+		t.Error("a nil address was reported as mapped from a file")
+	}
+	heap := make([]byte, 1)
+	if _, _, known := darwinMappedFile(unsafe.Pointer(&heap[0])); known {
+		t.Error("heap memory was reported as mapped from a file")
+	}
+}
+
+func TestDarwin_OpeningTheLibrary_DescribesTheFile_AndRefusesALinkOrADirectory(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, macFileName)
+	if err := os.WriteFile(path, []byte("not a library"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	file, identity, err := darwinOpenLibrary(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := darwinFileIdentity(file); err != nil || again != identity || identity != darwinIdentity(&st) || identity.size != 13 {
+		t.Errorf("identity = %+v, again %+v (%v), lstat %+v", identity, again, err, darwinIdentity(&st))
+	}
+
+	// A write shows, even through the handle opened before it.
+	if err := os.WriteFile(path, []byte("something else"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	after, err := darwinFileIdentity(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireUntrusted(t, macVerifyUnchanged(path, identity, after, after), "modified")
+
+	link := filepath.Join(directory, "link.dylib")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := darwinOpenLibrary(link); err == nil {
+		t.Error("a symbolic link was opened")
+	}
+	_, _, err = darwinOpenLibrary(directory)
+	requireUntrusted(t, err, "not a regular file")
+}
+
+func TestDarwin_LoadedImages_IncludeThisExecutable_AndSearchDirectoriesAreAbsolute(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	images := darwinLoadedImages()
+	if !slices.Contains(images, executable) && !slices.Contains(images, resolved) {
+		t.Errorf("%d images, none of them %s", len(images), executable)
+	}
+
+	directory := t.TempDir() // under /var, a link to /private/var
+	resolvedDirectory, err := filepath.EvalSymlinks(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := darwinSearchDirectories(":" + directory + "/:")
+	if !slices.Contains(got, directory) || !slices.Contains(got, resolvedDirectory) {
+		t.Errorf("search directories = %q, want %q and %q", got, directory, resolvedDirectory)
+	}
+	if got := darwinSearchDirectories(""); len(got) != 0 {
+		t.Errorf("no search path gave %q", got)
+	}
+}
+
 func TestDarwin_ProbeDistinguishesMissingFromPresent(t *testing.T) {
 	if errno := darwinProbe("/"); errno != 0 {
 		t.Errorf("probe('/') = %d", errno)
@@ -105,7 +210,7 @@ func platformTestEnvironment() testEnvironment {
 // would choose.
 func darwinProvisioningTool() (string, error) {
 	home, _ := os.UserHomeDir()
-	path, _, err := macChoosePath(darwinProbe, home)
+	path, _, err := macChoosePath(darwinProbe, home, macUserInstallAllowed)
 	if err != nil {
 		return "", err
 	}

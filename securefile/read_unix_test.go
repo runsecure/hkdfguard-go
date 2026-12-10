@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/keyfiledir"
@@ -201,4 +202,32 @@ func TestUnixKeyFile_RefusesAFileThisAccountMayNotRead(t *testing.T) {
 	writeUnixKeyFile(t, path, wrapped(), 0o200) // write-only
 	_, err := readUnix(t, path, trustThisUser())
 	requireKeyFileError(t, err, fs.ErrPermission, "Could not open key file", "EACCES")
+}
+
+func TestUnixKeyFile_ReportsTheModificationTimeOfTheFileItRead(t *testing.T) {
+	key := wrapped()
+	path := filepath.Join(keyFileDirectory(t), "v1.key")
+	writeUnixKeyFile(t, path, key, 0o600)
+	written := time.Now().Add(-400 * 24 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(path, written, written); err != nil {
+		t.Fatal(err)
+	}
+
+	got, modified, err := ReadTrustedKeyFileWithModTime(t.Context(), path, trustThisUser())
+
+	if err != nil || !bytes.Equal(got, key) {
+		t.Fatalf("read %x, %v; want the key", got, err)
+	}
+	if !modified.Equal(written) {
+		t.Errorf("modified %v, want %v", modified, written)
+	}
+}
+
+func TestUnixKeyFile_ARefusedFile_ReportsNoModificationTime(t *testing.T) {
+	_, modified, err := ReadTrustedKeyFileWithModTime(t.Context(), "/hkdfguard-missing/v1.key", trustThisUser())
+
+	requireKeyFileError(t, err, fs.ErrNotExist)
+	if !modified.IsZero() {
+		t.Errorf("modified %v for a file that was not read", modified)
+	}
 }

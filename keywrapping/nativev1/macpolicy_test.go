@@ -136,14 +136,16 @@ const (
 )
 
 func TestMacChoosePath_PrefersTheSystemInstall_EvenWhenAUserInstallExists(t *testing.T) {
-	path, isSystem, err := macChoosePath(func(string) int { return present }, macHome)
+	for _, allowUserInstall := range []bool{false, true} {
+		path, isSystem, err := macChoosePath(func(string) int { return present }, macHome, allowUserInstall)
 
-	if err != nil || path != macSystemPath || !isSystem {
-		t.Errorf("got %q, %v, %v", path, isSystem, err)
+		if err != nil || path != macSystemPath || !isSystem {
+			t.Errorf("allowUserInstall %v: got %q, %v, %v", allowUserInstall, path, isSystem, err)
+		}
 	}
 }
 
-func TestMacChoosePath_UsesTheUserInstall_OnlyWhenThereIsNoSystemInstall(t *testing.T) {
+func TestMacChoosePath_NeverUsesTheUserInstall_UnlessTheBinaryWasBuiltTo(t *testing.T) {
 	user := macUserPath(macHome)
 	for _, systemErrno := range []int{errnoENOENT, errnoENOTDIR} {
 		path, isSystem, err := macChoosePath(func(p string) int {
@@ -151,7 +153,73 @@ func TestMacChoosePath_UsesTheUserInstall_OnlyWhenThereIsNoSystemInstall(t *test
 				return present
 			}
 			return systemErrno
-		}, macHome)
+		}, macHome, false)
+
+		if path != "" || isSystem {
+			t.Errorf("errno %d: chose %q, %v", systemErrno, path, isSystem)
+		}
+		// Not installed, rather than untrusted: nothing was found where the library is loaded
+		// from. The message says the per-user copy was seen, why it isn't used, and what to do.
+		if !errors.Is(err, ErrNotInstalled) {
+			t.Fatalf("errno %d: error = %v, want ErrNotInstalled", systemErrno, err)
+		}
+		for _, want := range []string{macSystemPath, user, "not loaded", "system-wide", macUserInstallBuildTag} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("errno %d: error %q does not mention %q", systemErrno, err, want)
+			}
+		}
+	}
+}
+
+func TestMacChoosePath_WithoutTheUserInstall_NothingAboutItChangesTheOutcome(t *testing.T) {
+	// Absent, unreadable, or under a home that isn't absolute: the answer is the same "not
+	// installed", naming only the system location.
+	for _, home := range []string{macHome, "", "relative/home"} {
+		for _, userErrno := range []int{errnoENOENT, errnoENOTDIR, eACCES, 62 /* ELOOP */, 5 /* EIO */} {
+			_, _, err := macChoosePath(func(p string) int {
+				if p == macSystemPath {
+					return errnoENOENT
+				}
+				if !strings.HasPrefix(p, "/") {
+					return present // a relative home's install must never be noticed, let alone used
+				}
+				return userErrno
+			}, home, false)
+
+			if !errors.Is(err, ErrNotInstalled) || !strings.Contains(err.Error(), macSystemPath) || strings.Contains(err.Error(), macUserDirectoryUnderHome) {
+				t.Errorf("home %q, errno %d: error = %v", home, userErrno, err)
+			}
+		}
+	}
+}
+
+func TestMacTheUserInstall_IsNotAllowed_InAnOrdinaryBuild(t *testing.T) {
+	if macUserInstallBuildTag != "hkdfguard_macos_user_install" {
+		t.Errorf("the build tag is %q; the documentation names hkdfguard_macos_user_install", macUserInstallBuildTag)
+	}
+	if macUserInstallAllowed {
+		t.Skipf("built with -tags %s", macUserInstallBuildTag)
+	}
+	_, _, err := macChoosePath(func(p string) int {
+		if p == macSystemPath {
+			return errnoENOENT
+		}
+		return present
+	}, macHome, macUserInstallAllowed)
+	if !errors.Is(err, ErrNotInstalled) {
+		t.Errorf("error = %v, want ErrNotInstalled", err)
+	}
+}
+
+func TestMacChoosePath_BuiltToAllowIt_UsesTheUserInstall_OnlyWhenThereIsNoSystemInstall(t *testing.T) {
+	user := macUserPath(macHome)
+	for _, systemErrno := range []int{errnoENOENT, errnoENOTDIR} {
+		path, isSystem, err := macChoosePath(func(p string) int {
+			if p == user {
+				return present
+			}
+			return systemErrno
+		}, macHome, true)
 
 		if err != nil || path != user || isSystem {
 			t.Errorf("errno %d: got %q, %v, %v", systemErrno, path, isSystem, err)
@@ -160,36 +228,38 @@ func TestMacChoosePath_UsesTheUserInstall_OnlyWhenThereIsNoSystemInstall(t *test
 }
 
 func TestMacChoosePath_WhenTheSystemInstallCannotBeExamined_RefusesInsteadOfFallingBack(t *testing.T) {
-	for _, errno := range []int{eACCES, 62 /* ELOOP */, 5 /* EIO */} {
-		var probed []string
-		_, _, err := macChoosePath(func(p string) int { probed = append(probed, p); return errno }, macHome)
+	for _, allowUserInstall := range []bool{false, true} {
+		for _, errno := range []int{eACCES, 62 /* ELOOP */, 5 /* EIO */} {
+			var probed []string
+			_, _, err := macChoosePath(func(p string) int { probed = append(probed, p); return errno }, macHome, allowUserInstall)
 
-		requireUntrusted(t, err, macSystemPath, fmt.Sprintf("errno %d", errno))
-		if !slices.Equal(probed, []string{macSystemPath}) {
-			t.Errorf("probed %v; the user install must never be considered", probed)
+			requireUntrusted(t, err, macSystemPath, fmt.Sprintf("errno %d", errno))
+			if !slices.Equal(probed, []string{macSystemPath}) {
+				t.Errorf("probed %v; the user install must never be considered", probed)
+			}
 		}
 	}
 }
 
-func TestMacChoosePath_WhenTheUserInstallCannotBeExamined_Refuses(t *testing.T) {
+func TestMacChoosePath_BuiltToAllowIt_WhenTheUserInstallCannotBeExamined_Refuses(t *testing.T) {
 	_, _, err := macChoosePath(func(p string) int {
 		if p == macSystemPath {
 			return errnoENOENT
 		}
 		return eACCES
-	}, macHome)
+	}, macHome, true)
 
 	requireUntrusted(t, err, macUserPath(macHome))
 }
 
-func TestMacChoosePath_WithNeitherInstallUsable_ReportsNotInstalledNamingBothLocations(t *testing.T) {
+func TestMacChoosePath_BuiltToAllowIt_WithNeitherInstallUsable_ReportsNotInstalledNamingBothLocations(t *testing.T) {
 	for _, home := range []string{macHome, "", "relative/home"} {
 		_, _, err := macChoosePath(func(p string) int {
 			if !strings.HasPrefix(p, "/") && strings.HasSuffix(p, ".dylib") {
 				return present // a relative home's install must never be used
 			}
 			return errnoENOENT
-		}, home)
+		}, home, true)
 
 		if !errors.Is(err, ErrNotInstalled) || !strings.Contains(err.Error(), macSystemPath) || !strings.Contains(err.Error(), ".hkdfguard/v1/libhkdfguard.dylib") {
 			t.Errorf("home %q: error = %v", home, err)
@@ -346,7 +416,7 @@ func TestMacTheCodeRequirement_PinsTheHkdfGuardTeam(t *testing.T) {
 
 func TestMacVerifySignature_PassesTheRequirement_AndAcceptsSuccess(t *testing.T) {
 	var checked string
-	err := macVerifySignature("/x.dylib", func(_, requirement string) int32 { checked = requirement; return 0 })
+	err := macVerifySignature("/x.dylib", func(_, requirement string, _ bool) int32 { checked = requirement; return 0 })
 
 	if err != nil || checked != macCodeRequirement {
 		t.Errorf("error = %v, requirement = %q", err, checked)
@@ -355,7 +425,7 @@ func TestMacVerifySignature_PassesTheRequirement_AndAcceptsSuccess(t *testing.T)
 
 func TestMacVerifySignature_RefusesAnyFailure(t *testing.T) {
 	for _, status := range []int32{-67050 /* errSecCSReqFailed */, -67062 /* errSecCSUnsigned */} {
-		err := macVerifySignature("/x.dylib", func(string, string) int32 { return status })
+		err := macVerifySignature("/x.dylib", func(string, string, bool) int32 { return status })
 
 		requireUntrusted(t, err, "MFW3T8R8J3", fmt.Sprint(status))
 	}
@@ -380,7 +450,7 @@ func TestMacRefuseShadowing_Refuses_WhenADyldVariableThatInjectsOrSubstitutesCod
 				return "/tmp/inject.dylib"
 			}
 			return ""
-		}, func(string) bool { return false })
+		}, func(string) bool { return false }, nil)
 
 		requireUntrusted(t, err, variable)
 	}
@@ -388,7 +458,7 @@ func TestMacRefuseShadowing_Refuses_WhenADyldVariableThatInjectsOrSubstitutesCod
 
 func TestMacRefuseShadowing_Allows_WhenNothingOnDyldLibraryPathHasTheLibrarysName(t *testing.T) {
 	for _, searchPath := range []string{"", "/opt/lib:/usr/local/lib"} {
-		if err := macRefuseShadowing(dyldLibraryPath(searchPath), func(string) bool { return false }); err != nil {
+		if err := macRefuseShadowing(dyldLibraryPath(searchPath), func(string) bool { return false }, macTestDependencies); err != nil {
 			t.Errorf("%q: %v", searchPath, err)
 		}
 	}
@@ -397,7 +467,7 @@ func TestMacRefuseShadowing_Allows_WhenNothingOnDyldLibraryPathHasTheLibrarysNam
 func TestMacRefuseShadowing_Refuses_WhenADyldLibraryPathDirectoryHoldsTheLibrarysName(t *testing.T) {
 	const decoy = "/tmp/decoy/libhkdfguard.dylib"
 	for _, searchPath := range []string{"/tmp/decoy", "/opt/lib:/tmp/decoy/:/usr/local/lib"} {
-		err := macRefuseShadowing(dyldLibraryPath(searchPath), func(p string) bool { return p == decoy })
+		err := macRefuseShadowing(dyldLibraryPath(searchPath), func(p string) bool { return p == decoy }, nil)
 
 		requireUntrusted(t, err, decoy, "DYLD_LIBRARY_PATH")
 	}
@@ -405,11 +475,114 @@ func TestMacRefuseShadowing_Refuses_WhenADyldLibraryPathDirectoryHoldsTheLibrary
 
 func TestMacRefuseShadowing_ConsultsOnlyTheDyldVariablesItChecks(t *testing.T) {
 	var asked []string
-	_ = macRefuseShadowing(func(name string) string { asked = append(asked, name); return "" }, func(string) bool { return true })
+	_ = macRefuseShadowing(func(name string) string { asked = append(asked, name); return "" }, func(string) bool { return true }, nil)
 
 	if !slices.Equal(asked, append(slices.Clone(macRefusedDyldVariables), "DYLD_LIBRARY_PATH")) {
 		t.Errorf("asked %v", asked)
 	}
+}
+
+// What a release build links: a library and a framework, by absolute system path.
+var macTestDependencies = []string{"/usr/lib/libSystem.B.dylib", "/System/Library/Frameworks/Security.framework/Versions/A/Security"}
+
+func TestMacRefuseShadowing_Refuses_WhenADyldLibraryPathDirectoryHoldsTheNameOfALibraryItUses(t *testing.T) {
+	for _, decoy := range []string{"/tmp/decoy/libSystem.B.dylib", "/tmp/decoy/Security"} {
+		err := macRefuseShadowing(dyldLibraryPath("/opt/lib:/tmp/decoy/"), func(p string) bool { return p == decoy }, macTestDependencies)
+
+		requireUntrusted(t, err, decoy, "DYLD_LIBRARY_PATH")
+	}
+}
+
+func TestMacVerifyNewImages_RefusesAnythingLoadedFromADyldLibraryPathDirectory(t *testing.T) {
+	before := []string{"/usr/lib/libSystem.B.dylib", "/opt/lib/libmine.dylib"}
+	directories := []string{"/opt/lib", "/tmp/decoy", "/private/tmp/decoy"}
+
+	// Loaded before the call, the library itself, and a system library: all fine.
+	after := append(slices.Clone(before), macSystemPath, "/usr/lib/libobjc.A.dylib")
+	if err := macVerifyNewImages(macSystemPath, before, after, directories); err != nil {
+		t.Errorf("nothing was replaced: %v", err)
+	}
+
+	replaced := append(slices.Clone(after), "/private/tmp/decoy/libobjc.A.dylib")
+	requireUntrusted(t, macVerifyNewImages(macSystemPath, before, replaced, directories), "/private/tmp/decoy/libobjc.A.dylib", "DYLD_LIBRARY_PATH")
+
+	// With no DYLD_LIBRARY_PATH nothing can have been replaced that way.
+	if err := macVerifyNewImages(macSystemPath, before, replaced, nil); err != nil {
+		t.Errorf("no search path: %v", err)
+	}
+}
+
+func TestMacVerifySignature_ChecksRevocationInASecondPass_AndRefusesOnlyADefiniteRevocation(t *testing.T) {
+	revocationPass := func(status int32) error {
+		passes := 0
+		err := macVerifySignature("/x.dylib", func(_, _ string, enforceRevocation bool) int32 {
+			passes++
+			if enforceRevocation != (passes == 2) {
+				t.Errorf("pass %d: enforceRevocation = %v", passes, enforceRevocation)
+			}
+			if enforceRevocation {
+				return status
+			}
+			return 0
+		})
+		if passes != 2 {
+			t.Errorf("status %d: %d passes, want 2", status, passes)
+		}
+		return err
+	}
+
+	for _, revoked := range []int32{-2147409652 /* CSSMERR_TP_CERT_REVOKED */, -67820 /* errSecCertificateRevoked */} {
+		requireUntrusted(t, revocationPass(revoked), "revoked", "/x.dylib")
+	}
+	// Success, and every answer that isn't a definite revocation - a host that can't reach
+	// Apple's revocation servers must still start.
+	for _, status := range []int32{0, -2147408941, -67635, -1} {
+		if err := revocationPass(status); err != nil {
+			t.Errorf("status %d: %v", status, err)
+		}
+	}
+}
+
+func TestMacVerifySignature_SkipsTheRevocationPass_WhenTheSignatureIsRefused(t *testing.T) {
+	passes := 0
+	err := macVerifySignature("/x.dylib", func(string, string, bool) int32 { passes++; return -67050 })
+
+	requireUntrusted(t, err)
+	if passes != 1 {
+		t.Errorf("%d passes, want 1", passes)
+	}
+}
+
+func TestMacVerifyMappedFile_RequiresTheFileThatWasVerified(t *testing.T) {
+	verified := macFileIdentity{device: 16777234, inode: 4242, size: 1 << 20, modified: [2]int64{1700000000, 5}, changed: [2]int64{1700000001, 6}}
+
+	if err := macVerifyMappedFile(macSystemPath, verified, 16777234, 4242, true); err != nil {
+		t.Errorf("the verified file: %v", err)
+	}
+	requireUntrusted(t, macVerifyMappedFile(macSystemPath, verified, 16777234, 4243, true), "inode 4243", "unloaded")
+	requireUntrusted(t, macVerifyMappedFile(macSystemPath, verified, 16777235, 4242, true), "device 16777235")
+	requireUntrusted(t, macVerifyMappedFile(macSystemPath, verified, 0, 0, false), probeExport)
+}
+
+func TestMacVerifyUnchanged_RefusesAFileWrittenOrReplacedAroundTheLoad(t *testing.T) {
+	verified := macFileIdentity{device: 16777234, inode: 4242, size: 1 << 20, modified: [2]int64{1700000000, 5}, changed: [2]int64{1700000001, 6}}
+
+	if err := macVerifyUnchanged(macSystemPath, verified, verified, verified); err != nil {
+		t.Errorf("untouched: %v", err)
+	}
+
+	// Written in place: the change time moves even when the modification time is put back.
+	rewritten := verified
+	rewritten.changed = [2]int64{1700000002, 0}
+	requireUntrusted(t, macVerifyUnchanged(macSystemPath, verified, rewritten, verified), "modified")
+	resized := verified
+	resized.size++
+	requireUntrusted(t, macVerifyUnchanged(macSystemPath, verified, resized, verified), "modified")
+
+	// Renamed aside: the open file is untouched, but the path names another.
+	other := verified
+	other.inode = 4243
+	requireUntrusted(t, macVerifyUnchanged(macSystemPath, verified, verified, other), "replaced")
 }
 
 func TestMacVerifyLoadedImage(t *testing.T) {

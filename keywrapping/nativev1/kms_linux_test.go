@@ -31,6 +31,41 @@ func installedLinuxLibraryPath(t *testing.T) string {
 	return ""
 }
 
+func TestLinuxSystem_ThePackageDatabase_WhereThereIsOne_IsTrustedAndRead(t *testing.T) {
+	if linuxProbe(linuxPackageStatusPath) != 0 {
+		t.Skipf("no dpkg database at %s", linuxPackageStatusPath)
+	}
+
+	status, err := linuxReadPackageStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// libc6 is installed for the process's architecture on every dpkg host.
+	architecture := linuxPackageArchitecture(runtime.GOARCH)
+	if architecture == "" {
+		t.Skipf("no package for %s", runtime.GOARCH)
+	}
+	version, found := linuxInstalledPackageVersion(status, "libc6", architecture)
+	if !found || version == "" {
+		t.Fatalf("libc6 for %s not found among %d bytes of %s", architecture, len(status), linuxPackageStatusPath)
+	}
+	t.Logf("libc6 %s", version)
+}
+
+func TestLinuxSystem_TheInstalledLibrary_IsAtLeastTheMinimumVersion(t *testing.T) {
+	path := installedLinuxLibraryPath(t)
+
+	status, err := linuxReadPackageStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := linuxRequireMinimumVersion(path, linuxPackageArchitecture(runtime.GOARCH), status); err != nil {
+		t.Fatal(err)
+	}
+	version, _ := linuxInstalledPackageVersion(status, linuxPackageName, linuxPackageArchitecture(runtime.GOARCH))
+	t.Logf("installed %s %s", linuxPackageName, version)
+}
+
 func resolveReal(path string, expected fileType, allowMissing bool) (string, bool, error) {
 	return linuxResolveTrusted(path, expected, linuxStatus, linuxReadLink, allowMissing)
 }

@@ -88,7 +88,9 @@ type RemoteOptions struct {
 // keys - share one fetch, made with the context of the lookup that started it: a lookup whose own
 // context ends stops waiting, and one whose shared fetch failed only because the starter's context
 // ended starts a new fetch. A cached value is kept for the life of the cache: a later fetch of the
-// same secret adds keys that weren't cached yet, but never replaces one that was.
+// same secret adds keys that weren't cached yet, but never replaces one that was - except one whose
+// key the ring has retired, which can no longer be read: looking it up fetches its secret again,
+// and that fetch replaces every value of the secret that is under a retired key.
 //
 // Encryption, name binding and key rotation are as for every cache here, which matches names
 // ignoring ASCII case, so keys - and, under Exact, secret names - are stored under a case-escaped
@@ -232,6 +234,24 @@ func unescapeCase(entry string) string {
 	return b.String()
 }
 
+// LoggedNames is every name a failure looking name up could quote (diagnostics.NameDeriver): name,
+// the secret it belongs to as the secret store is asked for it, and its key. A collection this
+// cache is a source of removes them all from the failure it records.
+func (c *RemoteCache) LoggedNames(name string) []string {
+	names := []string{name}
+	secret, key, hasKey := strings.Cut(name, string(KeySeparator))
+	names = append(names, secret)
+	if hasKey {
+		names = append(names, key)
+	} else if c.defaultKey != "" {
+		names = append(names, c.defaultKey)
+	}
+	if entry, ok := c.entryName(name); ok {
+		names = append(names, c.namesIn(entry)...)
+	}
+	return names
+}
+
 // namesIn is every name a failure looking up entry - a secret's entry name, and possibly '#' and a
 // case-escaped key - could quote: the entry name, the secret's own name, and the key, as given.
 func (c *RemoteCache) namesIn(entry string) []string {
@@ -280,9 +300,10 @@ func (c *RemoteCache) populate(ctx context.Context, secretEntry string) (bool, e
 		return false, nil
 	}
 
-	// A fetch that began just after another finished may find values already stored; keep those.
+	// A fetch that began just after another finished may find values already stored; keep those,
+	// but not one under a retired key.
 	for entry, value := range sink.values {
-		c.store.entries.LoadOrStore(matchKey(entry), value)
+		c.store.keep(ctx, matchKey(entry), value)
 	}
 	cachevalue.RecordPopulate(ctx, diagnostics.ResultSuccess)
 	return true, nil

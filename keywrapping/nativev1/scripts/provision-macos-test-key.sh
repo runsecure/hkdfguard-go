@@ -7,9 +7,10 @@
 # Safe to run repeatedly. It never wraps a DEK and never touches a key file.
 #
 # Before running the tool, the script checks that it is the signed HkdfGuard tool from the install
-# location the library loader uses (system-wide first, then per-user), under the same anchor,
-# Developer ID and team the loader requires of the library (macCodeRequirement in macpolicy.go),
-# so an impostor is never run.
+# location the library loader uses, under the same anchor, Developer ID and team the loader
+# requires of the library (macCodeRequirement in macpolicy.go), so an impostor is never run. The
+# loader uses the system-wide install. With only a per-user install the script still provisions,
+# but the tests then find the library only when built with -tags hkdfguard_macos_user_install.
 #
 # Run it as the account that runs the tests, never with sudo: in the native library's legacy
 # keychain mode the KEK lives in the login keychain of whoever provisions it.
@@ -57,11 +58,15 @@ case "${1-}" in
     *) die "unknown argument '$1' (expected --remove or nothing)" ;;
 esac
 
-# The install the loader would use: the system one whenever it exists, else the per-user one.
+# The install the loader would use: the system one whenever it exists. Else the per-user one,
+# which only a binary built with the hkdfguard_macos_user_install tag loads.
+user_install=false
 if [[ -e "${SYSTEM_DIR}/${LIBRARY}" ]]; then
     install_dir="${SYSTEM_DIR}"
 elif [[ -e "${USER_DIR}/${LIBRARY}" ]]; then
     install_dir="${USER_DIR}"
+    user_install=true
+    note "no system-wide install; using the per-user one at ${USER_DIR}"
 else
     die "the HkdfGuard native library is not installed at '${SYSTEM_DIR}' or '${USER_DIR}'; install the native package first"
 fi
@@ -100,3 +105,12 @@ Done. Run the native integration tests from keywrapping/nativev1; they find ${SE
 
 The first native call from each freshly built test binary shows a keychain dialog: click "Always Allow".
 EOT
+
+if ${user_install}; then
+    cat <<EOT
+
+This is a per-user install, which the Go library loads only in a binary built for it:
+
+  CGO_ENABLED=1 go test -tags hkdfguard_macos_user_install ./...
+EOT
+fi

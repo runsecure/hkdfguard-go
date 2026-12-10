@@ -6,6 +6,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
@@ -253,6 +254,15 @@ func (w *KeyWrapper) GenerateAndWrap(ctx context.Context, result []byte) (int, e
 // can't be trusted fails with securefile.ErrInvalidTrust.
 func (w *KeyWrapper) ReadKeyFile(ctx context.Context, path string) ([]byte, error) {
 	return securefile.ReadTrustedKeyFile(ctx, path, w.keyFileTrust)
+}
+
+var _ hkdfguard.KeyFileModTimeReader = (*KeyWrapper)(nil)
+
+// ReadKeyFileWithModTime is ReadKeyFile, also returning when the key file was last modified, taken
+// from the open file that was read (hkdfguard.KeyFileModTimeReader). dek.Build uses it as the key
+// file's age.
+func (w *KeyWrapper) ReadKeyFileWithModTime(ctx context.Context, path string) ([]byte, time.Time, error) {
+	return securefile.ReadTrustedKeyFileWithModTime(ctx, path, w.keyFileTrust)
 }
 
 // requestContext is a fresh copy of the encryption context per request, so nothing the SDK (or a

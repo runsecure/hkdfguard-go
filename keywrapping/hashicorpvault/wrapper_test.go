@@ -1012,3 +1012,80 @@ func TestNew_RefusesAClientThatDoesntVerifyTLS(t *testing.T) {
 		}
 	})
 }
+
+func TestNew_RefusesAClientWhoseSRVLookupWouldChooseTheHost(t *testing.T) {
+	lookedUp := newClientAt(t, "https://vault.example.com", func(c *api.Config) { c.SRVLookup = true })
+	if _, err := New(lookedUp, testKeyName, Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "SRV") {
+		t.Errorf("got %v; want ErrInvalidArgument", err)
+	}
+	// An address with a port is never looked up.
+	withPort := newClientAt(t, "https://vault.example.com:8200", func(c *api.Config) { c.SRVLookup = true })
+	if _, err := New(withPort, testKeyName, Options{}); err != nil {
+		t.Errorf("an address with a port: %v", err)
+	}
+}
+
+func TestKeyWrapper_ChecksSRVLookupAgainOnEveryCall(t *testing.T) {
+	fake := newFakeTransit(t)
+	client := fake.newClient(t)
+	wrapper := newWrapper(t, client)
+	if err := client.SetAddress("https://localhost"); err != nil {
+		t.Fatal(err)
+	}
+	client.SetSRVLookup(true)
+	result := filled(32)
+	if _, err := wrapper.Unwrap(t.Context(), []byte("vault:v1:AAAA"), result); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "SRV") {
+		t.Errorf("got %v; want ErrInvalidArgument", err)
+	}
+	if len(fake.recorded()) != 0 {
+		t.Errorf("%d requests; want none", len(fake.recorded()))
+	}
+}
+
+func TestNew_RefusesAnAddressWithNoHost(t *testing.T) {
+	client := newClientAt(t, "https://vault.example.com:8200", nil)
+	for _, address := range []string{"https://", "https:///v1"} {
+		if err := client.SetAddress(address); err != nil {
+			continue // the client refused it first
+		}
+		if _, err := New(client, testKeyName, Options{}); !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("%s: %v; want ErrInvalidArgument", address, err)
+		}
+	}
+}
+
+func TestNew_AsksCheckRedirectAsNetHTTPDoes_AndTreatsAPanicAsFollowing(t *testing.T) {
+	fake := newFakeTransit(t)
+	// A CheckRedirect may read the response that redirected: net/http always sets it.
+	readsResponse := newClientAt(t, fake.server.URL, func(c *api.Config) {
+		c.HttpClient.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+			if req.Response.StatusCode == http.StatusTemporaryRedirect {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		}
+	})
+	if _, err := New(readsResponse, testKeyName, Options{}); err != nil {
+		t.Errorf("a CheckRedirect that reads the response: %v", err)
+	}
+	panics := newClientAt(t, fake.server.URL, func(c *api.Config) {
+		c.HttpClient.CheckRedirect = func(*http.Request, []*http.Request) error { panic("no") }
+	})
+	if _, err := New(panics, testKeyName, Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "follows redirects") {
+		t.Errorf("a CheckRedirect that panics: %v; want ErrInvalidArgument", err)
+	}
+}
+
+func TestKeyWrapper_WithAllowRedirects_StillFollowsNoRedirectToPlainHTTPElsewhere(t *testing.T) {
+	fake := newFakeTransit(t)
+	location := "http://vault.example.com:8200/v1/transit/encrypt/" + testKeyName
+	fake.setAnswer(func(transitRequest, int) (int, http.Header, string, bool) {
+		return http.StatusTemporaryRedirect, http.Header{"Location": {location}}, "", true
+	})
+	wrapper := newWrapper(t, fake.newClient(t), Options{AllowRedirects: true})
+	_, err := wrapper.Wrap(t.Context(), random(32), make([]byte, 512))
+	requireVaultError(t, err, "...a redirect to "+location+", which isn't followed even with Options.AllowRedirects...")
+	if len(fake.recorded()) != 1 {
+		t.Errorf("%d requests; want 1", len(fake.recorded()))
+	}
+}

@@ -297,3 +297,30 @@ func TestExpandShortNames_ExpandsTheLongestLeadingPartThatExists_KeepingTheRest(
 		}
 	}
 }
+
+func TestPathPrefixes_ListEveryItemFromTheDriveRootDown(t *testing.T) {
+	for path, want := range map[string][]string{
+		`C:\HkdfGuardKeys\myapp\v1.key`: {`C:\HkdfGuardKeys`, `C:\HkdfGuardKeys\myapp`, `C:\HkdfGuardKeys\myapp\v1.key`},
+		`C:\v1.key`:                     {`C:\v1.key`},
+		`C:\keys\`:                      {`C:\keys`},
+		`C:\`:                           nil,
+		`\\server\share\v1.key`:         nil, // refused by its form before this is asked
+		``:                              nil,
+	} {
+		if got := pathPrefixes(path); !slices.Equal(got, want) {
+			t.Errorf("%q: %q; want %q", path, got, want)
+		}
+	}
+}
+
+func TestWindowsTrustedPrincipals_RefuseTheAccountsUnrelatedServicesShare(t *testing.T) {
+	for _, sid := range []string{"S-1-5-19", "S-1-5-20", "S-1-5-80-0", "S-1-5-113"} {
+		if !isNeverTrusted(sid) {
+			t.Errorf("%s may be trusted", sid)
+		}
+	}
+	// A service's own SID names that service alone.
+	if isNeverTrusted(sidTrustedInstaller) {
+		t.Error("a single service's SID is refused")
+	}
+}

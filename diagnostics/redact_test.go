@@ -33,6 +33,12 @@ func TestLoggedError_WithSensitiveLoggingOff_RemovesEveryNameInEverySpelling(t *
 		{[]string{"a b"}, "path a%20b and query a+b and raw 'a b'", "path [redacted] and query [redacted] and raw '[redacted]'"},
 		{[]string{"db"}, "db-password and mydb and db_x stay; 'db' and /db/ go", "db-password and mydb and db_x stay; '[redacted]' and /[redacted]/ go"},
 		{[]string{"x", "y"}, "x then y", "[redacted] then [redacted]"},
+		// A service may attach something of its own to the name: Secrets Manager's ARN suffix.
+		{[]string{"prod/db"}, "arn:aws:secretsmanager:eu-west-1:111122223333:secret:prod/db-AbCdEf not found",
+			"arn:aws:secretsmanager:eu-west-1:111122223333:secret:[redacted]-AbCdEf not found"},
+		{[]string{"api_key"}, "versions/api_key_v2 and myapi_key1", "versions/[redacted]_v2 and my[redacted]1"},
+		// Whatever the order given, a name inside a longer one never leaves the rest behind.
+		{[]string{"prod", "prod/db", "prod/db#key"}, "no 'prod/db#key' in prod/db", "no '[redacted]' in [redacted]"},
 		{[]string{""}, "nothing to do", "nothing to do"},
 	} {
 		got := Cache.LoggedError(errors.New(tc.message), tc.names...)
@@ -50,5 +56,25 @@ func TestLoggedError_DoesNotWrapTheOriginal(t *testing.T) {
 	}
 	if Cache.LoggedError(nil, "name") != nil {
 		t.Error("nil error became non-nil")
+	}
+}
+
+type prefixingSource struct{ prefix string }
+
+func (s prefixingSource) LoggedNames(name string) []string {
+	return []string{name, s.prefix + name}
+}
+
+func TestLoggedNames_AreTheNameAndWhateverEachSourceDerivesFromIt_Once(t *testing.T) {
+	sources := []any{prefixingSource{"app/"}, struct{}{}, prefixingSource{"team/"}, prefixingSource{"app/"}}
+
+	got := LoggedNames("db", sources...)
+
+	want := []string{"db", "app/db", "team/db"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got := LoggedNames[any]("db"); len(got) != 1 || got[0] != "db" {
+		t.Errorf("no sources: %q", got)
 	}
 }

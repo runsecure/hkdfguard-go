@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/hashicorp/vault/api"
@@ -75,6 +76,11 @@ type Options struct {
 	// wherever the redirect points. Set it only when every address a redirect could lead to may see
 	// the token, such as an HA cluster whose standbys redirect to the active node rather than
 	// forward. Default false: no redirect is ever followed, and one is reported as an *Error.
+	//
+	// Even with it set, the redirect *api.Client follows is refused when it points to an address a
+	// request may never go to - anything but https, or http on a loopback address. Redirects the
+	// client's own HTTP client follows (a CheckRedirect that lets them through) are out of the
+	// wrapper's sight, and are not checked.
 	AllowRedirects bool
 }
 
@@ -149,7 +155,8 @@ var _ hkdfguard.KeyWrapper = (*KeyWrapper)(nil)
 // No call is made until the wrapper is used.
 //
 // It fails with ErrInvalidArgument when client is nil; its address isn't https (or http on a
-// loopback address or a Unix socket), or holds credentials, a query or a fragment; its HTTP client
+// loopback address or a Unix socket), or holds credentials, a query or a fragment; it looks its
+// host up in DNS SRV records (SRVLookup) and its address has no port; its HTTP client
 // follows redirects and Options.AllowRedirects isn't set; keyName isn't 1-MaxKeyNameLength ASCII
 // letters, digits, '-', '_' and '.' (and not "." or ".."); the mount path isn't one; or the
 // context is too long or not UTF-8.
@@ -175,6 +182,9 @@ func New(client *api.Client, keyName string, options Options) (*KeyWrapper, erro
 		return nil, invalidArgument("The context is %d bytes in UTF-8; at most %d are allowed.", len(options.Context), MaxContextLength)
 	}
 	if err := checkAddress(client.Address()); err != nil {
+		return nil, err
+	}
+	if err := checkSRVLookup(client); err != nil {
 		return nil, err
 	}
 	if reason := vaultcheck.TLSVerification(client.CloneConfig().HttpClient); reason != "" {
@@ -290,6 +300,15 @@ func (w *KeyWrapper) GenerateAndWrap(ctx context.Context, result []byte) (int, e
 // can't be trusted fails with securefile.ErrInvalidTrust.
 func (w *KeyWrapper) ReadKeyFile(ctx context.Context, path string) ([]byte, error) {
 	return securefile.ReadTrustedKeyFile(ctx, path, w.keyFileTrust)
+}
+
+var _ hkdfguard.KeyFileModTimeReader = (*KeyWrapper)(nil)
+
+// ReadKeyFileWithModTime is ReadKeyFile, also returning when the key file was last modified, taken
+// from the open file that was read (hkdfguard.KeyFileModTimeReader). dek.Build uses it as the key
+// file's age.
+func (w *KeyWrapper) ReadKeyFileWithModTime(ctx context.Context, path string) ([]byte, time.Time, error) {
+	return securefile.ReadTrustedKeyFileWithModTime(ctx, path, w.keyFileTrust)
 }
 
 // wrapOwned encrypts key - the wrapper's own slice, which the caller zeroes - from a request body

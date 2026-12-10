@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -23,14 +24,15 @@ const (
 )
 
 // openOnPlatform wires the windowsrules.go rules to real files through Win32, then hands consume a
-// read function over the open file and the full path to name in its messages; exercised by the
+// read function over the open file, the full path to name in its messages, and when the open file
+// was last written (from its handle, so it is this file's and no other's); exercised by the
 // Windows-only real-file tests. noun is what the messages call the file ("key file").
-func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(read readFunc, name string) error) error {
+func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(read readFunc, name string, modified time.Time) error) error {
 	trusted, err := trustedPrincipals(trust, canonicalSID, accountName)
 	if err != nil {
 		return err
 	}
-	full, err := fullPath(path, noun)
+	full, err := absolutePath(path, noun)
 	if err != nil {
 		return err
 	}
@@ -40,6 +42,13 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 	}
 	if err := verifyPathForm(full, driveType); err != nil {
 		return err
+	}
+	// Before anything is opened through the path, or a short name on it expanded: both follow links.
+	if err := verifyNoLinkOnPath(full, noun); err != nil {
+		return err
+	}
+	if strings.Contains(full, "~") {
+		full = expandShortNames(full, longPath)
 	}
 
 	// Read sharing only: refused if another process has it open for writing, and no one can open
@@ -87,20 +96,58 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 		}
 	}
 
+	var information windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(file, &information); err != nil {
+		return readFailure(full, noun, err)
+	}
+
 	return consume(func(buffer []byte) (int, error) {
 		var read uint32
 		if err := windows.ReadFile(file, buffer, &read, nil); err != nil {
 			return 0, readFailure(full, noun, err)
 		}
 		return int(read), nil
-	}, full)
+	}, full, time.Unix(0, information.LastWriteTime.Nanoseconds()))
 }
 
-// fullPath is what .NET's Path.GetFullPath returns: GetFullPathNameW's absolute, normalized form (a
-// relative path resolved against the working directory), with every 8.3 short name that exists on
-// disk expanded to its long name. A short name for something that doesn't exist stays short, and
-// the final-path check then refuses it.
-func fullPath(path, noun string) (string, error) {
+// verifyNoLinkOnPath refuses a path on which a folder, or the file itself, is a symbolic link,
+// junction or other reparse point - without following one. Each item is examined from the drive
+// root down (GetFileAttributesW describes a link, never its target), so nothing is ever looked up
+// through an item that hasn't been examined, and a link to another machine is refused before
+// Windows would sign in to it. An item that isn't there ends the walk: opening the file then
+// reports it missing, and passes through no link to do so.
+//
+// This is what keeps the open from reaching elsewhere, not what makes the location trusted: that
+// is the checks made once the file is open, which hold even if a folder is swapped for a link in
+// between - something only an account those checks refuse could do.
+func verifyNoLinkOnPath(full, noun string) error {
+	for _, item := range pathPrefixes(full) {
+		attributes, err := attributesOf(item)
+		switch {
+		case err == nil:
+		case errors.Is(err, windows.ERROR_FILE_NOT_FOUND), errors.Is(err, windows.ERROR_PATH_NOT_FOUND), errors.Is(err, windows.ERROR_INVALID_NAME):
+			return nil
+		case errors.Is(err, windows.ERROR_ACCESS_DENIED):
+			return keyFileError(fs.ErrPermission, full, "%s '%s': this account may not examine '%s'.", capitalized(noun), full, item)
+		default:
+			var errno windows.Errno
+			errors.As(err, &errno)
+			return untrustedWindows(full, "'%s' could not be examined (Windows error %d), so it can't be told from a symbolic link, junction or other reparse point",
+				item, uint32(errno))
+		}
+		if err := verifyNotReparsePoint(attributes, full, item); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// absolutePath is GetFullPathNameW's absolute, normalized form of path (a relative one resolved
+// against the working directory): arithmetic on the text, which looks nothing up on disk. With
+// every 8.3 short name that exists on disk then expanded to its long name (expandShortNames) it is
+// what .NET's Path.GetFullPath returns. A short name for something that doesn't exist stays short,
+// and the final-path check then refuses it.
+func absolutePath(path, noun string) (string, error) {
 	pointer, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return "", readFailure(path, noun, err)
@@ -113,11 +160,7 @@ func fullPath(path, noun string) (string, error) {
 	if length == 0 || length >= uint32(len(buffer)) {
 		return "", readFailure(path, noun, windows.ERROR_FILENAME_EXCED_RANGE)
 	}
-	full := windows.UTF16ToString(buffer[:length])
-	if strings.Contains(full, "~") {
-		return expandShortNames(full, longPath), nil
-	}
-	return full, nil
+	return windows.UTF16ToString(buffer[:length]), nil
 }
 
 // longPath is GetLongPathNameW - every 8.3 short name expanded - or false when it fails, as it
@@ -147,15 +190,20 @@ func getDriveType(root string) uint32 {
 // fileAttributes is GetFileAttributesW - the item's own attributes, a link not followed - or
 // invalidFileAttributes (every bit set, the reparse-point bit included) when it can't be read.
 func fileAttributes(path string) uint32 {
-	pointer, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return invalidFileAttributes
-	}
-	attributes, err := windows.GetFileAttributes(pointer)
+	attributes, err := attributesOf(path)
 	if err != nil {
 		return invalidFileAttributes
 	}
 	return attributes
+}
+
+// attributesOf is GetFileAttributesW: the item's own attributes, a link not followed.
+func attributesOf(path string) (uint32, error) {
+	pointer, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return invalidFileAttributes, err
+	}
+	return windows.GetFileAttributes(pointer)
 }
 
 // openFile opens the file for reading with read sharing only - refused if another process has

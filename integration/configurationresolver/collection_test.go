@@ -1,6 +1,7 @@
 package configurationresolver
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -486,4 +488,128 @@ func TestCollection_Members_RejectNilArguments(t *testing.T) {
 	}
 	wantPanic("Add(nil)", func() { collection.Add(nil) })
 	wantPanic("AddValueProvider(nil)", func() { collection.AddValueProvider(nil) })
+}
+
+// failingSecretStore is a cache.SecretStore whose every fetch fails the way a secret store's own
+// errors do: quoting the secret it was asked for, and the request URL holding it.
+type failingSecretStore struct{}
+
+func (failingSecretStore) IsValidName(string) bool { return true }
+func (failingSecretStore) Fetch(_ context.Context, name string, _ *cache.SecretSink) error {
+	return fmt.Errorf("couldn't read '%s': GET https://store/v1/%s: 503", name, name)
+}
+
+func TestCollection_AFailureFetchingATemplatesItem_IsRecordedWithoutThatItemsName_UnlessSensitiveLoggingIsOn(t *testing.T) {
+	for _, sensitive := range []bool{false, true} {
+		recorder := tracetest.NewSpanRecorder()
+		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		previousProvider := otel.GetTracerProvider()
+		otel.SetTracerProvider(provider)
+		previousLogging := diagnostics.Cache.SensitiveLoggingEnabled()
+		diagnostics.Cache.SetSensitiveLogging(sensitive)
+
+		remote, err := cache.NewRemote(newRing(t), failingSecretStore{}, cache.RemoteOptions{Matching: cache.Exact})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The name looked up is "conn"; the failure is about the secret its template names.
+		collection := newCollection(t, ResolvingOptions{}).
+			Add(newPlainSource("conn", "Host=db.internal;Password=${prod/Db#Api-Key}")).
+			Add(remote)
+
+		_, err = collection.Decrypt(bg, "conn", make([]byte, 64))
+		diagnostics.Cache.SetSensitiveLogging(previousLogging)
+		otel.SetTracerProvider(previousProvider)
+		_ = provider.Shutdown(bg)
+
+		if err == nil || !strings.Contains(err.Error(), "prod/Db") {
+			t.Fatalf("the caller's error should still name the secret: %v", err)
+		}
+		var recorded strings.Builder
+		for _, span := range recorder.Ended() {
+			recorded.WriteString(span.Status().Description + "\n")
+			for _, event := range span.Events() {
+				for _, attr := range event.Attributes {
+					recorded.WriteString(attr.Value.Emit() + "\n")
+				}
+			}
+		}
+		if !strings.Contains(recorded.String(), "503") {
+			t.Fatalf("sensitive=%v: no span recorded the failure: %q", sensitive, recorded.String())
+		}
+		if named := strings.Contains(strings.ToLower(recorded.String()), "prod/db"); named != sensitive {
+			t.Errorf("sensitive=%v: spans recorded %q", sensitive, recorded.String())
+		}
+	}
+}
+
+func TestCollection_AValuesOnlySource_AnswersItsValuesExactlyAsStored_AndLooksNothingUp(t *testing.T) {
+	trusted := newPlainSource("password", "s3cret")
+	// Whoever writes here tries to reveal a secret in another source, and stores a real secret
+	// that happens to hold the token's sequences.
+	writable := newPlainSource(
+		"greeting", "hello ${password}",
+		"generated", "a${b}c$${d}")
+	collection := newCollection(t, ResolvingOptions{}).Add(trusted).AddValuesOnly(writable)
+
+	for name, want := range map[string]string{"greeting": "hello ${password}", "generated": "a${b}c$${d}"} {
+		for range 2 {
+			if got := decryptString(t, collection, name); got != want {
+				t.Errorf("%s = %q, want it exactly as stored: %q", name, got, want)
+			}
+		}
+	}
+	if count := trusted.lengthLookupCount("b") + trusted.decryptCount("b") + trusted.decryptCount("password"); count != 0 {
+		t.Errorf("a values-only source's value made the collection look %d things up in another source", count)
+	}
+}
+
+func TestCollection_ATemplate_MayNameAValueInAValuesOnlySource(t *testing.T) {
+	templates := newPlainSource("conn", "Host=db.internal;Password=${password}")
+	// The secret itself holds "${": it is inserted as it is, never resolved again.
+	secrets := newPlainSource("password", "p${x}w")
+	collection := newCollection(t, ResolvingOptions{}).Add(templates).AddValuesOnly(secrets)
+
+	if got := decryptString(t, collection, "conn"); got != "Host=db.internal;Password=p${x}w" {
+		t.Errorf("conn = %q", got)
+	}
+}
+
+func TestCollection_ValuesOnlySources_KeepTheirPlaceInTheOrder(t *testing.T) {
+	// The first source holding a name answers it, values-only or not.
+	first := newPlainSource("shared", "literal ${password}")
+	second := newPlainSource("shared", "template ${password}", "password", "s3cret")
+	collection := newCollection(t, ResolvingOptions{}).AddValuesOnly(first).Add(second)
+
+	if got := decryptString(t, collection, "shared"); got != "literal ${password}" {
+		t.Errorf("shared = %q", got)
+	}
+}
+
+func TestCollection_AValueThatIsOnlyAnEscapedItem_ResolvesToTheLiteralText(t *testing.T) {
+	source := newPlainSource(
+		"literal", "$${not-an-item}",
+		"mixed", "$${literal} and ${host}",
+		"host", "db.internal")
+	collection := newCollection(t, ResolvingOptions{}).Add(source)
+
+	for name, want := range map[string]string{"literal": "${not-an-item}", "mixed": "${literal} and db.internal"} {
+		for range 2 {
+			if got := decryptString(t, collection, name); got != want {
+				t.Errorf("%s = %q, want %q", name, got, want)
+			}
+		}
+	}
+	if count := source.lengthLookupCount("not-an-item"); count != 0 {
+		t.Errorf("an escaped item was looked up %d times", count)
+	}
+}
+
+func TestCollection_AddValuesOnly_RejectsNil(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("AddValuesOnly(nil) did not panic")
+		}
+	}()
+	newCollection(t, ResolvingOptions{}).AddValuesOnly(nil)
 }

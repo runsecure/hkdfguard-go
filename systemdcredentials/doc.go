@@ -6,7 +6,10 @@
 // never through a shell: Encrypt writes the plaintext to its standard input and has it write the
 // encrypted credential file, bound to its name and to the host key, the TPM or both (Key); Decrypt
 // reads the value from its standard output straight into a Credential, in a buffer that grows as it
-// is read and wipes each smaller one it drops, up to systemd's 1 MiB limit (MaxLength). A run that
+// is read and wipes each smaller one it drops, up to systemd's 1 MiB limit (MaxLength). The
+// encrypted file is read here and passed on its standard input, and only from where no one but root
+// and Options.Trust could have replaced it (securefile): the encryption alone doesn't say who made
+// a credential, since anyone with the TPM can seal a TPM-only one. A run that
 // outlasts Options.Timeout, or whose context is cancelled, is killed with its whole process group.
 // The plaintext never touches a file or a command line. systemd-creds inherits none of this
 // process's environment - only a PATH of the system directories - so no variable set for the
@@ -34,5 +37,6 @@
 //
 // New refuses to run anywhere but Linux (ErrUnsupportedPlatform); ReadLoadedCredential and a
 // Source over loaded credentials alone read files, and work anywhere. It is a module of its own
-// (github.com/runsecure/hkdfguard-go/systemdcredentials), like every integration.
+// (github.com/runsecure/hkdfguard-go/systemdcredentials), like every integration, and depends on
+// the securefile module for that check.
 package systemdcredentials

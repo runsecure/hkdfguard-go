@@ -16,6 +16,10 @@ import (
 //   - The path names a file on a local fixed drive. UNC paths, device paths (\\?\, \\.\) and
 //     network drives are refused before anything is opened, so no server named in a path is ever
 //     contacted.
+//   - Nothing on the path - no folder, and not the file - is a symbolic link, junction or other
+//     reparse point. Each is examined in turn from the drive root down, before the next is looked
+//     at through it and before the file is opened or a short name expanded: a link that points at
+//     another machine (\\server\share) is refused without that machine being contacted.
 //   - The opened file's final path - with every symbolic link, junction, mount point and
 //     substituted drive resolved - is the path that was asked for, once the full path has expanded
 //     any 8.3 short name (it expands each one that exists on disk; a path still spelled with a short
@@ -64,7 +68,8 @@ const (
 var alwaysTrusted = []string{sidSystem, sidAdministrators, sidTrustedInstaller}
 
 // neverTrusted are the well-known groups every account, every signed-in one, or a whole class of
-// them is in: trusting one trusts everybody in it, an attacker among them.
+// them is in - and the two built-in accounts that unrelated services share: trusting one trusts
+// everybody in it, an attacker among them.
 var neverTrusted = []string{
 	"S-1-1-0",      // Everyone
 	"S-1-2-0",      // LOCAL: anyone signed in at the machine
@@ -76,14 +81,26 @@ var neverTrusted = []string{
 	"S-1-5-6",      // SERVICE: every service
 	"S-1-5-7",      // ANONYMOUS LOGON
 	"S-1-5-11",     // Authenticated Users
+	"S-1-5-12",     // RESTRICTED: every process running with a restricted token
 	"S-1-5-13",     // TERMINAL SERVER USER
 	"S-1-5-14",     // REMOTE INTERACTIVE LOGON
 	"S-1-5-15",     // This Organization
+	"S-1-5-19",     // LOCAL SERVICE: one account, shared by every service configured to run as it
+	"S-1-5-20",     // NETWORK SERVICE: likewise
+	"S-1-5-33",     // WRITE RESTRICTED: every process running with a write-restricted token
+	"S-1-5-64-10",  // NTLM Authentication: every account that signed in with NTLM
+	"S-1-5-64-14",  // SChannel Authentication
+	"S-1-5-64-21",  // Digest Authentication
+	"S-1-5-80-0",   // NT SERVICE\ALL SERVICES
+	"S-1-5-113",    // Local account: every account of the machine's own
+	"S-1-5-1000",   // Other Organization
 	"S-1-5-32-545", // BUILTIN\Users
 	"S-1-5-32-546", // BUILTIN\Guests
 	"S-1-5-32-554", // BUILTIN\Pre-Windows 2000 Compatible Access
 	"S-1-15-2-1",   // ALL APPLICATION PACKAGES
 	"S-1-15-2-2",   // ALL RESTRICTED APPLICATION PACKAGES
+	"S-1-18-1",     // Authentication authority asserted identity: every account a domain controller vouched for
+	"S-1-18-2",     // Service asserted identity
 }
 
 // Relative IDs of the groups each domain - and each machine's own account database - puts every
@@ -95,7 +112,7 @@ const (
 )
 
 // isNeverTrusted reports whether sid, in canonical form, is a group every account, every signed-in
-// one, or a whole class of them is in: one of neverTrusted, or a domain's or machine's
+// one, or a whole class of them is in, or an account unrelated services share: one of neverTrusted, or a domain's or machine's
 // (S-1-5-21-a-b-c-rid) Domain Users, Domain Guests or Domain Computers.
 func isNeverTrusted(sid string) bool {
 	if slices.Contains(neverTrusted, sid) {
@@ -228,14 +245,30 @@ func verifyFinalPath(fullPath, finalPath string) error {
 	return nil
 }
 
-// verifyNotReparsePoint refuses a folder that is a symbolic link, junction or other reparse point,
-// by its GetFileAttributesW value. invalidFileAttributes has every bit set, so a folder that can't
-// be examined is refused too.
-func verifyNotReparsePoint(attributes uint32, fullPath, folder string) error {
+// verifyNotReparsePoint refuses a folder - or the file itself - that is a symbolic link, junction
+// or other reparse point, by its GetFileAttributesW value. invalidFileAttributes has every bit set,
+// so one that can't be examined is refused too.
+func verifyNotReparsePoint(attributes uint32, fullPath, item string) error {
 	if attributes&fileAttributeReparsePoint != 0 {
-		return untrustedWindows(fullPath, "'%s' is a symbolic link, junction or other reparse point", folder)
+		return untrustedWindows(fullPath, "'%s' is a symbolic link, junction or other reparse point", item)
 	}
 	return nil
+}
+
+// pathPrefixes is every item on an absolute drive path, from the one directly under the drive root
+// down to the path itself - `C:\a\b.key` gives `C:\a`, then `C:\a\b.key` - the order in which
+// each can be examined without first passing through one that hasn't been.
+func pathPrefixes(fullPath string) []string {
+	if len(fullPath) < 3 || fullPath[1] != ':' || fullPath[2] != '\\' {
+		return nil
+	}
+	var prefixes []string
+	for i := 3; i <= len(fullPath); i++ {
+		if (i == len(fullPath) || fullPath[i] == '\\') && fullPath[i-1] != '\\' {
+			prefixes = append(prefixes, fullPath[:i])
+		}
+	}
+	return prefixes
 }
 
 // verifyTrustedOnly requires a trusted owner, and no Allow entry granting any of guarded

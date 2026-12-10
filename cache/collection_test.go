@@ -3,9 +3,16 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/diagnostics"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 type ctx = context.Context
@@ -96,4 +103,88 @@ func TestEveryCache_SatisfiesItsInterface(t *testing.T) {
 	var _ hkdfguard.ProtectedCache = newCache(t)
 	var _ hkdfguard.ProtectedReadOnlyCache = newReadOnly(t, &fakeSource{})
 	var _ hkdfguard.ProtectedReadOnlyCache = NewCollection()
+}
+
+// spanText is everything the spans recorded so far say in words: each status description, and
+// each string attribute of each event (an exception's message among them).
+func spanText(recorder *tracetest.SpanRecorder) string {
+	var text strings.Builder
+	for _, span := range recorder.Ended() {
+		text.WriteString(span.Status().Description + "\n")
+		for _, event := range span.Events() {
+			for _, attr := range event.Attributes {
+				text.WriteString(attr.Value.Emit() + "\n")
+			}
+		}
+	}
+	return text.String()
+}
+
+func recordSpans(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		_ = provider.Shutdown(bg)
+	})
+	return recorder
+}
+
+func TestCollection_AFailedLookup_IsRecordedWithoutTheNamesItsSourceDerived_UnlessSensitiveLoggingIsOn(t *testing.T) {
+	// As a secret store's own errors do: quote the secret it was asked for - never the
+	// "secret#key" name the collection was asked for - and the request URL holding it.
+	failing := storeFunc(func(_ context.Context, name string, _ *SecretSink) error {
+		return fmt.Errorf("couldn't read '%s': GET https://store/v1/%s-AbCdEf: 503", name, name)
+	})
+	for _, sensitive := range []bool{false, true} {
+		original := diagnostics.Cache.SensitiveLoggingEnabled()
+		diagnostics.Cache.SetSensitiveLogging(sensitive)
+		recorder := recordSpans(t)
+		remote, err := NewRemote(newRingOnly(t), failing, RemoteOptions{Matching: Exact})
+		if err != nil {
+			t.Fatal(err)
+		}
+		collection := NewCollection(newCache(t), remote)
+
+		_, err = collection.Decrypt(bg, "prod/Db#Api-Key", make([]byte, 8))
+		diagnostics.Cache.SetSensitiveLogging(original)
+
+		if err == nil || !strings.Contains(err.Error(), "prod/Db") {
+			t.Fatalf("the caller's error should still name the secret: %v", err)
+		}
+		recorded := spanText(recorder)
+		if !strings.Contains(recorded, "503") {
+			t.Fatalf("sensitive=%v: no span recorded the failure: %q", sensitive, recorded)
+		}
+		if named := strings.Contains(strings.ToLower(recorded), "prod/db"); named != sensitive {
+			t.Errorf("sensitive=%v: spans recorded %q", sensitive, recorded)
+		}
+	}
+}
+
+func TestRemoteCache_LoggedNames_AreTheNameItsSecretAndItsKey(t *testing.T) {
+	remote, err := NewRemote(newRingOnly(t), &fakeSecrets{}, RemoteOptions{Matching: Exact, DefaultKey: "value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, want := range map[string][]string{
+		"prod/Db#Api-Key": {"prod/Db#Api-Key", "prod/Db", "Api-Key"},
+		"prod/Db":         {"prod/Db", "value"},
+	} {
+		got := remote.LoggedNames(name)
+		for _, expected := range want {
+			if !slices.Contains(got, expected) {
+				t.Errorf("%s: %q lacks %q", name, got, expected)
+			}
+		}
+	}
+
+	// A collection passes on what its sources say.
+	if got := NewCollection(newCache(t), remote).LoggedNames("prod/Db#Api-Key"); !slices.Contains(got, "prod/Db") || !slices.Contains(got, "Api-Key") {
+		t.Errorf("collection: %q", got)
+	}
 }

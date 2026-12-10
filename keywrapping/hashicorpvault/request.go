@@ -27,12 +27,30 @@ type refuseRedirect struct{}
 
 func (refuseRedirect) MarshalJSON() ([]byte, error) { return nil, errRedirectRefused }
 
+// errRedirectUnsafe stops *api.Client following a redirect Options.AllowRedirects doesn't cover:
+// one to an address a request may never go to (see checkURL).
+var errRedirectUnsafe = errors.New("a redirect to an address that isn't https isn't followed")
+
 // resendBody is a request's Obj when Options.AllowRedirects is set: the body itself, so a redirect
 // *api.Client follows resends it. encoding/json copies it - into a pooled buffer of its own, which
 // can't be zeroed, and into the new body, which is.
-type resendBody []byte
+//
+// The client points the request at the redirect's target before it re-encodes the body, so the
+// encoding is also where the target is checked: allowing redirects lets the token go to another
+// Vault address, never to one a request may not be sent to at all - http anywhere but loopback.
+// *api.Client itself refuses only a redirect from https to another scheme, so without this a
+// loopback http address (a local Vault Agent) could be redirected to http anywhere.
+type resendBody struct {
+	request *api.Request
+	body    []byte
+}
 
-func (b resendBody) MarshalJSON() ([]byte, error) { return b, nil }
+func (b resendBody) MarshalJSON() ([]byte, error) {
+	if checkURL(b.request.URL) != nil {
+		return nil, errRedirectUnsafe
+	}
+	return b.body, nil
+}
 
 // post sends body to Vault at path - "/v1/..." - through the client, and returns Vault's successful
 // answer, read off the network into a buffer of the wrapper's own, which the caller zeroes. body is
@@ -50,9 +68,12 @@ func (w *KeyWrapper) post(ctx context.Context, op, path string, body []byte) ([]
 		return nil, invalidArgument("The Vault client is set to output a curl command or policy instead of sending requests.")
 	}
 
-	request := w.client.NewRequest(http.MethodPost, path)
 	// Checked on every call, not only by New: the client can be pointed elsewhere (SetAddress), and
-	// its SRV lookup can choose another host.
+	// its SRV lookup turned on (SetSRVLookup) - and before NewRequest, which is what looks it up.
+	if err := checkSRVLookup(w.client); err != nil {
+		return nil, err
+	}
+	request := w.client.NewRequest(http.MethodPost, path)
 	if err := checkURL(request.URL); err != nil {
 		return nil, err
 	}
@@ -62,7 +83,7 @@ func (w *KeyWrapper) post(ctx context.Context, op, path string, body []byte) ([]
 	request.Headers.Set("Content-Type", "application/json")
 	request.BodyBytes = body
 	if w.allowRedirects {
-		request.Obj = resendBody(body)
+		request.Obj = resendBody{request: request, body: body}
 	} else {
 		request.Obj = refuseRedirect{}
 	}
@@ -122,6 +143,11 @@ func (w *KeyWrapper) classify(ctx context.Context, op string, response *api.Resp
 	if errors.Is(err, errRedirectRefused) && response != nil {
 		return w.notFollowed(op, response)
 	}
+	if errors.Is(err, errRedirectUnsafe) && response != nil {
+		return w.vaultError(op, nil, "Vault transit %s failed for key '%s': Vault answered %s, a redirect to %s, which isn't followed "+
+			"even with Options.AllowRedirects: a request goes only to an https address, or to http on a loopback address, "+
+			"since it carries the Vault token and DEKs.", op, w.keyName, status(response.StatusCode), response.Header.Get("Location"))
+	}
 	var refusal *api.ResponseError
 	if errors.As(err, &refusal) {
 		detail := ""
@@ -165,7 +191,29 @@ func checkAddress(address string) error {
 	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return invalidArgument("The Vault client's address %q must not hold credentials, a query or a fragment.", u.Redacted())
 	}
+	if u.Host == "" {
+		return invalidArgument("The Vault client's address %q isn't absolute, e.g. https://vault.example.com:8200.", u.Redacted())
+	}
 	return checkURL(u)
+}
+
+// checkSRVLookup refuses a client whose DNS SRV lookup would choose the host its requests go to.
+// With SRVLookup set (VAULT_SRV_LOOKUP) and no port in its address, *api.Client sends each request
+// to the first target a _http._tcp SRV record for the address's host names, keeping the scheme - and
+// Go verifies the server's certificate against that target, not the address. Whoever can answer the
+// DNS query could then name a host of their own, with a certificate of its own, and be sent the
+// Vault token and every DEK. An address with a port is never looked up, and passes.
+func checkSRVLookup(client *api.Client) error {
+	if !client.SRVLookup() {
+		return nil
+	}
+	u, err := url.Parse(client.Address())
+	if err != nil || u.Port() != "" {
+		return nil // an address that isn't a URL is checkAddress's to refuse
+	}
+	return invalidArgument("The Vault client looks its host up in DNS SRV records (SRVLookup, as VAULT_SRV_LOOKUP sets), "+
+		"which would send the Vault token and DEKs to whatever host a DNS answer names for %q. "+
+		"Give the address its port, e.g. https://vault.example.com:8200, or turn SRV lookup off.", u.Redacted())
 }
 
 // checkURL refuses a URL a request would go to that isn't https, or http on a loopback address.
@@ -191,14 +239,20 @@ func isLoopback(host string) bool {
 // does unless CheckRedirect stops it, carrying every header but Authorization and cookies -
 // X-Vault-Token included - to wherever they point, and resending the body for a 307 or 308.
 // api.DefaultConfig's returns http.ErrUseLastResponse; a client given an HTTP client of its own may
-// have none, or one that lets redirects through, which is found by asking it about one. A
-// RoundTripper that follows redirects itself can't be told, and is accepted.
-func followsRedirects(client *api.Client) bool {
+// have none, or one that lets redirects through - or panics - which is found by asking it about one,
+// made as net/http makes it: with the response that redirected. A RoundTripper that follows
+// redirects itself can't be told, and is accepted.
+func followsRedirects(client *api.Client) (follows bool) {
 	// CloneConfig copies the HTTP client, its CheckRedirect included.
 	httpClient := client.CloneConfig().HttpClient
 	if httpClient == nil || httpClient.CheckRedirect == nil {
 		return true
 	}
+	defer func() {
+		if recover() != nil {
+			follows = true
+		}
+	}()
 	from, err := http.NewRequest(http.MethodPost, "https://vault.invalid/v1/transit/encrypt/k", http.NoBody)
 	if err != nil {
 		return true
@@ -207,5 +261,7 @@ func followsRedirects(client *api.Client) bool {
 	if err != nil {
 		return true
 	}
+	// net/http always gives CheckRedirect the response that caused the redirect.
+	to.Response = &http.Response{StatusCode: http.StatusTemporaryRedirect, Status: status(http.StatusTemporaryRedirect), Request: from, Header: http.Header{}}
 	return httpClient.CheckRedirect(to, []*http.Request{from}) == nil
 }

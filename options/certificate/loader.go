@@ -3,11 +3,17 @@ package certificate
 import (
 	"context"
 	"crypto"
+	"crypto/sha1" // #nosec G505 -- a thumbprint Windows shows, compared to one the operator configured
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -172,6 +178,25 @@ func (l *Loader) fromStore(store *StoreOptions, requirePrivateKey bool) (*Certif
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s isn't a distinguished name", ErrInvalidOptions, store.Subject)
 	}
+	var issuer distinguishedName
+	if strings.TrimSpace(store.Issuer) != "" {
+		if issuer, err = parseDistinguishedName(store.Issuer); err != nil {
+			return nil, fmt.Errorf("%w: %s isn't a distinguished name", ErrInvalidOptions, store.Issuer)
+		}
+	}
+	thumbprint, ok := store.thumbprint()
+	if !ok {
+		return nil, fmt.Errorf("%w: %s isn't a SHA-256 or SHA-1 thumbprint", ErrInvalidOptions, store.Thumbprint)
+	}
+	// What the certificate must be, for the messages below.
+	wanted := fmt.Sprintf("whose subject is '%s'", store.Subject)
+	if issuer != nil {
+		wanted += fmt.Sprintf(" and issuer is '%s'", store.Issuer)
+	}
+	if thumbprint != "" {
+		wanted += fmt.Sprintf(" and thumbprint is %s", thumbprint)
+	}
+
 	found, err := l.readStore(location, storeName)
 	if err != nil {
 		return nil, err
@@ -188,42 +213,81 @@ func (l *Loader) fromStore(store *StoreOptions, requirePrivateKey bool) (*Certif
 	// Compared decoded, as each certificate states its subject, so how either side spells its
 	// string types doesn't matter; ignoring case, as distinguished names compare.
 	named := 0
+	var usable []storeCertificate
 	for _, c := range found {
 		name, err := subjectOf(c.Certificate())
 		if err != nil || !name.equalFold(subject) {
+			continue
+		}
+		if issuer != nil {
+			if issuedBy, err := issuerOf(c.Certificate()); err != nil || !issuedBy.equalFold(issuer) {
+				continue
+			}
+		}
+		if thumbprint != "" && !hasThumbprint(c.Certificate(), thumbprint) {
 			continue
 		}
 		named++
 		if !l.isValidNow(c.Certificate()) || requirePrivateKey && !c.HasPrivateKey() {
 			continue
 		}
-		if chosen == nil || c.Certificate().NotAfter.After(chosen.Certificate().NotAfter) {
-			chosen = c
-		}
+		usable = append(usable, c)
 	}
-	if chosen == nil {
+	if len(usable) == 0 {
 		if named == 0 {
-			return nil, fmt.Errorf("%w: the %s %s store holds no certificate whose subject is '%s'", ErrNotFound, location, storeName, store.Subject)
+			return nil, fmt.Errorf("%w: the %s %s store holds no certificate %s", ErrNotFound, location, storeName, wanted)
 		}
 		unusable := "expired or not yet valid"
 		if requirePrivateKey {
 			unusable = "expired, not yet valid, or without a private key"
 		}
-		return nil, fmt.Errorf("%w: the %s %s store's %d certificate(s) whose subject is '%s' are all %s", ErrNotFound,
-			location, storeName, named, store.Subject, unusable)
+		return nil, fmt.Errorf("%w: the %s %s store's %d certificate(s) %s are all %s", ErrNotFound,
+			location, storeName, named, wanted, unusable)
 	}
 
-	certificate := &Certificate{leaf: chosen.Certificate(), chain: [][]byte{chosen.Certificate().Raw}}
-	certificate.release = append(certificate.release, func() { _ = chosen.Close() })
-	if requirePrivateKey {
-		key, err := chosen.PrivateKey()
-		if err != nil {
-			_ = certificate.Close()
-			return nil, fmt.Errorf("the certificate '%s' in the %s %s store: %w", describeSubject(chosen.Certificate()), location, storeName, err)
-		}
-		certificate.key = key
+	// The one that expires last; then, when its key won't open, the next. Stable, so certificates
+	// expiring together keep the store's order.
+	slices.SortStableFunc(usable, func(a, b storeCertificate) int {
+		return b.Certificate().NotAfter.Compare(a.Certificate().NotAfter)
+	})
+	if !requirePrivateKey {
+		chosen = usable[0]
+		return storeResult(chosen, nil), nil
 	}
-	return certificate, nil
+	var firstFailure error
+	for _, candidate := range usable {
+		key, err := candidate.PrivateKey()
+		if err == nil {
+			chosen = candidate
+			return storeResult(chosen, key), nil
+		}
+		if firstFailure == nil {
+			firstFailure = fmt.Errorf("the certificate '%s' in the %s %s store: %w", describeSubject(candidate.Certificate()), location, storeName, err)
+		}
+	}
+	return nil, firstFailure
+}
+
+// storeResult is the Certificate for a store's certificate and its opened key, if one was
+// required; closing it releases both.
+func storeResult(chosen storeCertificate, key privateKey) *Certificate {
+	certificate := &Certificate{leaf: chosen.Certificate(), chain: [][]byte{chosen.Certificate().Raw}, key: key}
+	certificate.release = append(certificate.release, func() { _ = chosen.Close() })
+	return certificate
+}
+
+// hasThumbprint reports whether thumbprint - lower-case hex, 64 digits for SHA-256 or 40 for
+// SHA-1 - is the hash of the certificate's DER encoding.
+func hasThumbprint(certificate *x509.Certificate, thumbprint string) bool {
+	var actual string
+	if len(thumbprint) == 2*sha256.Size {
+		sum := sha256.Sum256(certificate.Raw)
+		actual = hex.EncodeToString(sum[:])
+	} else {
+		sum := sha1.Sum(certificate.Raw) // #nosec G401 -- this is solely for legacy thumbprint support // NOSONAR
+		actual = hex.EncodeToString(sum[:])
+	}
+	return subtle.ConstantTimeCompare([]byte(actual), []byte(thumbprint)) == 1
 }
 
 func fromFile(file *FileOptions, requirePrivateKey bool, password []byte, hasPassword bool) (*Certificate, error) {

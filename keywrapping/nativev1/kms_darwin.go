@@ -11,6 +11,10 @@ package nativev1
 #include <pwd.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdint.h>
+#include <libproc.h>
+#include <sys/proc_info.h>
+#include <mach-o/dyld.h>
 
 // The effective user's home folder from the account database (getpwuid_r), never from $HOME.
 // Copies it into out (cap bytes) and returns 0, or returns -1 if there is no entry, it doesn't
@@ -38,8 +42,12 @@ static int hg_account_home(char* out, size_t cap) {
 }
 
 // SecStaticCodeCheckValidity against requirement, for every architecture in the file, with strict
-// validation. 0 (errSecSuccess) if valid and satisfied, otherwise the failing OSStatus.
-static int32_t hg_check_code_signature(const char* path, const char* requirement_text) {
+// validation - and, when enforce_revocation is set, with revocation checking of the signer's
+// certificates. 0 (errSecSuccess) if valid and satisfied, otherwise the failing OSStatus.
+static int32_t hg_check_code_signature(const char* path, const char* requirement_text, int enforce_revocation) {
+	SecCSFlags flags = kSecCSCheckAllArchitectures | kSecCSStrictValidate;
+	if (enforce_revocation)
+		flags |= kSecCSEnforceRevocationChecks;
 	CFURLRef url = NULL;
 	SecStaticCodeRef code = NULL;
 	CFStringRef requirement_string = NULL;
@@ -64,7 +72,7 @@ static int32_t hg_check_code_signature(const char* path, const char* requirement
 	if (status != errSecSuccess)
 		goto done;
 
-	status = SecStaticCodeCheckValidity(code, kSecCSCheckAllArchitectures | kSecCSStrictValidate, requirement);
+	status = SecStaticCodeCheckValidity(code, flags, requirement);
 
 done:
 	if (requirement != NULL) CFRelease(requirement);
@@ -73,13 +81,39 @@ done:
 	if (url != NULL) CFRelease(url);
 	return status;
 }
+
+// The file the kernel has mapped at addr in this process: its device and inode. Returns 0, or -1
+// if the kernel can't say or nothing file-backed is mapped there.
+static int hg_mapped_file(void* addr, uint64_t* device, uint64_t* inode) {
+	struct proc_regionwithpathinfo info;
+	uint64_t address = (uint64_t)(uintptr_t)addr;
+	memset(&info, 0, sizeof(info));
+	int size = proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address, &info, (int)sizeof(info));
+	if (size != (int)sizeof(info))
+		return -1;
+	// The call answers with the next region when addr is in none.
+	if (address < info.prp_prinfo.pri_address || address - info.prp_prinfo.pri_address >= info.prp_prinfo.pri_size)
+		return -1;
+	if (info.prp_vip.vip_vi.vi_stat.vst_ino == 0)
+		return -1;
+	*device = (uint64_t)(uint32_t)info.prp_vip.vip_vi.vi_stat.vst_dev;
+	*inode = (uint64_t)info.prp_vip.vip_vi.vi_stat.vst_ino;
+	return 0;
+}
+
+static uint32_t hg_image_count(void) { return _dyld_image_count(); }
+
+// The path of loaded image i, or NULL once i is past the last.
+static const char* hg_image_name(uint32_t i) { return _dyld_get_image_name(i); }
 */
 import "C"
 
 import (
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -95,10 +129,18 @@ func loadPlatformLibrary() (kmsLibrary, error) {
 		return nil, err
 	}
 
-	path, isSystem, err := macChoosePath(darwinProbe, darwinAccountHome())
+	path, isSystem, err := macChoosePath(darwinProbe, darwinAccountHome(), macUserInstallAllowed)
 	if err != nil {
 		return nil, err
 	}
+
+	// Held open from before verification until the library is loaded, so what was verified and
+	// what dyld mapped can be compared as files, not just as paths.
+	file, verified, err := darwinOpenLibrary(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
 
 	trustedOwners := []uint32{0}
 	if !isSystem {
@@ -110,21 +152,34 @@ func loadPlatformLibrary() (kmsLibrary, error) {
 	if err := macVerifySignature(path, darwinCheckCodeSignature); err != nil {
 		return nil, err
 	}
-	if err := darwinRequireMinimumVersion(path); err != nil {
+	start, err := io.ReadAll(io.NewSectionReader(file, 0, macVersionReadLimit))
+	if err != nil {
+		return nil, untrustedCause(err, "could not read '%s' to find its version", path)
+	}
+	if err := macRequireMinimumVersion(path, start); err != nil {
 		return nil, err
 	}
-	if err := macRefuseShadowing(os.Getenv, darwinExists); err != nil {
+	dependencies, err := macReadDependencies(path, start)
+	if err != nil {
+		return nil, err
+	}
+	if err := macRefuseShadowing(os.Getenv, darwinExists, dependencies); err != nil {
 		return nil, err
 	}
 
-	// dyld may still map a different file than the path asks for (see macpolicy.go), so the loaded
-	// image is checked and, if it isn't the verified file, unloaded. The library's own dependencies
-	// are absolute system paths and need no such check.
+	// dyld may still map a different file than the path asks for, or than the one verified, and
+	// may find the libraries this one uses on DYLD_LIBRARY_PATH (see macpolicy.go); what it loaded
+	// is checked and, if it isn't what was verified, unloaded.
+	searchDirectories := darwinSearchDirectories(os.Getenv("DYLD_LIBRARY_PATH"))
+	var imagesBefore []string
+	if len(searchDirectories) > 0 {
+		imagesBefore = darwinLoadedImages()
+	}
 	handle, err := dlOpen(path)
 	if err != nil {
 		return nil, untrustedCause(err, "'%s' passed verification but could not be loaded", path)
 	}
-	if err := macVerifyLoadedImage(path, dlImagePath(dlSym(handle, probeExport))); err != nil {
+	if err := darwinVerifyLoaded(path, handle, file, verified, imagesBefore, searchDirectories); err != nil {
 		dlClose(handle)
 		return nil, err
 	}
@@ -135,6 +190,122 @@ func loadPlatformLibrary() (kmsLibrary, error) {
 		return nil, err
 	}
 	return library, nil
+}
+
+// darwinOpenLibrary opens the library file itself - never through a symbolic link, and without
+// waiting on anything that isn't a regular file - and describes it.
+func darwinOpenLibrary(path string) (*os.File, macFileIdentity, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, macFileIdentity{}, untrustedCause(err, "could not open '%s' to verify it", path)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, macFileIdentity{}, untrustedCause(err, "fstat('%s') failed", path)
+	}
+	if uint32(st.Mode)&modeTypeMask != modeRegular {
+		unix.Close(fd)
+		return nil, macFileIdentity{}, untrusted("'%s' is not a regular file (it is a %s).", path, statusFromMode(st.Uid, st.Gid, uint32(st.Mode)).typ)
+	}
+	if err := unix.SetNonblock(fd, false); err != nil {
+		unix.Close(fd)
+		return nil, macFileIdentity{}, untrustedCause(err, "could not prepare '%s' for reading", path)
+	}
+	return os.NewFile(uintptr(fd), path), darwinIdentity(&st), nil
+}
+
+func darwinFileIdentity(file *os.File) (macFileIdentity, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
+		return macFileIdentity{}, err
+	}
+	return darwinIdentity(&st), nil
+}
+
+func darwinIdentity(st *unix.Stat_t) macFileIdentity {
+	return macFileIdentity{
+		device:   uint64(uint32(st.Dev)),
+		inode:    st.Ino,
+		size:     st.Size,
+		modified: [2]int64{int64(st.Mtim.Sec), int64(st.Mtim.Nsec)},
+		changed:  [2]int64{int64(st.Ctim.Sec), int64(st.Ctim.Nsec)},
+	}
+}
+
+// darwinVerifyLoaded runs the checks that follow dlopen (rule 4 in macpolicy.go).
+func darwinVerifyLoaded(path string, handle unsafe.Pointer, file *os.File, verified macFileIdentity, imagesBefore, searchDirectories []string) error {
+	probe := dlSym(handle, probeExport)
+	if err := macVerifyLoadedImage(path, dlImagePath(probe)); err != nil {
+		return err
+	}
+
+	device, inode, known := darwinMappedFile(probe)
+	if err := macVerifyMappedFile(path, verified, device, inode, known); err != nil {
+		return err
+	}
+
+	afterLoad, err := darwinFileIdentity(file)
+	if err != nil {
+		return untrustedCause(err, "fstat('%s') failed after loading it", path)
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return untrustedCause(err, "lstat('%s') failed after loading it", path)
+	}
+	if err := macVerifyUnchanged(path, verified, afterLoad, darwinIdentity(&st)); err != nil {
+		return err
+	}
+
+	if len(searchDirectories) == 0 {
+		return nil
+	}
+	return macVerifyNewImages(path, imagesBefore, darwinLoadedImages(), searchDirectories)
+}
+
+// darwinMappedFile asks the kernel which file is mapped at address in this process; known is false
+// if it can't say, or nothing file-backed is mapped there.
+func darwinMappedFile(address unsafe.Pointer) (device, inode uint64, known bool) {
+	if address == nil {
+		return 0, 0, false
+	}
+	var cdevice, cinode C.uint64_t
+	if C.hg_mapped_file(address, &cdevice, &cinode) != 0 {
+		return 0, 0, false
+	}
+	return uint64(cdevice), uint64(cinode), true
+}
+
+// darwinSearchDirectories is each DYLD_LIBRARY_PATH directory as dyld would report a file in it:
+// absolute and cleaned, and also with symbolic links resolved.
+func darwinSearchDirectories(searchPath string) []string {
+	var directories []string
+	for _, directory := range strings.Split(searchPath, ":") {
+		if directory == "" {
+			continue
+		}
+		absolute, err := filepath.Abs(directory)
+		if err != nil {
+			absolute = filepath.Clean(directory)
+		}
+		directories = append(directories, absolute)
+		if resolved, err := filepath.EvalSymlinks(absolute); err == nil && resolved != absolute {
+			directories = append(directories, resolved)
+		}
+	}
+	return directories
+}
+
+// darwinLoadedImages is the path of every image dyld has loaded into this process.
+func darwinLoadedImages() []string {
+	count := uint32(C.hg_image_count())
+	images := make([]string, 0, count)
+	for i := uint32(0); i < count; i++ {
+		if name := C.hg_image_name(C.uint32_t(i)); name != nil {
+			images = append(images, C.GoString(name))
+		}
+	}
+	return images
 }
 
 // darwinProbe is lstat's errno for a path whose existence is only being probed; 0 if it exists.
@@ -157,13 +328,17 @@ func darwinExists(path string) bool {
 	return err == nil
 }
 
-func darwinCheckCodeSignature(path, requirement string) int32 {
+func darwinCheckCodeSignature(path, requirement string, enforceRevocation bool) int32 {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	crequirement := C.CString(requirement)
 	defer C.free(unsafe.Pointer(crequirement))
 
-	return int32(C.hg_check_code_signature(cpath, crequirement))
+	revocation := C.int(0)
+	if enforceRevocation {
+		revocation = 1
+	}
+	return int32(C.hg_check_code_signature(cpath, crequirement, revocation))
 }
 
 // darwinAccountHome is the per-user install's base folder: the effective user's home from the
@@ -176,19 +351,4 @@ func darwinAccountHome() string {
 		home = C.GoString((*C.char)(unsafe.Pointer(&buf[0])))
 	}
 	return macHomeFromAccount(home, ok)
-}
-
-// darwinRequireMinimumVersion reads the start of the verified file and refuses a release older
-// than macMinimumLibraryVersion.
-func darwinRequireMinimumVersion(path string) error {
-	file, err := os.Open(path)
-	if err != nil {
-		return untrustedCause(err, "could not open '%s' to read its version", path)
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, macVersionReadLimit))
-	if err != nil {
-		return untrustedCause(err, "could not read '%s' to find its version", path)
-	}
-	return macRequireMinimumVersion(path, data)
 }
