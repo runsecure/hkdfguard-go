@@ -1,6 +1,9 @@
 package hkdfguard
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // MaxWrappedKeyBytes is the largest wrapped DEK, in bytes, this library will read from a key file
 // or let a key wrapper generate. Today's native payloads are far smaller (125 bytes on macOS); the
@@ -43,4 +46,13 @@ type KeyWrapper interface {
 	// read, or whose location the wrapper doesn't trust, errors.Is(err, fs.ErrPermission); one
 	// that is not a wrapped key, errors.Is(err, ErrInvalidKeyFile).
 	ReadKeyFile(ctx context.Context, path string) ([]byte, error)
+}
+
+// KeyFileModTimeReader is implemented by a KeyWrapper that can also say when a key file was last
+// modified, taken from the same open file ReadKeyFile's checks passed and its bytes came from. A
+// key ring uses that time as the key file's age; for a wrapper without it, the key ring looks the
+// path up again after the read, which is only as good as the path still naming the same file.
+type KeyFileModTimeReader interface {
+	// ReadKeyFileWithModTime reads as KeyWrapper.ReadKeyFile does, and fails as it does.
+	ReadKeyFileWithModTime(ctx context.Context, path string) (wrapped []byte, modified time.Time, err error)
 }

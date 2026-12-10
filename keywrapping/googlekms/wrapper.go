@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"hash/crc32"
+	"os"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	kms "cloud.google.com/go/kms/apiv1"
@@ -16,6 +18,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/diagnostics"
 	"github.com/runsecure/hkdfguard-go/internal/kmswrap"
 	"github.com/runsecure/hkdfguard-go/securefile"
 )
@@ -109,7 +112,9 @@ var statusNames = [...]string{
 // buffers it does not expose, and anything its debug logging writes - which, when
 // GOOGLE_SDK_GO_LOGGING_LEVEL is debug or the client was given a logger, includes every request and
 // response, keys and all. Process hardening (nativev1.HardenProcess) is what keeps such copies out of
-// reach of a debugger or a crash dump; logging must stay off.
+// reach of a debugger or a crash dump; logging must stay off. New refuses to make a wrapper while
+// GOOGLE_SDK_GO_LOGGING_LEVEL is debug, unless sensitive logging is on for diagnostics.KeyWrapping;
+// a logger the application gave the client is out of its sight.
 //
 // The client is the application's: it creates it (credentials, transport, retries), keeps it for as
 // long as anything uses this wrapper - a key ring's background refresh included - and closes it. This
@@ -142,7 +147,8 @@ var _ hkdfguard.KeyWrapper = (*KeyWrapper)(nil)
 // used.
 //
 // It fails with ErrInvalidArgument when client is nil, keyName isn't a Cloud KMS key's resource
-// name, or the context is too long or not UTF-8.
+// name, the context is too long or not UTF-8, or the Google client libraries' debug logging is on
+// (GOOGLE_SDK_GO_LOGGING_LEVEL=debug) while sensitive logging for diagnostics.KeyWrapping is off.
 func New(client Client, keyName string, options Options) (*KeyWrapper, error) {
 	if client == nil {
 		return nil, invalidArgument("a Cloud KMS client is required (a *kms.KeyManagementClient).")
@@ -157,8 +163,23 @@ func New(client Client, keyName string, options Options) (*KeyWrapper, error) {
 	if len(options.Context) > MaxContextLength {
 		return nil, invalidArgument("The context is %d bytes in UTF-8; at most %d are allowed.", len(options.Context), MaxContextLength)
 	}
+	if sdkLogsPayloads() && !diagnostics.KeyWrapping.SensitiveLoggingEnabled() {
+		return nil, invalidArgument("%s is debug, at which the Google client libraries log every request and response in full - "+
+			"plaintext DEKs included. Unset it, or, to debug on a key you will rotate, turn sensitive logging on "+
+			"(diagnostics.KeyWrapping.SetSensitiveLogging).", sdkLoggingLevelVariable)
+	}
 	aad := []byte(aadLabel + options.Context)
 	return &KeyWrapper{client: client, keyName: keyName, aad: aad, aadCRC32C: crc32c(aad), keyFileTrust: options.KeyFileTrust}, nil
+}
+
+// sdkLoggingLevelVariable is the environment variable the Google client libraries take their log
+// level from when they are given no logger.
+const sdkLoggingLevelVariable = "GOOGLE_SDK_GO_LOGGING_LEVEL"
+
+// sdkLogsPayloads reports whether a Google client made in this process with no logger of its own
+// logs request and response payloads: the libraries do at debug, compared as they compare it.
+func sdkLogsPayloads() bool {
+	return strings.EqualFold(os.Getenv(sdkLoggingLevelVariable), "debug")
 }
 
 // isKeyName reports whether name is a Cloud KMS key's resource name.
@@ -250,6 +271,15 @@ func (w *KeyWrapper) GenerateAndWrap(ctx context.Context, result []byte) (int, e
 // can't be trusted fails with securefile.ErrInvalidTrust.
 func (w *KeyWrapper) ReadKeyFile(ctx context.Context, path string) ([]byte, error) {
 	return securefile.ReadTrustedKeyFile(ctx, path, w.keyFileTrust)
+}
+
+var _ hkdfguard.KeyFileModTimeReader = (*KeyWrapper)(nil)
+
+// ReadKeyFileWithModTime is ReadKeyFile, also returning when the key file was last modified, taken
+// from the open file that was read (hkdfguard.KeyFileModTimeReader). dek.Build uses it as the key
+// file's age.
+func (w *KeyWrapper) ReadKeyFileWithModTime(ctx context.Context, path string) ([]byte, time.Time, error) {
+	return securefile.ReadTrustedKeyFileWithModTime(ctx, path, w.keyFileTrust)
 }
 
 // wrapOwned encrypts key - the wrapper's own slice, which the caller zeroes - and checks the answer

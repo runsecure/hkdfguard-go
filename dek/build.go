@@ -107,8 +107,10 @@ type Config struct {
 	// KeyWrapper.ReadKeyFile, never with ordinary file I/O: a principal who could rewrite a key
 	// file, and reach the KEK, could substitute a DEK they know, so the wrapper refuses a file
 	// another account could have written or replaced (the native key wrapper through the native
-	// library's own checks). Build only stats the file itself, for its modification time - the key
-	// file's age (see KeyFileMaxAgeDays).
+	// library's own checks). The file's modification time is the key file's age (see
+	// KeyFileMaxAgeDays): a wrapper that is a hkdfguard.KeyFileModTimeReader, as the network KMS
+	// wrappers are, reports it from the file it read; for any other, the native one included,
+	// Build stats the path after the read.
 	KeyFiles map[int]string
 
 	// EphemeralKeys are versions whose DEK is generated at Build time and never written to disk.
@@ -300,9 +302,19 @@ func populate(ctx context.Context, ring *KeyRing, config *Config) error {
 
 // readKeyFile reads a key file's wrapped DEK through the key wrapper - whose own checks decide
 // whether anyone but a trusted account could have written or replaced it - and its modification
-// time, the key file's age.
+// time, the key file's age. A wrapper that reports the time of the file it read is believed;
+// otherwise the path is looked up again, which names the same file unless a trusted account
+// replaced it in between.
 func readKeyFile(ctx context.Context, wrapper hkdfguard.KeyWrapper, path string) ([]byte, time.Time, error) {
-	wrapped, err := wrapper.ReadKeyFile(ctx, path)
+	var wrapped []byte
+	var modified time.Time
+	var err error
+	timed, reportsModTime := wrapper.(hkdfguard.KeyFileModTimeReader)
+	if reportsModTime {
+		wrapped, modified, err = timed.ReadKeyFileWithModTime(ctx, path)
+	} else {
+		wrapped, err = wrapper.ReadKeyFile(ctx, path)
+	}
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -313,6 +325,9 @@ func readKeyFile(ctx context.Context, wrapper hkdfguard.KeyWrapper, path string)
 	case len(wrapped) > hkdfguard.MaxWrappedKeyBytes:
 		return nil, time.Time{}, fmt.Errorf("%w: key file '%s' is larger than %d bytes (hkdfguard.MaxWrappedKeyBytes); a wrapped key never is",
 			hkdfguard.ErrInvalidKeyFile, path, hkdfguard.MaxWrappedKeyBytes)
+	}
+	if reportsModTime {
+		return wrapped, modified, nil
 	}
 	info, err := os.Stat(path)
 	if err != nil {

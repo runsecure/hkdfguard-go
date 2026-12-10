@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/diagnostics"
 	"github.com/runsecure/hkdfguard-go/internal/kmstest"
 )
 
@@ -729,5 +730,31 @@ func TestCRC32C_MatchesTheStandardCheckValues(t *testing.T) {
 		if got := crc32c(c.data); got != c.want {
 			t.Errorf("crc32c(% x) = %#x; want %#x", c.data, got, c.want)
 		}
+	}
+}
+
+func TestNew_RefusesTheClientLibrariesDebugLogging_UnlessSensitiveLoggingIsOn(t *testing.T) {
+	original := diagnostics.KeyWrapping.SensitiveLoggingEnabled()
+	t.Cleanup(func() { diagnostics.KeyWrapping.SetSensitiveLogging(original) })
+	diagnostics.KeyWrapping.SetSensitiveLogging(false)
+	stub := newStub(newFakeKMS(t))
+
+	for _, level := range []string{"debug", "DEBUG"} {
+		t.Setenv(sdkLoggingLevelVariable, level)
+		if _, err := New(stub, testKeyName, Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), sdkLoggingLevelVariable) {
+			t.Errorf("%s: %v; want ErrInvalidArgument", level, err)
+		}
+	}
+	for _, level := range []string{"", "info", "warn", "error"} {
+		t.Setenv(sdkLoggingLevelVariable, level)
+		if _, err := New(stub, testKeyName, Options{}); err != nil {
+			t.Errorf("%q: %v", level, err)
+		}
+	}
+
+	t.Setenv(sdkLoggingLevelVariable, "debug")
+	diagnostics.KeyWrapping.SetSensitiveLogging(true)
+	if _, err := New(stub, testKeyName, Options{}); err != nil {
+		t.Errorf("with sensitive logging on: %v", err)
 	}
 }

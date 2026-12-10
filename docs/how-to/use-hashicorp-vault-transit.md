@@ -134,11 +134,23 @@ if err != nil {
 }
 ```
 
+> **Security:** Always set a context, and use a different one for each application. Without one, a
+> wrapped DEK is bound only to the KMS key, so any key file wrapped under that key is accepted,
+> including one made for another application. A context does not bind the key's version in the key
+> ring: an older key file for the same application is still accepted in a newer version's slot.
+> Only the trust checks on where the key file is stored prevent that, so keep key files writable
+> by administrators and your deployment account alone.
+
 - **The address must be https**, except on a loopback address or a Unix socket (`unix://...`, a
   local Vault Agent or dev server): every request carries the token, and wrap and unwrap carry
   plaintext DEKs. `New` checks the client's address, and every call checks it again, since a client
   can be pointed elsewhere with `SetAddress`. A path in the address is kept as a prefix, for Vault
   behind a reverse proxy.
+- **DNS must not choose the host.** With `VAULT_SRV_LOOKUP` set (`Config.SRVLookup`) and no port in
+  the address, HashiCorp's client sends each request to whatever host a DNS SRV record names, and
+  the server's certificate is verified against that name, not the address. `New` and every call
+  refuse that combination. Give the address its port (`https://vault.example.com:8200`), which the
+  client never looks up, or turn SRV lookup off.
 - **No redirect is followed.** A redirect would carry the token wherever it points: `net/http`
   drops only `Authorization` and cookies when it follows one, never `X-Vault-Token`. `New` refuses a
   client whose HTTP client follows redirects itself (a `CheckRedirect` that is nil, or that lets
@@ -146,7 +158,8 @@ if err != nil {
   302 or 307 itself, unless its `DisableRedirects` is set; the wrapper stops that redirect before it
   is sent. Either way, a redirect fails the call. Vault's standbys forward requests to the active
   node themselves, so you shouldn't meet one. If your cluster redirects instead, and every node may
-  see the token, set `Options.AllowRedirects`.
+  see the token, set `Options.AllowRedirects`. Even then, the redirect `*api.Client` follows must
+  point to https, or to http on a loopback address, or the call fails.
 - **The context** is bound into every wrapped DEK as Vault's `associated_data` and must be given
   again, exactly, to reveal it. Use the same value on every wrapper that handles one application's
   key files. It must be valid UTF-8, at most 1,024 bytes. It isn't a secret and must not hold one.
@@ -276,4 +289,6 @@ errors. It unwraps to the client's error: `errors.As` reaches the `*api.Response
 | `a redirect` ... `which isn't followed` | Vault, or something in front of it, answered with a redirect | Use the active node's or the load balancer's address; or `AllowRedirects` |
 | `no answer within the client's timeout` | No answer within the client's `Timeout` | Check the address and network path |
 | `must be https` (`ErrInvalidArgument`) | The client's address is http and not loopback | Use https, or a local Vault Agent |
+| `a redirect` ... `which isn't followed even with Options.AllowRedirects` | The redirect points to http on a host that isn't loopback | Fix the cluster's advertised (`api_addr`) address to https |
+| `looks its host up in DNS SRV records` (`ErrInvalidArgument`) | `VAULT_SRV_LOOKUP` is set and the address has no port | Add the port to the address, or unset `VAULT_SRV_LOOKUP` |
 | `follows redirects` (`ErrInvalidArgument`) | The client's HTTP client has no `CheckRedirect` | Start from `api.DefaultConfig()`'s HTTP client |

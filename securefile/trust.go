@@ -11,9 +11,12 @@ type KeyFileTrustOptions struct {
 	// every account, every signed-in one or a whole class of them is in, are refused then
 	// (ErrInvalidTrust). Those are Everyone, Authenticated Users, Users, Guests, Pre-Windows 2000
 	// Compatible Access, the logon-type groups (Local, Console Logon, Interactive, Network, Batch,
-	// Service, Dialup, Remote Interactive Logon, Terminal Server User), This Organization,
-	// Anonymous, All (Restricted) Application Packages, and any domain's Domain Users, Domain
-	// Guests and Domain Computers.
+	// Service, Dialup, Remote Interactive Logon, Terminal Server User), This Organization, Other
+	// Organization, Anonymous, Local account, All Services, Restricted and Write Restricted, the
+	// authentication-method groups (NTLM, SChannel, Digest, and the two asserted identities), All
+	// (Restricted) Application Packages, and any domain's Domain Users, Domain Guests and Domain
+	// Computers. LOCAL SERVICE and NETWORK SERVICE are refused too: each is one account that
+	// unrelated services run as, so trusting it trusts every one of them.
 	WindowsPrincipals []string
 
 	// UnixUserIDs are Linux and macOS user ids that may also own a key file, the directories above

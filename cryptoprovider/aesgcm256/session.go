@@ -44,6 +44,7 @@ type session struct {
 	aead   cipher.AEAD
 	budget *encryptionBudget
 	logger *slog.Logger
+	id     []byte // keyID of the key; set by reveal, for a Provider to compare refreshes by
 }
 
 // newSession takes ownership of key, which it zeroes on close.

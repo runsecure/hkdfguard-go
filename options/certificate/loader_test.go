@@ -8,9 +8,11 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"net"
 	"os"
@@ -195,6 +197,96 @@ func (s *failingKeyStore) read(location StoreLocation, name StoreName) ([]storeC
 		found[i] = claimsKey{c.(*fakeStoreCertificate)}
 	}
 	return found, err
+}
+
+func TestAStoreKeyThatWontOpen_GivesWayToTheNextCertificateThatQualifies(t *testing.T) {
+	newest := storeEntry(t, -1, 800, true, testSubject)
+	newest.key = nil // claims its key below, which then won't open
+	renewed := storeEntry(t, -5, 400, true, testSubject)
+	older := storeEntry(t, -200, 100, true, testSubject)
+	read := func(StoreLocation, StoreName) ([]storeCertificate, error) {
+		return []storeCertificate{older, claimsKey{newest}, renewed}, nil
+	}
+	loader := newLoader(nil, LoaderOptions{Now: func() time.Time { return testNow }}, newValidatorFor(platformWindows), read)
+
+	c, err := loader.Load(storeOptions(testSubject, true), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	if !sameDay(c.Leaf().NotAfter, testNow.AddDate(0, 0, 400)) {
+		t.Fatalf("chose the certificate expiring %v; want the next to expire last after the one whose key won't open", c.Leaf().NotAfter)
+	}
+	assertSigns(t, c)
+	if !newest.closed || !older.closed || renewed.closed {
+		t.Fatalf("closed: newest %v, older %v, chosen %v; want only the two not chosen", newest.closed, older.closed, renewed.closed)
+	}
+}
+
+func TestAStoresIssuer_NarrowsTheChoiceToCertificatesThatAuthorityIssued(t *testing.T) {
+	// The test certificates are self-signed: each one's issuer is its own subject.
+	entries := func() *fakeStore {
+		return &fakeStore{entries: []*fakeStoreCertificate{storeEntry(t, -1, 100, true, testSubject)}}
+	}
+	options := storeOptions(testSubject, true)
+	options.Windows.Issuer = strings.ToUpper(testSubject)
+	c, err := loaderFor(nil, platformWindows, entries()).Load(options, "")
+	if err != nil {
+		t.Fatalf("the certificate's own issuer, in another case: %v", err)
+	}
+	_ = c.Close()
+
+	options.Windows.Issuer = "CN=Contoso Issuing CA, O=Contoso"
+	_, err = loaderFor(nil, platformWindows, entries()).Load(options, "")
+	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "issuer is 'CN=Contoso Issuing CA, O=Contoso'") {
+		t.Fatalf("a certificate another authority issued: %v", err)
+	}
+
+	options.Windows.Issuer = "not a name"
+	if _, err = loaderFor(nil, platformWindows, entries()).Load(options, ""); !errors.Is(err, ErrInvalidOptions) || !strings.Contains(err.Error(), "Issuer") {
+		t.Fatalf("an issuer that isn't a distinguished name: %v", err)
+	}
+}
+
+func TestAStoresThumbprint_PinsOneCertificate_BySHA256OrSHA1(t *testing.T) {
+	pinned := storeEntry(t, -5, 400, true, testSubject)
+	sha256Sum := sha256.Sum256(pinned.certificate.Raw)
+	sha1Sum := sha1.Sum(pinned.certificate.Raw)
+	windowsStyle := strings.ToUpper(hex.EncodeToString(sha1Sum[:]))
+	spaced := windowsStyle[:8] + " " + windowsStyle[8:20] + ":" + windowsStyle[20:]
+
+	for _, thumbprint := range []string{hex.EncodeToString(sha256Sum[:]), strings.ToUpper(hex.EncodeToString(sha256Sum[:])), windowsStyle, spaced} {
+		// A newer certificate with the same subject is in the store too; the pin wins.
+		store := &fakeStore{entries: []*fakeStoreCertificate{storeEntry(t, -1, 800, true, testSubject), pinned}}
+		options := storeOptions(testSubject, true)
+		options.Windows.Thumbprint = thumbprint
+
+		c, err := loaderFor(nil, platformWindows, store).Load(options, "")
+		if err != nil {
+			t.Fatalf("%s: %v", thumbprint, err)
+		}
+		if !bytes.Equal(c.Leaf().Raw, pinned.certificate.Raw) {
+			t.Errorf("%s: chose the certificate expiring %v, not the pinned one", thumbprint, c.Leaf().NotAfter)
+		}
+		_ = c.Close()
+	}
+
+	// No certificate with that hash: nothing is chosen, though the subject matches.
+	options := storeOptions(testSubject, true)
+	options.Windows.Thumbprint = strings.Repeat("ab", 32)
+	_, err := loaderFor(nil, platformWindows, &fakeStore{entries: []*fakeStoreCertificate{storeEntry(t, -1, 800, true, testSubject)}}).Load(options, "")
+	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "thumbprint is "+strings.Repeat("ab", 32)) {
+		t.Fatalf("no certificate with the thumbprint: %v", err)
+	}
+
+	for _, bad := range []string{"abc", strings.Repeat("zz", 32), strings.Repeat("ab", 20) + "ab"} {
+		options.Windows.Thumbprint = bad
+		_, err := loaderFor(nil, platformWindows, &fakeStore{}).Load(options, "")
+		if !errors.Is(err, ErrInvalidOptions) || !strings.Contains(err.Error(), "Thumbprint") {
+			t.Errorf("thumbprint %q: %v", bad, err)
+		}
+	}
 }
 
 func TestAStoreThatFailsToRead_IsReported(t *testing.T) {

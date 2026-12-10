@@ -19,13 +19,20 @@
 // because securefile is one, which depends on this one.
 //
 // Every value is encrypted under its KeyRing's current key when stored, and its entry records that
-// key's version, so a cache follows key rotation while earlier values stay readable. Every value
+// key's version, so a cache follows key rotation while earlier values stay readable. A ring that
+// rotates ephemeral keys also retires them (dek.Config.EphemeralKeyRetention), and a value under a
+// retired key can't be read again, so a cache keeps its values off retiring keys: reading a value
+// that is under an earlier key re-encrypts it under the current one, and a value whose key is
+// already gone is fetched again from the cache's Source or secret store. Only a Cache with no
+// Source can lose one - a value added by the application and then not read from one rotation
+// until its key is retired fails with hkdfguard.ErrKeyNotFound until it is added again. Every value
 // is bound to its name (see hkdfguard.CacheAAD): a ciphertext that ends up under another name fails
 // authentication rather than decrypting as that name's value. Names match ignoring ASCII case
 // only. Nothing here holds plaintext beyond a single call; only ciphertext is retained.
 package cache
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -133,7 +140,13 @@ func (s *store) encrypt(ctx context.Context, name string, plaintext []byte) (*hk
 func (s *store) lookup(ctx context.Context, name string) (entry *hkdfguard.KeyTrackingValue, found bool, err error) {
 	key := matchKey(name)
 	if e, ok := s.entries.Load(key); ok {
-		return e.(*hkdfguard.KeyTrackingValue), true, nil
+		entry := e.(*hkdfguard.KeyTrackingValue)
+		if !s.canRefetch() || !s.retired(ctx, entry) {
+			return entry, true, nil
+		}
+		// Its key was retired, so it can never be read again: fetch the value afresh. Only this
+		// entry is dropped - one stored meanwhile stays.
+		s.entries.CompareAndDelete(key, e)
 	}
 	populated, err := s.populateMiss(ctx, key, name)
 	if err != nil || !populated {
@@ -144,6 +157,46 @@ func (s *store) lookup(ctx context.Context, name string) (entry *hkdfguard.KeyTr
 		return nil, false, nil
 	}
 	return e.(*hkdfguard.KeyTrackingValue), true, nil
+}
+
+// canRefetch reports whether a miss is answered from somewhere - populate or a Source - so an entry
+// that can no longer be read is worth dropping.
+func (s *store) canRefetch() bool { return s.populate != nil || s.source != nil }
+
+// retired reports whether the ring no longer holds the key entry was encrypted under: a superseded
+// ephemeral key whose retention ran out.
+func (s *store) retired(ctx context.Context, entry *hkdfguard.KeyTrackingValue) bool {
+	_, held := s.ring.TryGet(ctx, entry.KeyVersion)
+	return !held
+}
+
+// keep stores fresh under key unless an entry is already there. Another caller may have stored the
+// name meanwhile; theirs wins, so every reader sees one value - unless theirs is under a retired
+// key, which fresh then replaces.
+func (s *store) keep(ctx context.Context, key string, fresh *hkdfguard.KeyTrackingValue) {
+	for {
+		existing, loaded := s.entries.LoadOrStore(key, fresh)
+		if !loaded || !s.retired(ctx, existing.(*hkdfguard.KeyTrackingValue)) || s.entries.CompareAndSwap(key, existing, fresh) {
+			return
+		}
+	}
+}
+
+// moveToCurrentKey re-encrypts a value just decrypted from entry under the ring's current key, when
+// that isn't the key entry is under, and stores it in entry's place - so a value that is read stays
+// readable once the key it was stored under is retired. plaintext is left as it is. A failure
+// changes nothing: the value was read, and entry stays for the next read to try again.
+func (s *store) moveToCurrentKey(ctx context.Context, name string, entry *hkdfguard.KeyTrackingValue, plaintext []byte) {
+	if current, err := s.ring.CurrentVersion(); err != nil || current == entry.KeyVersion {
+		return
+	}
+	// encrypt zeroes what it is given, and the caller's result is theirs.
+	fresh, err := s.encrypt(ctx, name, bytes.Clone(plaintext))
+	if err != nil {
+		return
+	}
+	// Only in entry's place: a value stored meanwhile (AddOrUpdate, another read) stays.
+	s.entries.CompareAndSwap(matchKey(name), entry, fresh)
 }
 
 // populateMiss fills the entry for name - stored under key - from populate or the Source, and
@@ -200,8 +253,7 @@ func (s *store) storeFromSource(ctx context.Context, key, name string) (populate
 	if err != nil {
 		return false, err
 	}
-	// Another caller may have stored this name meanwhile; theirs wins, so every reader sees one value.
-	s.entries.LoadOrStore(key, fresh)
+	s.keep(ctx, key, fresh)
 	return true, nil
 }
 
@@ -257,8 +309,10 @@ func (s *store) decryptEntry(ctx context.Context, name string, result []byte) (i
 	n, err := s.decryptStored(ctx, name, entry, result)
 	if err != nil {
 		diagnostics.OperationFailed(ctx, s.logger, diagnostics.SpanCacheDecrypt, diagnostics.Cache.LoggedError(err, s.namesIn(name)...))
+		return n, err
 	}
-	return n, err
+	s.moveToCurrentKey(ctx, name, entry, result[:n])
+	return n, nil
 }
 
 // namesIn is every name a failure looking up name could quote, for diagnostics.Component.LoggedError

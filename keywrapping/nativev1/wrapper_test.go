@@ -374,3 +374,19 @@ func TestOpenKeyFile_ResolvesARelativePath(t *testing.T) {
 		t.Fatalf("the library was given %q; want %q twice", f.openFilePaths, absolute)
 	}
 }
+
+func TestASuccessThatWroteNothing_IsRefused(t *testing.T) {
+	written := int32(0)
+	w := mustWrapper(t, "service.a", &fakeLibrary{writtenOverride: &written})
+	result := make([]byte, 64)
+
+	if n, err := w.Wrap(context.Background(), make([]byte, 32), result); err == nil {
+		t.Errorf("Wrap = %d, nil; want an error", n)
+	}
+	if n, err := w.GenerateAndWrap(context.Background(), result); err == nil {
+		t.Errorf("GenerateAndWrap = %d, nil; want an error", n)
+	}
+	if n, err := w.Unwrap(context.Background(), make([]byte, 32), result); err == nil {
+		t.Errorf("Unwrap = %d, nil; want an error", n)
+	}
+}

@@ -5,14 +5,16 @@ package securefile
 import (
 	"errors"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 // openOnPlatform wires the unixrules.go rules to real files, then hands consume a read function
-// over the open file and the path to name in its messages; exercised by the Unix-only real-file
-// tests. noun is what the messages call the file ("key file").
-func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(read readFunc, name string) error) error {
+// over the open file, the path to name in its messages, and when the open file was last modified
+// (fstat, so it is this file's and no other's); exercised by the Unix-only real-file tests. noun
+// is what the messages call the file ("key file").
+func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(read readFunc, name string, modified time.Time) error) error {
 	absolute := path
 	if !strings.HasPrefix(path, "/") {
 		// getcwd(2): already a resolved path (os.Getwd may return $PWD, which can hold links).
@@ -64,7 +66,7 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 			}
 			return count, nil
 		}
-	}, path)
+	}, path, time.Unix(status.Mtim.Unix()))
 }
 
 func openNoFollow(path string) (int, error) {
@@ -102,6 +104,14 @@ func lstatStatus(path string) (unixFileStatus, bool, error) {
 		fileType = unixSymbolicLink
 	}
 	result := unixFileStatus{ownerID: status.Uid, groupID: status.Gid, mode: mode & 0o7777, fileType: fileType}
+	// A symbolic link is stored in the directory that holds it, which was examined on the way here.
+	if fileType != unixSymbolicLink {
+		filesystem, err := filesystemOf(path, &status)
+		if err != nil {
+			return unixFileStatus{}, false, err
+		}
+		result.filesystem = filesystem
+	}
 	// On Linux only a group-writable mode can hide an ACL write grant: the bit is then the ACL's
 	// mask. A macOS extended ACL is independent of the mode, so it is read whatever the mode.
 	if fileType != unixSymbolicLink && (aclReadWhateverTheMode || result.mode&groupWrite != 0) {
@@ -112,6 +122,21 @@ func lstatStatus(path string) (unixFileStatus, bool, error) {
 		result.aclWriters = writers
 	}
 	return result, true, nil
+}
+
+// statFilesystem is statfs, retried when interrupted.
+func statFilesystem(path string) (unix.Statfs_t, error) {
+	var filesystem unix.Statfs_t
+	for {
+		err := unix.Statfs(path, &filesystem)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return filesystem, keyFileError(err, path, "Could not examine the filesystem '%s' is on (%s).", path, errnoName(err))
+		}
+		return filesystem, nil
+	}
 }
 
 // readLink is readlink: a symbolic link's target, exactly as stored (possibly relative); ok is

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
 // The port of the .NET SystemdCredentialsTests, against fakeCreds.
@@ -65,11 +68,10 @@ func (f *fakeCreds) run(ctx context.Context, executable string, arguments []stri
 	if arguments[last] != "-" {
 		return runResult{}, fmt.Errorf("decrypt writes %q, not stdout", arguments[last])
 	}
-	stored, err := os.ReadFile(arguments[last-1])
-	if err != nil {
-		return runResult{}, err
+	if arguments[last-1] != "-" {
+		return runResult{}, fmt.Errorf("decrypt reads %q, not stdin", arguments[last-1])
 	}
-	embedded, encoded, _ := strings.Cut(string(stored), ":")
+	embedded, encoded, _ := strings.Cut(string(stdin), ":")
 	if embedded != name {
 		return runResult{exitCode: 1, output: output(nil),
 			stderr: fmt.Sprintf("Embedded credential name '%s' does not match filename '%s', refusing.\n", embedded, name)}, nil
@@ -91,6 +93,13 @@ func newCredentials(t *testing.T, options Options, creds *fakeCreds) *Credential
 	c, err := newWithRunner(options, creds)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The tests' files are in temp folders, which aren't trusted locations.
+	c.readEncrypted = func(ctx context.Context, path string) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return os.ReadFile(path)
 	}
 	return c
 }
@@ -157,7 +166,8 @@ func TestDecrypt_ReadsTheValueFromStdout_IntoACredentialThatWipesOnClose(t *test
 	}
 
 	run := creds.runs[len(creds.runs)-1]
-	if !slices.Equal(run.arguments, []string{"--name=tls-password", "--newline=no", "decrypt", path, "-"}) || len(run.stdin) != 0 {
+	stored, _ := os.ReadFile(path)
+	if !slices.Equal(run.arguments, []string{"--name=tls-password", "--newline=no", "decrypt", "-", "-"}) || len(stored) == 0 || !bytes.Equal(run.stdin, stored) {
 		t.Fatalf("%+v", run)
 	}
 	held := mustValue(t, value)
@@ -187,7 +197,7 @@ func TestDecrypt_InUserScope_AsksForIt(t *testing.T) {
 	}
 	defer value.Close()
 
-	if run := creds.runs[len(creds.runs)-1]; !slices.Equal(run.arguments, []string{"--name=item", "--newline=no", "--user", "decrypt", path, "-"}) {
+	if run := creds.runs[len(creds.runs)-1]; !slices.Equal(run.arguments, []string{"--name=item", "--newline=no", "--user", "decrypt", "-", "-"}) {
 		t.Fatalf("%+v", run)
 	}
 }
@@ -205,6 +215,39 @@ func TestARenamedCredential_FailsToDecrypt_WithSystemdCredsMessage(t *testing.T)
 	}
 	if want := "systemd-creds decrypt failed with exit code 1: Embedded credential name 'tls-password' does not match filename 'db-password', refusing."; err.Error() != want {
 		t.Fatalf("%q", err.Error())
+	}
+}
+
+// With the real reader (newWithRunner's), a file where its own user could have replaced it is
+// refused before systemd-creds runs, and a missing one is reported as missing.
+func TestAnEncryptedFile_IsReadOnlyFromATrustedLocation(t *testing.T) {
+	// Where securefile reads files (its platformSupport): Windows, Linux, and Apple silicon Macs only.
+	supported := runtime.GOOS == "linux" || runtime.GOOS == "windows" || runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
+	if !supported {
+		t.Skipf("securefile reads nothing on %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	creds := &fakeCreds{}
+	path := filepath.Join(t.TempDir(), "tls-password.cred")
+	_ = newCredentials(t, Options{}, creds).Encrypt(context.Background(), "tls-password", []byte("s3cret"), path)
+	runs := len(creds.runs)
+
+	credentials, err := newWithRunner(Options{}, creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := credentials.Decrypt(context.Background(), "tls-password", path); !errors.Is(err, securefile.ErrUntrusted) {
+		t.Fatalf("a file in the temp folder: %v", err)
+	}
+	// Missing from a location that is itself trusted: on Linux and macOS the temp folder isn't.
+	missing := path + ".missing"
+	if runtime.GOOS != "windows" {
+		missing = "/hkdfguard-missing-credential.cred"
+	}
+	if _, err := credentials.Decrypt(context.Background(), "tls-password", missing); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a missing file: %v", err)
+	}
+	if len(creds.runs) != runs {
+		t.Fatalf("systemd-creds ran %d times for files that were refused", len(creds.runs)-runs)
 	}
 }
 

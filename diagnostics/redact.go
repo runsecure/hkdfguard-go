@@ -2,6 +2,7 @@ package diagnostics
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -16,20 +17,52 @@ const RedactedName = "[redacted]"
 // involved. nil for a nil err.
 //
 // A name is matched ignoring ASCII case, as written and as URL path- or query-escaped (an SDK's
-// error may quote the request URL), and only as a whole token: where neither neighbouring byte is
-// an ASCII letter, digit, '-' or '_', so "db" is not replaced inside "db-password". The result does
-// not wrap err: a handler that walks the chain (errors.Unwrap, %+v of a wrapping type) would find
-// the original message. Keep err for errors.Is and errors.As; log and trace what LoggedError
-// returns.
+// error may quote the request URL), wherever it appears - also inside a longer word, since a
+// service may quote a name with something of its own attached (AWS Secrets Manager's ARNs end
+// "name-AbCdEf"). So a message can lose more than the name: "db-password" becomes
+// "[redacted]-password" for a secret named "pass". Only a name of one or two bytes is matched as
+// a whole token - where neither neighbouring byte is an ASCII letter, digit, '-' or '_' - because
+// replacing it everywhere would leave nothing of the message to read. Longer names are replaced
+// first, so one name inside another doesn't leave the rest of it behind.
+//
+// The result does not wrap err: a handler that walks the chain (errors.Unwrap, %+v of a wrapping
+// type) would find the original message. Keep err for errors.Is and errors.As; log and trace what
+// LoggedError returns.
 func (c *Component) LoggedError(err error, names ...string) error {
 	if err == nil || c.SensitiveLoggingEnabled() {
 		return err
 	}
+	longestFirst := slices.Clone(names)
+	slices.SortStableFunc(longestFirst, func(a, b string) int { return len(b) - len(a) })
 	message := err.Error()
-	for _, name := range names {
+	for _, name := range longestFirst {
 		message = redactName(message, name)
 	}
 	return &redactedError{message: message}
+}
+
+// NameDeriver is implemented by a source of named values that looks a name up under others it
+// derives from it - a secret's name and a key within it, say, or the name with a prefix - any of
+// which a failure may quote in place of the name it was asked for.
+type NameDeriver interface {
+	// LoggedNames returns every name a failure looking name up could quote, for LoggedError.
+	LoggedNames(name string) []string
+}
+
+// LoggedNames is every name a failure looking name up in sources could quote: name, and whatever
+// each source that is a NameDeriver derives from it. Pass the result to LoggedError.
+func LoggedNames[S any](name string, sources ...S) []string {
+	names := []string{name}
+	for _, source := range sources {
+		if deriver, ok := any(source).(NameDeriver); ok {
+			for _, derived := range deriver.LoggedNames(name) {
+				if !slices.Contains(names, derived) {
+					names = append(names, derived)
+				}
+			}
+		}
+	}
+	return names
 }
 
 // redactedError is a failure's message with the names it quoted removed. It deliberately has no
@@ -38,24 +71,29 @@ type redactedError struct{ message string }
 
 func (e *redactedError) Error() string { return e.message }
 
-// redactName replaces each whole occurrence of name in message, in every spelling an error may
-// carry it, with RedactedName.
+// wholeTokenBelow is the name length under which a name is replaced only as a whole token.
+const wholeTokenBelow = 3
+
+// redactName replaces each occurrence of name in message, in every spelling an error may carry
+// it, with RedactedName.
 func redactName(message, name string) string {
 	if name == "" {
 		return message
 	}
-	message = redactToken(message, name)
+	wholeToken := len(name) < wholeTokenBelow
+	message = redactToken(message, name, wholeToken)
 	for _, escaped := range []string{url.PathEscape(name), url.QueryEscape(name)} {
 		if escaped != name {
-			message = redactToken(message, escaped)
+			message = redactToken(message, escaped, wholeToken)
 		}
 	}
 	return message
 }
 
-// redactToken replaces each occurrence of token in message, ignoring ASCII case, that is a whole
-// token (see LoggedError) with RedactedName.
-func redactToken(message, token string) string {
+// redactToken replaces each occurrence of token in message, ignoring ASCII case, with
+// RedactedName - when wholeToken is set, only an occurrence that is a whole token (see
+// LoggedError).
+func redactToken(message, token string, wholeToken bool) string {
 	lowerMessage, lowerToken := asciiLower(message), asciiLower(token)
 	var b strings.Builder
 	from := 0
@@ -66,7 +104,7 @@ func redactToken(message, token string) string {
 		}
 		at += from
 		end := at + len(token)
-		if isTokenEdge(message, at-1) && isTokenEdge(message, end) {
+		if !wholeToken || (isTokenEdge(message, at-1) && isTokenEdge(message, end)) {
 			b.WriteString(message[from:at])
 			b.WriteString(RedactedName)
 			from = end

@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"time"
 
 	"github.com/runsecure/hkdfguard-go"
 )
@@ -63,7 +64,7 @@ func ParseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrus
 	if err := checkReadable(ctx, path, trustedFileNoun); err != nil {
 		return result, err
 	}
-	err := openOnPlatform(path, trust, trustedFileNoun, func(read readFunc, name string) error {
+	err := openOnPlatform(path, trust, trustedFileNoun, func(read readFunc, name string, _ time.Time) error {
 		return readBounded(read, name, maxBytes, func(contents []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err

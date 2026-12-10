@@ -1,6 +1,9 @@
 package configurationresolver
 
-import "errors"
+import (
+	"bytes"
+	"errors"
+)
 
 const (
 	// DefaultStartSequence is the default sequence that marks the start of a configuration item.
@@ -53,3 +56,9 @@ func (t *ConfigurationItemToken) EndSequence() string { return t.end }
 // is escaped: the text after it is read as usual, so it can contain other items. An escape
 // sequence anywhere else is ordinary text.
 func (t *ConfigurationItemToken) EscapeSequence() string { return t.escape }
+
+// hasEscapedStart reports whether text holds a start sequence made literal by the escape sequence
+// directly before it - text that resolving changes, even when it holds no item.
+func (t *ConfigurationItemToken) hasEscapedStart(text []byte) bool {
+	return t.escape != "" && bytes.Contains(text, []byte(t.escape+t.start))
+}

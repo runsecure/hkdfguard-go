@@ -145,6 +145,13 @@ if err != nil {
 }
 ```
 
+> **Security:** Always set an encryption context, and use a different one for each application. Without one, a
+> wrapped DEK is bound only to the KMS key, so any key file wrapped under that key is accepted,
+> including one made for another application. A context does not bind the key's version in the key
+> ring: an older key file for the same application is still accepted in a newer version's slot.
+> Only the trust checks on where the key file is stored prevent that, so keep key files writable
+> by administrators and your deployment account alone.
+
 - **Use the key ARN, not an alias.** `Decrypt` resolves an alias when it's called, so pointing the
   alias at another key makes every DEK wrapped under the old key unreadable. KMS's automatic key
   rotation keeps the ARN, so you can turn it on without changing anything here.
@@ -249,7 +256,8 @@ library's rules, through `securefile.ReadTrustedKeyFile`:
 
 - **Windows:** the file is on a local fixed drive, not a UNC path or network drive, and its path
   runs through no symbolic link, junction or substituted drive (an 8.3 short name is expanded and
-  the real path checked). The file and every folder above it are owned by SYSTEM, Administrators or
+  the real path checked). Links are refused before anything is opened through them, so one that
+  points at another machine never makes Windows contact it. The file and every folder above it are owned by SYSTEM, Administrators or
   TrustedInstaller, and grant no one else the right to write, delete, rename, change permissions or
   take ownership. For a folder that includes creating files in it. The drive root is held only to
   renaming and deleting what's beneath it. So nothing under `C:\ProgramData`, your user profile or
@@ -259,7 +267,11 @@ library's rules, through `securefile.ReadTrustedKeyFile`:
 - **Linux and macOS:** the file and every directory above it, up to `/`, are owned by root and
   writable by neither their group nor others. A symbolic link is followed only if root owns it. So
   nothing under `/tmp`, `/var/tmp` or a home directory is trusted. The checked path is opened with
-  `O_NOFOLLOW` and must still be a regular file. macOS is supported on Apple silicon only.
+  `O_NOFOLLOW` and must still be a regular file. Nothing on the path may be on a network
+  filesystem (NFS, SMB, 9p, Ceph and the like), a folder shared with a virtual machine's host, a
+  macOS volume mounted with ownership ignored, or a FUSE filesystem that anyone but root serves:
+  there the owner and mode shown aren't what decides who can write the file. macOS is supported on
+  Apple silicon only.
 - **Everywhere:** a file that is empty, over 512 bytes, 32 raw bytes (optionally followed by one
   line ending, LF or CRLF), or a 32-byte key written as hex or base64 is refused. Those last ones are probably a plaintext key: treat it as exposed.
 

@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -26,13 +28,24 @@ const MaxPlaintextLength = 190
 // service is Key Vault's limits, for the steps every cloud key wrapper takes alike.
 var service = kmswrap.Service{Name: "Azure Key Vault", MaxPlaintextLength: MaxPlaintextLength, InvalidArgument: invalidArgument}
 
-// Options are a KeyWrapper's optional settings; the zero value binds no context, trusts only
-// administrators to have written key files, and gives the Key Vault clients the SDK's defaults.
+// Options are a KeyWrapper's optional settings; the zero value binds no context, accepts a wrapped
+// DEK signed by the signing key version its identifier names (any version, when it names none),
+// trusts only administrators to have written key files, and gives the Key Vault clients the SDK's
+// defaults.
 type Options struct {
 	// Context is bound into every wrapped DEK's signature and required again to reveal it; "" binds
 	// none. Use one value per application, so a key file made for one can't be used by another that
 	// shares the keys. It must be valid UTF-8, at most 65535 bytes. Not secret.
 	Context string
+
+	// SigningKeyVersions are signing key versions Unwrap accepts a wrapped DEK from, besides the one
+	// the signing key identifier names - each as Key Vault writes it, 32 hex digits. A wrapped DEK
+	// records which version signed it, and that record is not itself signed, so Unwrap decides here
+	// which versions it will ask Key Vault to verify under: with a version in the identifier, that
+	// one and these; with none there and none here, any version of the signing key. List the earlier
+	// version here while key files signed by it are still in use after moving the identifier to a
+	// new one - and to stop a version being accepted, leave it out (or disable it in Key Vault).
+	SigningKeyVersions []string
 
 	// KeyFileTrust is who besides the operating system's administrators may have written a key
 	// file ReadKeyFile reads; the zero value (securefile.AdministratorsOnly()) trusts no one else.
@@ -67,7 +80,12 @@ type Options struct {
 //
 // A key identifier given without a version wraps and signs under the key's current version, and the
 // version Key Vault reports having used is the one recorded; unwrapping and verifying go to the
-// versions a key file records. No call reads a key, so no identity needs get. The Azure SDK for Go
+// versions a key file records. The signing key version it records is outside what the signature
+// covers, so a signing key identifier given with a version also limits Unwrap: a wrapped DEK
+// recording any other signing version is refused without a call, unless Options.SigningKeyVersions
+// lists it. Otherwise a principal who can add a version to the signing key - without being allowed
+// to sign with the one named - could sign a wrapped DEK of their own with it. The wrapping key
+// version is covered by the signature. No call reads a key, so no identity needs get. The Azure SDK for Go
 // does no cryptography in the process, so wrapping and verifying are Key Vault calls too, as
 // unwrapping and signing always are.
 //
@@ -93,8 +111,10 @@ type KeyWrapper struct {
 	signingKey    keyID
 	wrapClient    clients
 	signClient    clients
-	context       []byte
-	keyFileTrust  securefile.KeyFileTrust
+	// signingVersions are the signing key versions Unwrap accepts, in lower case; none for any.
+	signingVersions []string
+	context         []byte
+	keyFileTrust    securefile.KeyFileTrust
 }
 
 var _ hkdfguard.KeyWrapper = (*KeyWrapper)(nil)
@@ -113,8 +133,9 @@ var _ hkdfguard.KeyWrapper = (*KeyWrapper)(nil)
 // must be RSA, 2048 or 3072 bits. No call is made until the wrapper is used.
 //
 // It fails with ErrInvalidArgument when a key identifier isn't a Key Vault key's, both name the same
-// key, credential is nil, or the context is too long or not UTF-8; or with the SDK's error when it
-// refuses the client options.
+// key, credential is nil, the context is too long or not UTF-8, or one of
+// Options.SigningKeyVersions isn't a key version; or with the SDK's error when it refuses the client
+// options.
 func New(wrappingKeyID, signingKeyID string, credential azcore.TokenCredential, options Options) (*KeyWrapper, error) {
 	wrappingKey, err := parseKeyID(wrappingKeyID)
 	if err != nil {
@@ -135,6 +156,16 @@ func New(wrappingKeyID, signingKeyID string, credential azcore.TokenCredential, 
 	if err != nil {
 		return nil, err
 	}
+	var signingVersions []string
+	if signingKey.version != "" {
+		signingVersions = append(signingVersions, strings.ToLower(signingKey.version))
+	}
+	for _, version := range options.SigningKeyVersions {
+		if !hexVersion.MatchString(version) {
+			return nil, invalidArgument("%q in SigningKeyVersions isn't a Key Vault key version: 32 hex digits.", version)
+		}
+		signingVersions = append(signingVersions, strings.ToLower(version))
+	}
 
 	wrapClient, err := newClients(wrappingKey.vault, credential, options.ClientOptions)
 	if err != nil {
@@ -148,14 +179,15 @@ func New(wrappingKeyID, signingKeyID string, credential azcore.TokenCredential, 
 		}
 	}
 	return &KeyWrapper{
-		wrappingKeyID: wrappingKeyID,
-		signingKeyID:  signingKeyID,
-		wrappingKey:   wrappingKey,
-		signingKey:    signingKey,
-		wrapClient:    wrapClient,
-		signClient:    signClient,
-		context:       encodedContext,
-		keyFileTrust:  options.KeyFileTrust,
+		wrappingKeyID:   wrappingKeyID,
+		signingKeyID:    signingKeyID,
+		wrappingKey:     wrappingKey,
+		signingKey:      signingKey,
+		wrapClient:      wrapClient,
+		signClient:      signClient,
+		signingVersions: signingVersions,
+		context:         encodedContext,
+		keyFileTrust:    options.KeyFileTrust,
 	}, nil
 }
 
@@ -215,7 +247,9 @@ func (w *KeyWrapper) Wrap(ctx context.Context, plaintext, result []byte) (int, e
 // then unwraps it under the recorded wrapping key version, writing the key into result and
 // returning its length. On any failure result is zeroed.
 //
-// It fails with an *Error when wrapped isn't a wrapped DEK this wrapper wrote, its signature doesn't
+// It fails with an *Error when wrapped isn't a wrapped DEK this wrapper wrote - or is over
+// hkdfguard.MaxWrappedKeyBytes, or records a signing key version this wrapper doesn't accept (see
+// Options.SigningKeyVersions), each refused without calling Key Vault - its signature doesn't
 // verify (forged, tampered with, or under a different context), Key Vault refused it, could not be
 // reached or returned no key; with ErrInvalidArgument when result is too small for the revealed key.
 func (w *KeyWrapper) Unwrap(ctx context.Context, wrapped, result []byte) (int, error) {
@@ -223,11 +257,22 @@ func (w *KeyWrapper) Unwrap(ctx context.Context, wrapped, result []byte) (int, e
 }
 
 func (w *KeyWrapper) unwrap(ctx context.Context, wrapped, result []byte) (int, error) {
+	// Refused locally: Wrap never writes a wrapped DEK over this, and no key file holds one.
+	if len(wrapped) > hkdfguard.MaxWrappedKeyBytes {
+		return 0, keyVaultError("unwrap", w.wrappingKey, nil, "A wrapped DEK is at most %d bytes; got %d.", hkdfguard.MaxWrappedKeyBytes, len(wrapped))
+	}
 	// A copy, so what is verified is what is unwrapped, whatever the caller does with theirs meanwhile.
 	envelope := bytes.Clone(wrapped)
 	p, err := parse(envelope, w.fail("unwrap", w.wrappingKey))
 	if err != nil {
 		return 0, err
+	}
+	// The signing version a wrapped DEK records isn't covered by its signature - anyone who can
+	// write the key file chooses it - so which versions are asked to verify is decided here.
+	if !w.acceptsSigningVersion(p.signingKeyVersion) {
+		return 0, keyVaultError("verify", w.signingKey.withVersion(p.signingKeyVersion), nil,
+			"The wrapped DEK records that version %s of '%s' signed it, which isn't a signing key version this wrapper accepts: "+
+				"the one its signing key identifier names, or one listed in Options.SigningKeyVersions.", p.signingKeyVersion, w.signingKey.name)
 	}
 
 	// The signature first: nothing reaches unwrapKey that a principal allowed to sign didn't make.
@@ -264,6 +309,12 @@ func (w *KeyWrapper) unwrap(ctx context.Context, wrapped, result []byte) (int, e
 	return service.Reveal(revealed, result)
 }
 
+// acceptsSigningVersion reports whether Unwrap asks Key Vault to verify under version, as a wrapped
+// DEK records it (lower-case hex): any version when the wrapper was given none to keep to.
+func (w *KeyWrapper) acceptsSigningVersion(version string) bool {
+	return len(w.signingVersions) == 0 || slices.Contains(w.signingVersions, version)
+}
+
 // GenerateAndWrap generates a fresh GeneratedKeyLength-byte DEK in this process, and wraps and signs
 // it as Wrap does, writing the wrapped DEK into result and returning its length - the DEK itself is
 // never returned, and is zeroed once wrapped.
@@ -290,6 +341,15 @@ func (w *KeyWrapper) GenerateAndWrap(ctx context.Context, result []byte) (int, e
 // can't be trusted fails with securefile.ErrInvalidTrust.
 func (w *KeyWrapper) ReadKeyFile(ctx context.Context, path string) ([]byte, error) {
 	return securefile.ReadTrustedKeyFile(ctx, path, w.keyFileTrust)
+}
+
+var _ hkdfguard.KeyFileModTimeReader = (*KeyWrapper)(nil)
+
+// ReadKeyFileWithModTime is ReadKeyFile, also returning when the key file was last modified, taken
+// from the open file that was read (hkdfguard.KeyFileModTimeReader). dek.Build uses it as the key
+// file's age.
+func (w *KeyWrapper) ReadKeyFileWithModTime(ctx context.Context, path string) ([]byte, time.Time, error) {
+	return securefile.ReadTrustedKeyFileWithModTime(ctx, path, w.keyFileTrust)
 }
 
 func (w *KeyWrapper) wrapOwned(ctx context.Context, key, result []byte) (int, error) {

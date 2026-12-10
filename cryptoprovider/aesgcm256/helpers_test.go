@@ -29,11 +29,14 @@ func randomKey(t *testing.T) []byte {
 	return key
 }
 
-// fakeKeyWrapper reveals a key on every Unwrap - a fresh random one, or fixedKey every time (as a
-// real wrapper does for one payload). Safe to reconfigure while the refresh goroutine calls it.
+// fakeKeyWrapper reveals a key on every Unwrap - the same one every time, as a real wrapper does
+// for one payload: fixedKey, or a random key chosen at the first Unwrap. After revealADifferentKey
+// it reveals another. Safe to reconfigure while the refresh goroutine calls it.
 type fakeKeyWrapper struct {
 	mu              sync.Mutex
 	fixedKey        []byte
+	honorContext    bool // a hung Unwrap also returns when its context ends, as a network client does
+	succeedLate     bool // Unwrap waits for its context to end, then reveals the key anyway
 	unwrapErr       error
 	writtenOverride *int
 	unwrapCalls     int
@@ -45,12 +48,23 @@ func (w *fakeKeyWrapper) Wrap(context.Context, []byte, []byte) (int, error) {
 	return 0, errors.New("not supported")
 }
 
-func (w *fakeKeyWrapper) Unwrap(_ context.Context, _, result []byte) (int, error) {
+func (w *fakeKeyWrapper) Unwrap(ctx context.Context, _, result []byte) (int, error) {
 	w.mu.Lock()
 	w.unwrapCalls++
 	block := w.block
+	honorContext := w.honorContext
+	succeedLate := w.succeedLate
 	w.mu.Unlock()
-	if block != nil {
+	if succeedLate {
+		<-ctx.Done() // answers only after the deadline, and successfully, as a context-ignoring call can
+	}
+	if block != nil && honorContext {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	} else if block != nil {
 		<-block // deliberately ignores ctx, as a native call does
 	}
 	w.mu.Lock()
@@ -64,11 +78,26 @@ func (w *fakeKeyWrapper) Unwrap(_ context.Context, _, result []byte) (int, error
 	}
 	target := result[:min(written, len(result))]
 	if w.fixedKey == nil {
-		_, _ = rand.Read(target)
-	} else {
-		copy(target, w.fixedKey)
+		w.fixedKey = make([]byte, KeySize)
+		_, _ = rand.Read(w.fixedKey)
 	}
+	copy(target, w.fixedKey)
 	return written, nil
+}
+
+// revealADifferentKey makes every later Unwrap reveal a new random key.
+func (w *fakeKeyWrapper) revealADifferentKey() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.fixedKey = make([]byte, KeySize)
+	_, _ = rand.Read(w.fixedKey)
+}
+
+// revealKey makes every later Unwrap reveal key.
+func (w *fakeKeyWrapper) revealKey(key []byte) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.fixedKey = bytes.Clone(key)
 }
 
 func (w *fakeKeyWrapper) GenerateAndWrap(_ context.Context, result []byte) (int, error) {
@@ -87,6 +116,13 @@ func (w *fakeKeyWrapper) failWith(err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.unwrapErr = err
+}
+
+// answerLate makes every later Unwrap succeed, but only once its context has ended.
+func (w *fakeKeyWrapper) answerLate(late bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.succeedLate = late
 }
 
 func (w *fakeKeyWrapper) hangUntil(release chan struct{}) {
@@ -260,4 +296,13 @@ func (testFormatProvider) MaxDecryptedLength(_ context.Context, encrypted string
 		return 0, errors.New("malformed value")
 	}
 	return base64.StdEncoding.DecodedLen(len(parts[2])), nil
+}
+
+// consecutiveFailuresForTest runs one refresh and returns the failure count after it. Only the
+// refresh goroutine writes the count, and it has finished the refresh when tick returns; the
+// channel hand-offs in tick order the read after that write.
+func (p *Provider) consecutiveFailuresForTest(r *refresher, t *testing.T) int {
+	t.Helper()
+	r.tick(t)
+	return p.consecutiveFailures
 }

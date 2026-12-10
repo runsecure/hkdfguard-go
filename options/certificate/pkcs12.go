@@ -87,8 +87,18 @@ type pkcs12Contents struct {
 
 // decodePKCS12 reads a PKCS#12 file with a UTF-8 password - nil or empty for a file without one,
 // which is tried as both the empty password and no password, as tools write either. A file whose
-// MAC doesn't verify fails with ErrWrongPassword.
+// MAC doesn't verify fails with ErrWrongPassword. A file read with a password must be protected by
+// it - see decodeProtectedPKCS12.
 func decodePKCS12(data, password []byte) (*pkcs12Contents, error) {
+	return decodeProtectedPKCS12(data, password, len(password) > 0)
+}
+
+// decodeProtectedPKCS12 is decodePKCS12 for a file that, when protected is set, must be protected
+// by its password - as a PEM key given a password must be encrypted. Such a file fails with
+// ErrInvalidFile when it has no integrity MAC, or holds a private key that isn't encrypted: without
+// the MAC, whoever can write the file could put a key and certificate of their own in it without
+// knowing the password, and an unencrypted key is plaintext on disk whatever the password.
+func decodeProtectedPKCS12(data, password []byte, protected bool) (*pkcs12Contents, error) {
 	var pfx pfxPDU
 	cloned, err := unmarshalBERCloned(data, &pfx)
 	if err != nil {
@@ -123,11 +133,14 @@ func decodePKCS12(data, password []byte) (*pkcs12Contents, error) {
 			return nil, err
 		}
 		candidates = [][]byte{chosen}
+	} else if protected {
+		return nil, fmt.Errorf("%w: the PKCS#12 file has no integrity check (MAC), but File.PasswordSecretName names a password for it; "+
+			"re-export it with one, or leave PasswordSecretName unset and set AllowUnprotectedPrivateKey", ErrInvalidFile)
 	}
 
 	var lastErr error
 	for _, candidate := range candidates {
-		contents, err := readAuthenticatedSafe(authSafe, candidate, budget)
+		contents, err := readAuthenticatedSafe(authSafe, candidate, budget, protected)
 		if err == nil {
 			return contents, nil
 		}
@@ -170,8 +183,10 @@ func verifyMAC(mac macData, authSafe []byte, candidates [][]byte, budget *iterat
 	return nil, fmt.Errorf("%w: the PKCS#12 file's integrity check fails", ErrWrongPassword)
 }
 
-// readAuthenticatedSafe reads every content of the file's authenticated safe.
-func readAuthenticatedSafe(authSafe, password []byte, budget *iterationBudget) (*pkcs12Contents, error) {
+// readAuthenticatedSafe reads every content of the file's authenticated safe. With protected set, a
+// private key that isn't encrypted - a plain key bag in contents that aren't encrypted either - is
+// refused.
+func readAuthenticatedSafe(authSafe, password []byte, budget *iterationBudget, protected bool) (*pkcs12Contents, error) {
 	var infos []contentInfo
 	cloned, err := unmarshalBERCloned(authSafe, &infos)
 	if err != nil {
@@ -200,7 +215,7 @@ func readAuthenticatedSafe(authSafe, password []byte, budget *iterationBudget) (
 				hkdfguard.Wipe(safe)
 				return fail(fmt.Errorf("%w: PKCS#12 data: %v", ErrInvalidFile, err))
 			}
-			err := contents.readSafeContents(safe, password, budget, 0)
+			err := contents.readSafeContents(safe, password, budget, 0, protected)
 			hkdfguard.Wipe(safe)
 			if err != nil {
 				return fail(err)
@@ -218,7 +233,8 @@ func readAuthenticatedSafe(authSafe, password []byte, budget *iterationBudget) (
 			if err != nil {
 				return fail(err)
 			}
-			err = contents.readSafeContents(plaintext, password, budget, 0)
+			// A plain key bag in here was encrypted with everything else.
+			err = contents.readSafeContents(plaintext, password, budget, 0, false)
 			hkdfguard.Wipe(plaintext)
 			if err != nil {
 				// Contents that decrypted to nonsense were decrypted with the wrong password.
@@ -247,8 +263,10 @@ func implicitOctetString(value asn1.RawValue) ([]byte, error) {
 	return flat, nil
 }
 
-// readSafeContents reads one SafeContents' bags into c.
-func (c *pkcs12Contents) readSafeContents(der, password []byte, budget *iterationBudget, depth int) error {
+// readSafeContents reads one SafeContents' bags into c. refusePlainKeys is set for contents that
+// aren't encrypted, in a file that must be protected by its password: a plain key bag there is a
+// private key in plaintext, and is refused.
+func (c *pkcs12Contents) readSafeContents(der, password []byte, budget *iterationBudget, depth int, refusePlainKeys bool) error {
 	if depth > 4 {
 		return fmt.Errorf("%w: PKCS#12 safe contents nested too deep", ErrInvalidFile)
 	}
@@ -283,6 +301,10 @@ func (c *pkcs12Contents) readSafeContents(der, password []byte, budget *iteratio
 			c.certificates = append(c.certificates, parsed)
 
 		case bag.ID.Equal(oidKeyBag):
+			if refusePlainKeys {
+				return fmt.Errorf("%w: the PKCS#12 file's key isn't encrypted, but File.PasswordSecretName names a password for it; "+
+					"re-export it with an encrypted key, or leave PasswordSecretName unset and set AllowUnprotectedPrivateKey", ErrInvalidFile)
+			}
 			key, err := parsePKCS8(bag.Value.Bytes)
 			if err != nil {
 				return err
@@ -297,7 +319,7 @@ func (c *pkcs12Contents) readSafeContents(der, password []byte, budget *iteratio
 			c.keys = append(c.keys, key)
 
 		case bag.ID.Equal(oidSafeContentsBag):
-			if err := c.readSafeContents(bag.Value.Bytes, password, budget, depth+1); err != nil {
+			if err := c.readSafeContents(bag.Value.Bytes, password, budget, depth+1, refusePlainKeys); err != nil {
 				return err
 			}
 		}

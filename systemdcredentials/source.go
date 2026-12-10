@@ -53,7 +53,8 @@ func NewSource(credentials *Credentials, encryptedFiles map[string]string, crede
 // Decrypt reads the credential name into result, returning how many bytes it wrote, or 0 when
 // there is no such credential. It fails with ErrResultTooSmall when result can't hold it, and with
 // ErrInvalidArgument when the credential, loaded or encrypted, isn't a regular file, or
-// $CREDENTIALS_DIRECTORY isn't an absolute path.
+// $CREDENTIALS_DIRECTORY isn't an absolute path. An encrypted file from a location that isn't
+// trusted fails as Credentials.Decrypt does (securefile.ErrUntrusted).
 func (s *Source) Decrypt(ctx context.Context, name string, result []byte) (int, error) {
 	credential, err := s.read(ctx, name)
 	if err != nil || credential == nil {

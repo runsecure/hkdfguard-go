@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,13 +35,18 @@ type ResolvingOptions struct {
 // every cache entry is, and kept, so later lookups only decrypt it. A value without items is
 // answered by its source, unchanged. The port of ResolvingProtectedCacheCollection.
 //
-// Templates are trusted. A template's items may name any value in any source, so every source
-// must be as trusted as the secrets it can reach: a template comes from whichever source holds its
-// name, and nothing marks one source as templates only. Items are resolved one level deep: an item
+// Templates are trusted. A template's items may name any value in any source, so a source added
+// with Add must be as trusted as the secrets every source can reach: whoever can write a value
+// there can write a template that reveals any of them. Add a source that isn't - one more people
+// can write to, or whose values may themselves hold the token's sequences - with AddValuesOnly:
+// its values are answered exactly as stored and never resolved, though a template from another
+// source may still name them. Items are resolved one level deep: an item
 // whose value is itself a template inserts that template's text unresolved. A value that is a
 // template but names a value no source or provider has fails its lookup with a
 // *ConfigurationKeyError, rather than reporting the name missing. One that resolves to nothing is
-// reported missing, as an empty value can't be cached.
+// reported missing, as an empty value can't be cached. A value from an Add source holding no item
+// but an escaped start sequence - "$${name}" - is a template too, and resolves to the literal
+// text "${name}".
 //
 // Resolved values are kept until invalidated. When a value a template uses changes - a
 // cache.Cache AddOrUpdate, a rotated remote secret - call Invalidate for the template's name, or
@@ -62,6 +68,7 @@ type ResolvingProtectedCacheCollection struct {
 
 	mu             sync.RWMutex
 	sources        []hkdfguard.ProtectedReadOnlyCache
+	valuesOnly     []bool // by index in sources: added with AddValuesOnly, so never read as a template
 	valueProviders []ValueProvider
 
 	resolved resolvedStore
@@ -105,14 +112,34 @@ func (c *ResolvingProtectedCacheCollection) Token() *ConfigurationItemToken { re
 func (c *ResolvingProtectedCacheCollection) MaxResolvedLength() int { return c.maxResolvedLength }
 
 // Add registers source, checked after every source already added - for names and for the items
-// in templates alike - and returns c for chaining. It panics when source is nil.
+// in templates alike - and returns c for chaining. A value in it that holds items is a template,
+// resolved from every source: add only a source as trusted as all of them, and any other with
+// AddValuesOnly. It panics when source is nil.
 func (c *ResolvingProtectedCacheCollection) Add(source hkdfguard.ProtectedReadOnlyCache) *ResolvingProtectedCacheCollection {
 	if source == nil {
 		panic("configurationresolver: ResolvingProtectedCacheCollection.Add was given a nil source")
 	}
+	return c.add(source, false)
+}
+
+// AddValuesOnly registers source as Add does - checked in the same order, for names and for the
+// items in templates alike - except that its own values are never templates: each is answered
+// exactly as stored, token sequences and escape sequences included, and nothing in it is looked
+// up anywhere. Use it for a source that whoever writes to shouldn't be able to reveal other
+// sources' secrets through, and for one whose secrets may themselves contain "${". It returns c
+// for chaining, and panics when source is nil.
+func (c *ResolvingProtectedCacheCollection) AddValuesOnly(source hkdfguard.ProtectedReadOnlyCache) *ResolvingProtectedCacheCollection {
+	if source == nil {
+		panic("configurationresolver: ResolvingProtectedCacheCollection.AddValuesOnly was given a nil source")
+	}
+	return c.add(source, true)
+}
+
+func (c *ResolvingProtectedCacheCollection) add(source hkdfguard.ProtectedReadOnlyCache, valuesOnly bool) *ResolvingProtectedCacheCollection {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sources = append(c.sources, source)
+	c.valuesOnly = append(c.valuesOnly, valuesOnly)
 	return c
 }
 
@@ -160,14 +187,33 @@ func (c *ResolvingProtectedCacheCollection) Decrypt(ctx context.Context, name st
 	defer span.End()
 	telemetry.LogSensitiveOperation(span, diagnostics.SpanCacheDecrypt, diagnostics.AttrName.String(name))
 
-	n, err := c.decrypt(ctx, name, result)
+	var items []string
+	n, err := c.decrypt(ctx, name, result, &items)
 	if err != nil {
-		diagnostics.RecordError(span, telemetry.LoggedError(err, name))
+		diagnostics.RecordError(span, telemetry.LoggedError(err, c.loggedNames(name, items)...))
 	}
 	return n, err
 }
 
-func (c *ResolvingProtectedCacheCollection) decrypt(ctx context.Context, name string, result []byte) (int, error) {
+// loggedNames is every name a failure looking name up could quote: name, each item its template
+// named (the failure may be about fetching one of those, not name), and whatever a source derives
+// from any of them.
+func (c *ResolvingProtectedCacheCollection) loggedNames(name string, items []string) []string {
+	sources, _ := c.snapshot()
+	names := diagnostics.LoggedNames(name, sources...)
+	for _, item := range items {
+		for _, derived := range diagnostics.LoggedNames(item, sources...) {
+			if !slices.Contains(names, derived) {
+				names = append(names, derived)
+			}
+		}
+	}
+	return names
+}
+
+// decrypt is Decrypt without its span. items collects the names of the items in name's template,
+// once it has been read.
+func (c *ResolvingProtectedCacheCollection) decrypt(ctx context.Context, name string, result []byte, items *[]string) (int, error) {
 	key := storeKey(name)
 	for {
 		written, err := c.resolved.decrypt(ctx, key, result)
@@ -175,7 +221,7 @@ func (c *ResolvingProtectedCacheCollection) decrypt(ctx context.Context, name st
 			return written, err
 		}
 
-		where, source, err := c.locate(ctx, name)
+		where, source, err := c.locate(ctx, name, items)
 		if err != nil {
 			return 0, err
 		}
@@ -194,11 +240,11 @@ func (c *ResolvingProtectedCacheCollection) decrypt(ctx context.Context, name st
 func (c *ResolvingProtectedCacheCollection) MaxDecryptedLength(ctx context.Context, name string) (int, bool, error) {
 	key := storeKey(name)
 	for {
-		if maxLength, ok := c.resolved.maxDecryptedLength(key); ok {
+		if maxLength, ok := c.resolved.maxDecryptedLength(ctx, key); ok {
 			return maxLength, true, nil
 		}
 
-		where, source, err := c.locate(ctx, name)
+		where, source, err := c.locate(ctx, name, nil)
 		if err != nil {
 			return 0, false, err
 		}
@@ -232,18 +278,32 @@ func (c *ResolvingProtectedCacheCollection) snapshot() ([]hkdfguard.ProtectedRea
 	return c.sources, c.valueProviders
 }
 
+// isValuesOnly reports whether the source at index in a snapshot's sources was added with
+// AddValuesOnly. Sources are only ever appended, so an index stays the same source.
+func (c *ResolvingProtectedCacheCollection) isValuesOnly(index int) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.valuesOnly[index]
+}
+
 // locate finds name's value outside the resolved store, resolving and keeping it on the way when
-// it is a template.
-func (c *ResolvingProtectedCacheCollection) locate(ctx context.Context, name string) (location, hkdfguard.ProtectedReadOnlyCache, error) {
+// it is a template. items, when not nil, is given the names of the template's items as soon as
+// they are known, so a failure fetching one can be recorded without naming it.
+func (c *ResolvingProtectedCacheCollection) locate(ctx context.Context, name string, items *[]string) (location, hkdfguard.ProtectedReadOnlyCache, error) {
 	if source, ok := c.plain.Load(name); ok {
 		return locatedSource, source.(hkdfguard.ProtectedReadOnlyCache), nil
 	}
 
 	generation := c.generation.Load()
 	sources, valueProviders := c.snapshot()
-	source, maxLength, err := findSource(ctx, sources, name)
-	if err != nil || source == nil {
+	index, maxLength, err := findSource(ctx, sources, name)
+	if err != nil || index < 0 {
 		return locatedMissing, nil, err
+	}
+	source := sources[index]
+	if c.isValuesOnly(index) {
+		// Never read as a template: the source answers, whatever the value holds.
+		return c.remember(name, source, generation), source, nil
 	}
 
 	template, length, reader, err := c.readTemplate(ctx, source, name, maxLength)
@@ -254,6 +314,9 @@ func (c *ResolvingProtectedCacheCollection) locate(ctx context.Context, name str
 		return c.remember(name, source, generation), source, nil
 	}
 	defer hkdfguard.Wipe(template)
+	if items != nil {
+		*items = reader.Keys()
+	}
 
 	bound := int64(length)
 	for _, key := range reader.Keys() {
@@ -268,23 +331,24 @@ func (c *ResolvingProtectedCacheCollection) locate(ctx context.Context, name str
 	return where, nil, err
 }
 
-// findSource returns the first source holding name, as cache.Collection finds it, with its bound
-// on the value's length.
-func findSource(ctx context.Context, sources []hkdfguard.ProtectedReadOnlyCache, name string) (hkdfguard.ProtectedReadOnlyCache, int, error) {
-	for _, source := range sources {
+// findSource returns the index of the first source holding name, as cache.Collection finds it,
+// with its bound on the value's length; -1 when none does.
+func findSource(ctx context.Context, sources []hkdfguard.ProtectedReadOnlyCache, name string) (int, int, error) {
+	for index, source := range sources {
 		maxLength, ok, err := source.MaxDecryptedLength(ctx, name)
 		if err != nil {
-			return nil, 0, err
+			return -1, 0, err
 		}
 		if ok {
-			return source, maxLength, nil
+			return index, maxLength, nil
 		}
 	}
-	return nil, 0, nil
+	return -1, 0, nil
 }
 
 // readTemplate reads name's value from source, returning it with a reader that has read its items
-// - or nil, the value already wiped, when it holds none.
+// - or nil, the value already wiped, when it holds none. A value with no item but an escaped
+// start sequence is a template all the same: resolving it is what removes the escape.
 func (c *ResolvingProtectedCacheCollection) readTemplate(ctx context.Context, source hkdfguard.ProtectedReadOnlyCache, name string, maxLength int) ([]byte, int, *ConfigurationItemReader, error) {
 	value := make([]byte, maxLength)
 	length, err := source.Decrypt(ctx, name, value)
@@ -294,7 +358,7 @@ func (c *ResolvingProtectedCacheCollection) readTemplate(ctx context.Context, so
 	}
 
 	reader := &ConfigurationItemReader{token: c.token}
-	if len(reader.ReadKeys(value[:length])) > 0 {
+	if len(reader.ReadKeys(value[:length])) > 0 || c.token.hasEscapedStart(value[:length]) {
 		return value, length, reader, nil
 	}
 	hkdfguard.Wipe(value)
@@ -408,13 +472,30 @@ func (s *resolvedStore) set(ctx context.Context, key string, plaintext []byte) e
 	return nil
 }
 
+// load returns the value stored under key, and false if there is none. One whose key the ring has
+// retired - a superseded ephemeral key whose retention ran out - can never be read again: it is
+// dropped and reported as not there, so the lookup resolves its template again, under the current
+// key.
+func (s *resolvedStore) load(ctx context.Context, key string) (*hkdfguard.KeyTrackingValue, bool) {
+	entry, ok := s.entries.Load(key)
+	if !ok {
+		return nil, false
+	}
+	value := entry.(*hkdfguard.KeyTrackingValue)
+	if _, held := s.ring.TryGet(ctx, value.KeyVersion); !held {
+		// Only this entry: one stored meanwhile stays.
+		s.entries.CompareAndDelete(key, entry)
+		return nil, false
+	}
+	return value, true
+}
+
 // decrypt decrypts the value stored under key into result, or returns 0 if there is none.
 func (s *resolvedStore) decrypt(ctx context.Context, key string, result []byte) (int, error) {
-	entry, ok := s.entries.Load(key)
+	value, ok := s.load(ctx, key)
 	if !ok {
 		return 0, nil
 	}
-	value := entry.(*hkdfguard.KeyTrackingValue)
 	aad, err := hkdfguard.CacheAAD(key)
 	if err != nil {
 		return 0, err
@@ -427,12 +508,12 @@ func (s *resolvedStore) decrypt(ctx context.Context, key string, result []byte) 
 }
 
 // maxDecryptedLength is the stored ciphertext's length - an upper bound on the plaintext's.
-func (s *resolvedStore) maxDecryptedLength(key string) (int, bool) {
-	entry, ok := s.entries.Load(key)
+func (s *resolvedStore) maxDecryptedLength(ctx context.Context, key string) (int, bool) {
+	value, ok := s.load(ctx, key)
 	if !ok {
 		return 0, false
 	}
-	return len(entry.(*hkdfguard.KeyTrackingValue).Value), true
+	return len(value.Value), true
 }
 
 func (s *resolvedStore) remove(key string) bool {

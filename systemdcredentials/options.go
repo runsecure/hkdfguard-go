@@ -1,6 +1,10 @@
 package systemdcredentials
 
-import "time"
+import (
+	"time"
+
+	"github.com/runsecure/hkdfguard-go/securefile"
+)
 
 // Key is which key systemd-creds encrypts a credential under - its --with-key.
 type Key int
@@ -55,6 +59,14 @@ type Options struct {
 	// false: system credentials, which need root - or, for KeyTPM2, access to the TPM - to encrypt
 	// or decrypt directly.
 	UserScope bool
+
+	// Trust is who, besides root, may have written an encrypted credential file Decrypt reads, and
+	// the directories above it; the zero value is root alone (securefile.AdministratorsOnly). The
+	// encryption doesn't say who made a file: anyone who can use the TPM can seal a KeyTPM2
+	// credential, and any user their own UserScope one, so a file somebody else could have replaced
+	// is refused. List the account that deploys them - or, for UserScope credentials kept in the
+	// user's own directory, that user.
+	Trust securefile.KeyFileTrust
 
 	// Timeout is how long one systemd-creds run may take before it, and every process it started,
 	// is killed; zero for DefaultTimeout. A negative timeout is refused.

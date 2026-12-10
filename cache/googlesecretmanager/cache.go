@@ -148,7 +148,7 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 }
 
 // checkResponse requires the response to be a version of the secret asked for, and its payload to
-// match its checksum when it has one (see gsmcheck.Response).
+// come with a checksum it matches (see gsmcheck.Response).
 func checkResponse(response *secretmanagerpb.AccessSecretVersionResponse, name string, payload []byte) error {
 	var checksum *int64
 	if p := response.GetPayload(); p != nil {

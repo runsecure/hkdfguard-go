@@ -92,7 +92,12 @@ var storeNames = []struct {
 // System keychain.
 //
 // Matching by subject trusts whoever can add a certificate to the store to choose it: keep it to a
-// store only administrators can write, such as LocalMachine's My.
+// store only administrators can write, such as LocalMachine's My. Issuer narrows that to
+// certificates one authority issued, and Thumbprint to one exact certificate.
+//
+// When the private key is required and the chosen certificate's key can't be opened - it was
+// removed, or this account may not use it - the next one that qualifies, by latest expiry, is
+// tried; the load fails with the first failure only when none opens.
 type StoreOptions struct {
 	// StoreLocation is which store location to open; empty for LocalMachine. Matched ignoring case.
 	StoreLocation StoreLocation `json:"StoreLocation,omitempty"`
@@ -105,6 +110,39 @@ type StoreOptions struct {
 	// "CN=api.example.com, O=Contoso". Compared to each certificate's whole subject, decoded,
 	// ignoring case - never as a substring, so "CN=api" doesn't match "CN=api.example.com".
 	Subject string `json:"Subject,omitempty"`
+
+	// Issuer, when set, is the issuer distinguished name the certificate must also carry, written
+	// and compared as Subject is: "CN=Contoso Issuing CA, O=Contoso". A certificate with the right
+	// subject from any other issuer - a self-signed one someone added, say - is never chosen. It
+	// names the issuer; it doesn't verify the certificate's signature or chain.
+	Issuer string `json:"Issuer,omitempty"`
+
+	// Thumbprint, when set, is the hash of the one certificate that may be chosen: the SHA-256 of
+	// its DER encoding as 64 hex digits, or the SHA-1 Windows shows as 40. Case, spaces and colons
+	// are ignored. Prefer SHA-256. A renewed certificate has a new thumbprint, so pinning one gives
+	// up picking a renewal up with no change to configuration.
+	Thumbprint string `json:"Thumbprint,omitempty"`
+}
+
+// thumbprint is Thumbprint as lower-case hex digits alone; ok is false when it is set but isn't a
+// SHA-1 or SHA-256 hash in hex. "" when unset.
+func (s *StoreOptions) thumbprint() (string, bool) {
+	var digits []byte
+	for i := 0; i < len(s.Thumbprint); i++ {
+		switch c := s.Thumbprint[i]; {
+		case c == ' ' || c == ':' || c == '\t':
+		case '0' <= c && c <= '9' || 'a' <= c && c <= 'f':
+			digits = append(digits, c)
+		case 'A' <= c && c <= 'F':
+			digits = append(digits, c+('a'-'A'))
+		default:
+			return "", false
+		}
+	}
+	if s.Thumbprint != "" && len(digits) != 40 && len(digits) != 64 {
+		return "", false
+	}
+	return string(digits), true
 }
 
 // location is the store location, LocalMachine when unset, matched ignoring case; ok is false for

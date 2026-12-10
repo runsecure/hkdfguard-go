@@ -134,6 +134,10 @@ when a value may be long.
   replace the `HttpClient`. Vault's standbys forward requests to the active node themselves, so
   with redirects disabled a redirect is answered as an error. Set `Options.AllowRedirects` only if
   every address a redirect could lead to may see the token.
+- **A client that lets DNS choose the host.** With `VAULT_SRV_LOOKUP` set (`Config.SRVLookup`) and
+  no port in the address, HashiCorp's client sends each request to whatever host a DNS SRV record
+  names, and verifies the server's certificate against that name. Give the address its port, or
+  turn SRV lookup off.
 - **An address that would expose the token.** It must be https, except on a loopback address (a
   local Vault Agent or dev server), and must not hold credentials, a query or a fragment. A Unix
   socket (`unix:///run/vault-agent.sock`, a Vault Agent listener) is accepted: the token never
@@ -198,6 +202,7 @@ policy retries (by default 412, 429, 5xx other than 501, and lost connections).
 | `307 Temporary Redirect` | A standby or proxy redirected the read, which isn't followed | Point the address at the active node or a load balancer |
 | `follows a redirect itself` (`ErrInvalidArgument`) | `DisableRedirects` isn't set | Step 4 |
 | `must be https` (`ErrInvalidArgument`) | The address is http on a host that isn't loopback | Use https |
+| `looks its host up in DNS SRV records` (`ErrInvalidArgument`) | `VAULT_SRV_LOOKUP` is set and the address has no port | Add the port to the address, or unset `VAULT_SRV_LOOKUP` |
 | `couldn't read ... from Vault` | Vault couldn't be reached, even after the client's retries | Check the network path, and `api.Config.Timeout` |
 | A value you expected returns 0 | The path or key differs in case, the key holds `null`, an object or an array, or the name isn't a Vault path | Step 1 |
 

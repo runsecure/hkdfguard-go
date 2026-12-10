@@ -363,7 +363,6 @@ func decryptPBE(algorithm pkix.AlgorithmIdentifier, password, ciphertext []byte,
 			keyLength = 16
 		}
 		key := pkcs12KDF(sha1.New, bmp, params.Salt, params.Iterations, pkcs12KeyID, keyLength)
-		defer hkdfguard.Wipe(key)
 		if keyLength == 16 { // two-key 3DES is K1 K2 K1
 			expanded := make([]byte, 24)
 			copy(expanded, key)
@@ -371,10 +370,13 @@ func decryptPBE(algorithm pkix.AlgorithmIdentifier, password, ciphertext []byte,
 			hkdfguard.Wipe(key)
 			key = expanded
 		}
+		// Deferred only now, so it wipes the key the cipher is given - the expanded one, if any.
+		defer hkdfguard.Wipe(key)
 		iv = pkcs12KDF(sha1.New, bmp, params.Salt, params.Iterations, pkcs12IVID, des.BlockSize)
 		// Decrypt-only: 3DES is the cipher PKCS#12 defines here, and existing .p12/.pfx files
 		// (older Windows and OpenSSL -legacy exports) use it. Nothing is ever encrypted with it.
 		if block, err = des.NewTripleDESCipher(key); err != nil { // NOSONAR go:S5547 - decrypting an existing file in its standard format
+			hkdfguard.Wipe(iv)
 			return nil, fmt.Errorf("%w: %v", ErrInvalidFile, err)
 		}
 

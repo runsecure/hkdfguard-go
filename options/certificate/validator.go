@@ -104,6 +104,14 @@ func validateStore(source string, store *StoreOptions, fail func(string, ...any)
 	if _, err := parseDistinguishedName(store.Subject); err != nil {
 		fail(`%s.Subject must be a distinguished name, e.g. "CN=api.example.com, O=Contoso", not '%s'.`, source, store.Subject)
 	}
+	if strings.TrimSpace(store.Issuer) != "" {
+		if _, err := parseDistinguishedName(store.Issuer); err != nil {
+			fail(`%s.Issuer must be a distinguished name, e.g. "CN=Contoso Issuing CA, O=Contoso", not '%s'.`, source, store.Issuer)
+		}
+	}
+	if _, ok := store.thumbprint(); !ok {
+		fail("%s.Thumbprint must be the certificate's SHA-256 thumbprint (64 hex digits) or SHA-1 thumbprint (40), not '%s'.", source, store.Thumbprint)
+	}
 }
 
 func (v *Validator) validateLinux(linux *LinuxOpenSSLProviderOptions, requirePrivateKey bool, fail func(string, ...any)) {

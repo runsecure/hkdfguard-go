@@ -302,3 +302,100 @@ func TestUnixRules_TakeTheLexicalParentOfAPath(t *testing.T) {
 		}
 	}
 }
+
+// on puts path's item on filesystem.
+func (fs *fakeFileSystem) on(path string, filesystem unixFilesystem) *fakeFileSystem {
+	s := fs.entries[path]
+	s.filesystem = filesystem
+	fs.entries[path] = s
+	return fs
+}
+
+func TestUnixRules_RefuseANetworkFilesystem_WhoeverOwnsTheFile(t *testing.T) {
+	// Root's, mode 0640, all the way up - as an NFS server reports it, and as any client it trusts can rewrite it.
+	nfs := linuxFilesystem(0x6969)
+	requireRefused(t, standardFileSystem().file(unixKeyFile).on(unixKeyFile, nfs), unixKeyFile, ErrUntrusted,
+		"network or host-shared filesystem (nfs)", "'"+unixKeyFile+"'")
+	// A directory on the way counts as much as the file.
+	requireRefusedWith(t, standardFileSystem().file(unixKeyFile).on("/etc/hkdfguard", nfs), unixKeyFile, deployerTrust, ErrUntrusted,
+		"'/etc/hkdfguard' is on a network")
+}
+
+func TestUnixRules_RefuseAVolumeMountedWithOwnershipIgnored(t *testing.T) {
+	ignored := darwinFilesystem(darwinMountLocal|darwinMountIgnoreOwnership, "apfs", 501)
+	requireRefused(t, standardFileSystem().file(unixKeyFile).on("/etc/hkdfguard/keys", ignored), unixKeyFile, ErrUntrusted,
+		"ownership ignored (apfs)")
+}
+
+func TestUnixRules_AllowAUserSpaceFilesystem_OnlyWhenATrustedUserServesIt(t *testing.T) {
+	fuse := func(user uint32, known bool) *fakeFileSystem {
+		return standardFileSystem().file(unixKeyFile).on(unixKeyFile, unixFilesystem{kind: filesystemUserSpace, name: "fuse", daemonUser: user, daemonKnown: known})
+	}
+	requireResolved(t, fuse(0, true), unixKeyFile, unixKeyFile)
+	requireResolved(t, fuse(uidDeployer, true), unixKeyFile, unixKeyFile, deployerTrust)
+	requireRefused(t, fuse(uidDeployer, true), unixKeyFile, ErrUntrusted, "served by uid 1001, not root or a trusted user")
+	requireRefusedWith(t, fuse(uidApp, true), unixKeyFile, deployerTrust, ErrUntrusted, "served by uid 1002")
+	// Root as the daemon's user is only believed when it was actually found.
+	requireRefused(t, fuse(0, false), unixKeyFile, ErrUntrusted, "could not be found")
+}
+
+func TestLinuxFilesystem_KnowsRemoteAndUserSpaceFilesystems_AndTakesTheRestAsLocal(t *testing.T) {
+	for magic, name := range map[uint32]string{0x6969: "nfs", 0xff534d42: "cifs", 0xfe534d42: "smb2", 0x01021997: "9p", 0x00c36400: "ceph", 0x786f4256: "vboxsf", 0x6a656a63: "virtiofs"} {
+		if got := linuxFilesystem(magic); got.kind != filesystemNetwork || got.name != name {
+			t.Errorf("0x%08x: %+v; want the network filesystem %s", magic, got, name)
+		}
+	}
+	if got := linuxFilesystem(linuxFuseMagic); got.kind != filesystemUserSpace || got.daemonKnown {
+		t.Errorf("FUSE: %+v; want a user-space filesystem whose daemon isn't known yet", got)
+	}
+	// ext4, xfs, btrfs, tmpfs, overlayfs.
+	for _, magic := range []uint32{0xef53, 0x58465342, 0x9123683e, 0x01021994, 0x794c7630} {
+		if got := linuxFilesystem(magic); got != (unixFilesystem{}) {
+			t.Errorf("0x%08x: %+v; want a local filesystem", magic, got)
+		}
+	}
+}
+
+func TestFuseMountUser_ReadsTheMountsUserFromMountInfo(t *testing.T) {
+	const mountinfo = `22 28 0:21 / /proc rw,nosuid shared:5 - proc proc rw
+28 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+95 28 0:48 / /home/app/remote\040share rw,nosuid,nodev shared:60 - fuse.sshfs deploy@host:/keys rw,user_id=1002,group_id=1002,allow_other
+97 28 8:17 / /media/usb rw,nosuid shared:61 - fuseblk /dev/sdb1 rw,user_id=0,group_id=0,default_permissions,allow_other,blksize=4096
+98 28 0:50 / /mnt/odd rw shared:62 - fuse odd rw,group_id=0
+99 28 0:51 / /mnt/bad rw shared:63 - fuse bad rw,user_id=x
+`
+	for _, test := range []struct {
+		major, minor, user uint32
+		ok                 bool
+	}{
+		{0, 48, 1002, true},
+		{8, 17, 0, true},
+		{0, 50, 0, false},  // a FUSE mount naming no user
+		{0, 51, 0, false},  // one whose user isn't a number
+		{259, 2, 0, false}, // not a FUSE mount
+		{0, 4, 0, false},   // no such mount (and not a prefix of 0:48)
+		{0, 480, 0, false}, // nor is 0:48 a prefix of it
+	} {
+		if user, ok := fuseMountUser(mountinfo, test.major, test.minor); user != test.user || ok != test.ok {
+			t.Errorf("%d:%d: uid %d, %v; want uid %d, %v", test.major, test.minor, user, ok, test.user, test.ok)
+		}
+	}
+	if _, ok := fuseMountUser("", 0, 48); ok {
+		t.Error("an empty mountinfo names a user")
+	}
+}
+
+func TestDarwinFilesystem_TrustsOnlyLocalVolumesThatHonourOwnership(t *testing.T) {
+	if got := darwinFilesystem(darwinMountLocal, "apfs", 0); got != (unixFilesystem{}) {
+		t.Errorf("a local APFS volume: %+v", got)
+	}
+	if got := darwinFilesystem(0, "smbfs", 501); got.kind != filesystemNetwork || got.name != "smbfs" {
+		t.Errorf("an SMB share: %+v", got)
+	}
+	if got := darwinFilesystem(darwinMountLocal|darwinMountIgnoreOwnership, "exfat", 501); got.kind != filesystemOwnersIgnored {
+		t.Errorf("a volume with ownership ignored: %+v", got)
+	}
+	if got := darwinFilesystem(darwinMountLocal, "macfuse", 501); got.kind != filesystemUserSpace || !got.daemonKnown || got.daemonUser != 501 {
+		t.Errorf("a macFUSE volume: %+v", got)
+	}
+}

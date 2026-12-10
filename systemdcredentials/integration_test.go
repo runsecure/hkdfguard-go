@@ -10,6 +10,9 @@ import (
 	"os/user"
 	"path/filepath"
 	"testing"
+
+	"github.com/runsecure/hkdfguard-go/internal/keyfiledir"
+	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
 // The real systemd-creds: on Linux, and only when HKDFGUARD_TEST_SYSTEMD_CREDS is 1, as root or
@@ -19,11 +22,13 @@ func TestARealCredential_RoundTripsThroughSystemdCreds_AndOnlyUnderItsName(t *te
 		t.Skip("runs the real systemd-creds: set HKDFGUARD_TEST_SYSTEMD_CREDS to 1 on Linux, as root or with --user credentials")
 	}
 	account, _ := user.Current()
-	credentials, err := New(Options{Key: KeyHost, UserScope: account == nil || account.Username != "root"})
+	// The file is this user's, in a directory only this user can write - never under /tmp.
+	trust := securefile.NewKeyFileTrust(securefile.KeyFileTrustOptions{UnixUserIDs: []uint32{uint32(os.Geteuid())}})
+	credentials, err := New(Options{Key: KeyHost, UserScope: account == nil || account.Username != "root", Trust: trust})
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "tls-password.cred")
+	path := filepath.Join(keyfiledir.New(t, "systemdcredentials-"), "tls-password.cred")
 	ctx := context.Background()
 
 	if err := credentials.Encrypt(ctx, "tls-password", []byte("pässwörd"), path); err != nil {
