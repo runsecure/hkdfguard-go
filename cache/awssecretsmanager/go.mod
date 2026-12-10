@@ -11,7 +11,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.33.29
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.52.0
 	github.com/aws/smithy-go v1.29.0
-	github.com/runsecure/hkdfguard-go v0.9.1
+	github.com/runsecure/hkdfguard-go v0.9.2
 )
 
 require (

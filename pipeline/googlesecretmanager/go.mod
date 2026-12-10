@@ -7,9 +7,9 @@ toolchain go1.27.5
 require (
 	cloud.google.com/go/secretmanager v1.25.0
 	github.com/googleapis/gax-go/v2 v2.27.1
-	github.com/runsecure/hkdfguard-go v0.9.1
-	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 v0.9.1
-	github.com/runsecure/hkdfguard-go/pipeline v0.9.1
+	github.com/runsecure/hkdfguard-go v0.9.2
+	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 v0.9.2
+	github.com/runsecure/hkdfguard-go/pipeline v0.9.2
 	google.golang.org/api v0.317.0
 	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12
@@ -28,8 +28,8 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/google/s2a-go v0.1.11 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.26 // indirect
-	github.com/runsecure/hkdfguard-go/cache/filepersecret v0.9.1 // indirect
-	github.com/runsecure/hkdfguard-go/securefile v0.9.1 // indirect
+	github.com/runsecure/hkdfguard-go/cache/filepersecret v0.9.2 // indirect
+	github.com/runsecure/hkdfguard-go/securefile v0.9.2 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.73.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0 // indirect
