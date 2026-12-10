@@ -50,6 +50,18 @@ func TestLinuxRequireMinimumVersion_AcceptsTheMinimumAndAbove(t *testing.T) {
 	}
 }
 
+// apt-mark hold changes only the selection, the first word of Status: the package is still installed.
+func TestLinuxRequireMinimumVersion_AcceptsAnInstalledPackageWhateverItsSelection(t *testing.T) {
+	for _, status := range []string{"install ok installed", "hold ok installed", "deinstall ok installed", "purge ok installed", "unknown ok installed"} {
+		if err := linuxRequireMinimumVersion(linuxTestLibrary, "amd64", dpkgStatus(hkdfguardStanza(status, "amd64", "0.9.2-1"))); err != nil {
+			t.Errorf("%q: %v", status, err)
+		}
+	}
+	// ...but a held package older than the minimum is refused like any other.
+	requireUntrusted(t, linuxRequireMinimumVersion(linuxTestLibrary, "amd64", dpkgStatus(hkdfguardStanza("hold ok installed", "amd64", "0.9.1-1"))),
+		"older than the minimum")
+}
+
 func TestLinuxRequireMinimumVersion_RefusesAnOlderPackage(t *testing.T) {
 	for _, version := range []string{"0.9.1", "0.9.1-9", "0.9.0", "0.8.65535", "0.0.0", "0.9.2~rc1", "0.9.2~rc1-1", "9:0.9.1-1"} {
 		status := dpkgStatus(hkdfguardStanza("install ok installed", "amd64", version))
@@ -71,6 +83,13 @@ func TestLinuxRequireMinimumVersion_RefusesALibraryDpkgHasNoInstalledRecordOf(t 
 		"removed, config left":     dpkgStatus(hkdfguardStanza("deinstall ok config-files", "amd64", "1.0.0")),
 		"half installed":           dpkgStatus(hkdfguardStanza("install ok half-installed", "amd64", "1.0.0")),
 		"unpacked only":            dpkgStatus(hkdfguardStanza("install ok unpacked", "amd64", "1.0.0")),
+		"reinstall required":       dpkgStatus(hkdfguardStanza("install reinstreq installed", "amd64", "1.0.0")),
+		"held, reinstall required": dpkgStatus(hkdfguardStanza("hold reinstreq installed", "amd64", "1.0.0")),
+		"held, half installed":     dpkgStatus(hkdfguardStanza("hold ok half-installed", "amd64", "1.0.0")),
+		"held, config files only":  dpkgStatus(hkdfguardStanza("hold ok config-files", "amd64", "1.0.0")),
+		"status missing a field":   dpkgStatus(hkdfguardStanza("ok installed", "amd64", "1.0.0")),
+		"status with extra fields": dpkgStatus(hkdfguardStanza("hold ok installed extra", "amd64", "1.0.0")),
+		"no status":                []byte("Package: libhkdfguard1\nArchitecture: amd64\nVersion: 1.0.0"),
 		"another architecture":     dpkgStatus(hkdfguardStanza("install ok installed", "arm64", "1.0.0")),
 		"no version":               dpkgStatus("Package: libhkdfguard1\nStatus: install ok installed\nArchitecture: amd64"),
 		"a repeated version field": dpkgStatus(hkdfguardStanza("install ok installed", "amd64", "0.9.0") + "\nVersion: 1.0.0"),

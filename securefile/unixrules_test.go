@@ -340,7 +340,7 @@ func TestUnixRules_AllowAUserSpaceFilesystem_OnlyWhenATrustedUserServesIt(t *tes
 }
 
 func TestLinuxFilesystem_KnowsRemoteAndUserSpaceFilesystems_AndTakesTheRestAsLocal(t *testing.T) {
-	for magic, name := range map[uint32]string{0x6969: "nfs", 0xff534d42: "cifs", 0xfe534d42: "smb2", 0x01021997: "9p", 0x00c36400: "ceph", 0x786f4256: "vboxsf"} {
+	for magic, name := range map[uint32]string{0x6969: "nfs", 0xff534d42: "cifs", 0xfe534d42: "smb2", 0x01021997: "9p", 0x00c36400: "ceph", 0x786f4256: "vboxsf", 0x6a656a63: "virtiofs"} {
 		if got := linuxFilesystem(magic); got.kind != filesystemNetwork || got.name != name {
 			t.Errorf("0x%08x: %+v; want the network filesystem %s", magic, got, name)
 		}
@@ -348,8 +348,8 @@ func TestLinuxFilesystem_KnowsRemoteAndUserSpaceFilesystems_AndTakesTheRestAsLoc
 	if got := linuxFilesystem(linuxFuseMagic); got.kind != filesystemUserSpace || got.daemonKnown {
 		t.Errorf("FUSE: %+v; want a user-space filesystem whose daemon isn't known yet", got)
 	}
-	// ext4, xfs, btrfs, tmpfs, overlayfs, virtiofs.
-	for _, magic := range []uint32{0xef53, 0x58465342, 0x9123683e, 0x01021994, 0x794c7630, 0x6a656a63} {
+	// ext4, xfs, btrfs, tmpfs, overlayfs.
+	for _, magic := range []uint32{0xef53, 0x58465342, 0x9123683e, 0x01021994, 0x794c7630} {
 		if got := linuxFilesystem(magic); got != (unixFilesystem{}) {
 			t.Errorf("0x%08x: %+v; want a local filesystem", magic, got)
 		}

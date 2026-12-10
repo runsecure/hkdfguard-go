@@ -221,8 +221,10 @@ func TestARenamedCredential_FailsToDecrypt_WithSystemdCredsMessage(t *testing.T)
 // With the real reader (newWithRunner's), a file where its own user could have replaced it is
 // refused before systemd-creds runs, and a missing one is reported as missing.
 func TestAnEncryptedFile_IsReadOnlyFromATrustedLocation(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
-		t.Skip("securefile reads nothing on this platform")
+	// Where securefile reads files (its platformSupport): Windows, Linux, and Apple silicon Macs only.
+	supported := runtime.GOOS == "linux" || runtime.GOOS == "windows" || runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
+	if !supported {
+		t.Skipf("securefile reads nothing on %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 	creds := &fakeCreds{}
 	path := filepath.Join(t.TempDir(), "tls-password.cred")

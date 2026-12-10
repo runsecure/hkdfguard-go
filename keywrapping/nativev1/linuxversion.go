@@ -27,10 +27,6 @@ const (
 	// linuxPackageStatusLimit bounds how much of that file is read. A desktop install's is a few
 	// megabytes.
 	linuxPackageStatusLimit = 256 << 20
-
-	// linuxPackageInstalled is the Status of a package that is fully installed: not half-unpacked,
-	// not removed with its configuration left behind.
-	linuxPackageInstalled = "install ok installed"
 )
 
 // linuxMinimumLibraryVersion is the oldest Linux native library release this package loads
@@ -74,6 +70,10 @@ func linuxRequireMinimumVersion(path, architecture string, status []byte) error 
 
 // linuxInstalledPackageVersion finds, in the contents of dpkg's status file, the Version of the
 // named package's stanza for architecture, if that stanza says the package is installed.
+// dpkg's Status is "want flag state": only the error flag (ok, not reinstreq) and the state
+// (installed: not half-unpacked, not removed with its configuration left behind) say what is on
+// disk. The selection (install, hold, deinstall, purge) is only what apt is to do next - a held
+// package is as installed as any other - so it is not checked.
 func linuxInstalledPackageVersion(status []byte, name, architecture string) (string, bool) {
 	if name == "" || architecture == "" {
 		return "", false
@@ -102,7 +102,8 @@ func linuxInstalledPackageVersion(status []byte, name, architecture string) (str
 		if fields["Package"] != name || fields["Architecture"] != architecture {
 			continue
 		}
-		if fields["Status"] != linuxPackageInstalled || fields["Version"] == "" {
+		state := strings.Fields(fields["Status"])
+		if len(state) != 3 || state[1] != "ok" || state[2] != "installed" || fields["Version"] == "" {
 			return "", false
 		}
 		return fields["Version"], true
