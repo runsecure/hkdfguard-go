@@ -105,6 +105,7 @@ var linuxRemoteFilesystems = map[uint32]string{
 	0x47504653: "gpfs",
 	0x786f4256: "vboxsf",
 	0xbacbacbc: "vmhgfs",
+	0x6a656a63: "virtiofs",
 }
 
 // linuxFilesystem classifies a Linux filesystem by statfs's f_type. A FUSE filesystem's daemon is

@@ -36,6 +36,7 @@ type fakeKeyWrapper struct {
 	mu              sync.Mutex
 	fixedKey        []byte
 	honorContext    bool // a hung Unwrap also returns when its context ends, as a network client does
+	succeedLate     bool // Unwrap waits for its context to end, then reveals the key anyway
 	unwrapErr       error
 	writtenOverride *int
 	unwrapCalls     int
@@ -52,7 +53,11 @@ func (w *fakeKeyWrapper) Unwrap(ctx context.Context, _, result []byte) (int, err
 	w.unwrapCalls++
 	block := w.block
 	honorContext := w.honorContext
+	succeedLate := w.succeedLate
 	w.mu.Unlock()
+	if succeedLate {
+		<-ctx.Done() // answers only after the deadline, and successfully, as a context-ignoring call can
+	}
 	if block != nil && honorContext {
 		select {
 		case <-block:
@@ -111,6 +116,13 @@ func (w *fakeKeyWrapper) failWith(err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.unwrapErr = err
+}
+
+// answerLate makes every later Unwrap succeed, but only once its context has ended.
+func (w *fakeKeyWrapper) answerLate(late bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.succeedLate = late
 }
 
 func (w *fakeKeyWrapper) hangUntil(release chan struct{}) {

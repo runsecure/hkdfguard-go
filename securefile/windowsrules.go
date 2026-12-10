@@ -17,14 +17,18 @@ import (
 //     network drives are refused before anything is opened, so no server named in a path is ever
 //     contacted.
 //   - Nothing on the path - no folder, and not the file - is a symbolic link, junction or other
-//     reparse point. Each is examined in turn from the drive root down, before the next is looked
-//     at through it and before the file is opened or a short name expanded: a link that points at
-//     another machine (\\server\share) is refused without that machine being contacted.
+//     reparse point. From the drive root down, each is opened by its name relative to the handle
+//     of the folder above it, as itself (never following a link), and examined before the next is
+//     opened, the file is opened or a short name expanded. A link that points at another machine
+//     (\\server\share) is refused without that machine being contacted, and a folder already
+//     examined can't be swapped for one in between: it is held open, without delete sharing, until
+//     the file has been read, and what lies below it is reached through that handle, not its path.
 //   - The opened file's final path - with every symbolic link, junction, mount point and
 //     substituted drive resolved - is the path that was asked for, once the full path has expanded
 //     any 8.3 short name (it expands each one that exists on disk; a path still spelled with a short
 //     name doesn't match the final path and is refused). So nothing on the path redirects it, and
-//     the folders checked are the ones the file is in.
+//     the folders checked are the ones the file is in. Their permissions, and the file's, are read
+//     through the handles the file was reached by.
 //   - The file, and every folder above it, is owned by a trusted principal, and grants no one else
 //     any right to write, append, delete, rename, change its permissions or take ownership. For a
 //     folder that also covers creating files and folders in it. The drive root is held only to what

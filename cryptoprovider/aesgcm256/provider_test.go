@@ -660,3 +660,32 @@ func TestRefresh_AHungKeyWrapperThatHonorsItsContext_IsCancelledAtTheDeadline_So
 		t.Errorf("decrypted %q", got)
 	}
 }
+
+func TestRefresh_AKeyWrapperThatSucceedsAfterTheDeadline_CountsAsATimedOutRefresh(t *testing.T) {
+	wrapper := &fakeKeyWrapper{fixedKey: randomKey(t)}
+	p, r := newTestProvider(t, wrapper, hkdfguard.FailClosedAfter(1), withRefreshTimeout(20*time.Millisecond))
+	ciphertext := mustEncrypt(t, p, []byte("survives"), nil)
+
+	// The answer arrives at the deadline, around when the refresh timer fires. Whichever the
+	// refresh takes first, a late success must not count as a successful refresh. (The case where
+	// both are ready and select picks the result is too narrow to force from here; refreshOnce
+	// checks the deadline on every result for it.)
+	wrapper.answerLate(true)
+	r.tick(t)
+	if !p.KeyAccessSuspended() {
+		t.Fatal("a key revealed after the deadline was put into use instead of counting as a failed refresh")
+	}
+
+	// A wrapper that answers in time resumes service with the same key.
+	wrapper.answerLate(false)
+	deadline := time.Now().Add(5 * time.Second)
+	for p.KeyAccessSuspended() && time.Now().Before(deadline) {
+		r.tick(t)
+	}
+	if p.KeyAccessSuspended() {
+		t.Fatal("still suspended after the key wrapper answered in time")
+	}
+	if got := mustDecrypt(t, p, ciphertext, nil); string(got) != "survives" {
+		t.Errorf("decrypted %q", got)
+	}
+}

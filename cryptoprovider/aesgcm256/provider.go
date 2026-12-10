@@ -352,16 +352,28 @@ func (p *Provider) refreshOnce(ctx context.Context) {
 		return
 	}
 
-	if result.err != nil {
-		if ctx.Err() != nil {
-			// Shutdown: Close cancelled us; whatever the in-flight refresh failed with is moot.
-			return
+	if result.err != nil && ctx.Err() != nil {
+		// Shutdown: Close cancelled us; whatever the in-flight refresh failed with is moot.
+		return
+	}
+
+	// An answer after the deadline is a timeout, whether it failed or succeeded. A wrapper that
+	// ignores its context can succeed late, and once the timer has fired too, select may pick the
+	// result over it: a late success must not reset the failure count and resume key access.
+	if ctx.Err() == nil && errors.Is(revealCtx.Err(), context.DeadlineExceeded) {
+		if result.session != nil {
+			result.session.close() // a late key is never put into use
 		}
-		if errors.Is(revealCtx.Err(), context.DeadlineExceeded) {
+		if result.err != nil {
 			// The wrapper gave up at the deadline, just before this stopped waiting for it.
 			p.refreshFailed(ctx, span, fmt.Errorf("%w: no answer within %v (%v)", errRefreshTimedOut, p.refreshTimeout, result.err))
-			return
+		} else {
+			p.refreshFailed(ctx, span, fmt.Errorf("%w: answered after %v", errRefreshTimedOut, p.refreshTimeout))
 		}
+		return
+	}
+
+	if result.err != nil {
 		p.refreshFailed(ctx, span, result.err)
 		return
 	}
