@@ -43,21 +43,19 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 	if err := verifyPathForm(full, driveType); err != nil {
 		return err
 	}
-	// Before anything is opened through the path, or a short name on it expanded: both follow links.
-	if err := verifyNoLinkOnPath(full, noun); err != nil {
-		return err
-	}
-	if strings.Contains(full, "~") {
-		full = expandShortNames(full, longPath)
-	}
-
-	// Read sharing only: refused if another process has it open for writing, and no one can open
-	// it for writing while it's read.
-	file, err := openFile(full, noun)
+	// Opens the drive root, then each folder and the file by its name relative to the folder above
+	// it, never following a link, before a short name is expanded (that follows links).
+	pinned, err := openPinned(full, noun)
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(file)
+	defer pinned.close()
+	if strings.Contains(full, "~") {
+		// Every folder on the path is now held open, so none can be renamed or replaced: the
+		// lookup passes through the folders just examined, and no link.
+		full = expandShortNames(full, longPath)
+	}
+	file := pinned.file
 
 	final, err := finalPath(file)
 	if err != nil {
@@ -67,8 +65,8 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 		return err
 	}
 
-	// The file through its own handle; the folders by path, which the final-path check ties to the
-	// folders it was opened through, and which no untrusted principal can then change.
+	// The file and every folder through the handles they were opened by, so what is checked is
+	// what the file was reached through.
 	security, err := describeSecurity(windows.GetSecurityInfo(file, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION))
 	if err != nil {
 		return securityFailure(full, full, noun, err)
@@ -76,31 +74,24 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 	if err := verifyTrustedOnly(security, full, full, guardedRights, trusted, accountName); err != nil {
 		return err
 	}
-	for folder := filepath.Dir(full); ; folder = filepath.Dir(folder) {
-		descriptor, err := describeSecurity(windows.GetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT,
+	folder := full
+	for i := len(pinned.folders) - 1; i >= 0; i-- {
+		folder = filepath.Dir(folder)
+		descriptor, err := describeSecurity(windows.GetSecurityInfo(pinned.folders[i], windows.SE_FILE_OBJECT,
 			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION))
 		if err != nil {
 			return securityFailure(full, folder, noun, err)
 		}
-		if filepath.Dir(folder) == folder {
-			if err := verifyTrustedOnly(descriptor, full, folder, guardedRootRights, trusted, accountName); err != nil {
-				return err
-			}
-			break
+		guarded := uint32(guardedRights)
+		if i == 0 {
+			guarded = guardedRootRights
 		}
-		if err := verifyNotReparsePoint(fileAttributes(folder), full, folder); err != nil {
-			return err
-		}
-		if err := verifyTrustedOnly(descriptor, full, folder, guardedRights, trusted, accountName); err != nil {
+		if err := verifyTrustedOnly(descriptor, full, folder, guarded, trusted, accountName); err != nil {
 			return err
 		}
 	}
 
-	var information windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(file, &information); err != nil {
-		return readFailure(full, noun, err)
-	}
-
+	information := pinned.information
 	return consume(func(buffer []byte) (int, error) {
 		var read uint32
 		if err := windows.ReadFile(file, buffer, &read, nil); err != nil {
@@ -110,36 +101,151 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 	}, full, time.Unix(0, information.LastWriteTime.Nanoseconds()))
 }
 
-// verifyNoLinkOnPath refuses a path on which a folder, or the file itself, is a symbolic link,
-// junction or other reparse point - without following one. Each item is examined from the drive
-// root down (GetFileAttributesW describes a link, never its target), so nothing is ever looked up
-// through an item that hasn't been examined, and a link to another machine is refused before
-// Windows would sign in to it. An item that isn't there ends the walk: opening the file then
-// reports it missing, and passes through no link to do so.
-//
-// This is what keeps the open from reaching elsewhere, not what makes the location trusted: that
-// is the checks made once the file is open, which hold even if a folder is swapped for a link in
-// between - something only an account those checks refuse could do.
-func verifyNoLinkOnPath(full, noun string) error {
-	for _, item := range pathPrefixes(full) {
-		attributes, err := attributesOf(item)
-		switch {
-		case err == nil:
-		case errors.Is(err, windows.ERROR_FILE_NOT_FOUND), errors.Is(err, windows.ERROR_PATH_NOT_FOUND), errors.Is(err, windows.ERROR_INVALID_NAME):
-			return nil
-		case errors.Is(err, windows.ERROR_ACCESS_DENIED):
-			return keyFileError(fs.ErrPermission, full, "%s '%s': this account may not examine '%s'.", capitalized(noun), full, item)
-		default:
-			var errno windows.Errno
-			errors.As(err, &errno)
-			return untrustedWindows(full, "'%s' could not be examined (Windows error %d), so it can't be told from a symbolic link, junction or other reparse point",
-				item, uint32(errno))
-		}
-		if err := verifyNotReparsePoint(attributes, full, item); err != nil {
-			return err
-		}
+// pinnedPath holds open the drive root, every folder on a path, and the file at its end.
+type pinnedPath struct {
+	folders     []windows.Handle // the drive root first, then each folder down to the file's own
+	file        windows.Handle
+	information windows.ByHandleFileInformation // the file's, from its handle
+}
+
+func (p *pinnedPath) close() {
+	if p.file != windows.InvalidHandle {
+		windows.CloseHandle(p.file)
 	}
-	return nil
+	for _, folder := range p.folders {
+		windows.CloseHandle(folder)
+	}
+}
+
+// Rights and sharing for a folder held open on the path: enough to read its attributes and
+// permissions, and no delete sharing, so while it is held no one can rename, delete or replace it.
+const (
+	folderAccess = windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE
+	folderShare  = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
+)
+
+// openPinned opens the drive root of full, then each folder on it and finally the file, every
+// item by its own name relative to the handle of the folder above it (NtCreateFile with a
+// RootDirectory), and every one with FILE_OPEN_REPARSE_POINT: a symbolic link, junction or other
+// reparse point is opened as itself, never followed, and refused. So no name is ever looked up
+// through anything that hasn't been opened and examined, nothing that has been can be swapped for
+// a link in between - each is reached through the handle already held, not by its path - and a
+// link to another machine is refused without Windows contacting it or signing in to it.
+//
+// The file is opened for reading with read sharing only: refused if another process has it open
+// for writing, and no one can open it for writing while it is held. The folders stay open, without
+// delete sharing, until the caller closes them.
+//
+// This is what keeps the open from reaching elsewhere, not what makes the location trusted: that is
+// the checks made, through these handles, once the file is open.
+func openPinned(full, noun string) (*pinnedPath, error) {
+	items := pathPrefixes(full)
+	if len(items) == 0 {
+		return nil, readFailure(full, noun, windows.ERROR_INVALID_NAME)
+	}
+	pinned := &pinnedPath{file: windows.InvalidHandle}
+	root, err := openDriveRoot(full[:3])
+	if err != nil {
+		return nil, folderFailure(full, full[:3], noun, err)
+	}
+	pinned.folders = append(pinned.folders, root)
+
+	for i, item := range items {
+		last := i == len(items)-1
+		handle, err := openRelative(pinned.folders[len(pinned.folders)-1], item[strings.LastIndexByte(item, '\\')+1:], last)
+		if err != nil {
+			pinned.close()
+			if last {
+				return nil, openFailure(full, noun, err)
+			}
+			return nil, folderFailure(full, item, noun, err)
+		}
+		var information windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(handle, &information); err != nil {
+			windows.CloseHandle(handle)
+			pinned.close()
+			return nil, folderFailure(full, item, noun, err)
+		}
+		if err := verifyNotReparsePoint(information.FileAttributes, full, item); err != nil {
+			windows.CloseHandle(handle)
+			pinned.close()
+			return nil, err
+		}
+		if last {
+			pinned.file, pinned.information = handle, information
+			return pinned, nil
+		}
+		if information.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			// A file where a folder should be: as Win32 would, report the path as not found.
+			windows.CloseHandle(handle)
+			pinned.close()
+			return nil, openFailure(full, noun, windows.ERROR_PATH_NOT_FOUND)
+		}
+		pinned.folders = append(pinned.folders, handle)
+	}
+	panic("unreachable: the last item returns")
+}
+
+// openDriveRoot opens a drive root such as "C:\", which the walk down the path starts from.
+func openDriveRoot(root string) (windows.Handle, error) {
+	pointer, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	return windows.CreateFile(pointer, folderAccess, folderShare|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+}
+
+// openRelative opens name in the folder parent holds - the item itself, a reparse point never
+// followed. A folder is opened with folderAccess and folderShare; the file (file true) for
+// sequential reading, with read sharing only. Neither is asked to be a folder or a file, so a link
+// is always opened, and refused, as a link, whatever it points at; only the file is required not
+// to be a folder.
+func openRelative(parent windows.Handle, name string, file bool) (windows.Handle, error) {
+	objectName, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	attributes := windows.OBJECT_ATTRIBUTES{RootDirectory: parent, ObjectName: objectName, Attributes: windows.OBJ_CASE_INSENSITIVE}
+	attributes.Length = uint32(unsafe.Sizeof(attributes))
+
+	access, share := uint32(folderAccess), uint32(folderShare)
+	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
+	if file {
+		access, share = windows.GENERIC_READ|windows.SYNCHRONIZE, windows.FILE_SHARE_READ
+		options |= windows.FILE_NON_DIRECTORY_FILE | windows.FILE_SEQUENTIAL_ONLY
+	}
+
+	var handle windows.Handle
+	var status windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&handle, access, &attributes, &status, nil, windows.FILE_ATTRIBUTE_NORMAL, share, windows.FILE_OPEN, options, 0, 0)
+	runtime.KeepAlive(objectName)
+	if err != nil {
+		var ntStatus windows.NTStatus
+		if errors.As(err, &ntStatus) {
+			return windows.InvalidHandle, ntStatus.Errno()
+		}
+		return windows.InvalidHandle, err
+	}
+	return handle, nil
+}
+
+// folderFailure reports why the drive root or a folder on the path (item) couldn't be opened or
+// examined.
+func folderFailure(full, item, noun string, err error) error {
+	var errno windows.Errno
+	errors.As(err, &errno)
+	switch errno {
+	case windows.ERROR_FILE_NOT_FOUND, windows.ERROR_PATH_NOT_FOUND, windows.ERROR_INVALID_NAME:
+		return keyFileError(fs.ErrNotExist, full, "%s '%s' was not found.", capitalized(noun), full)
+	case windows.ERROR_ACCESS_DENIED:
+		return keyFileError(fs.ErrPermission, full, "%s '%s': this account may not examine '%s'.", capitalized(noun), full, item)
+	case windows.ERROR_SHARING_VIOLATION:
+		return keyFileError(ErrBusy, full, "%s '%s': '%s' is held open by another process that may rename or delete it.", capitalized(noun), full, item)
+	default:
+		return untrustedWindows(full, "'%s' could not be examined (Windows error %d), so it can't be told from a symbolic link, junction or other reparse point",
+			item, uint32(errno))
+	}
 }
 
 // absolutePath is GetFullPathNameW's absolute, normalized form of path (a relative one resolved
@@ -187,48 +293,19 @@ func getDriveType(root string) uint32 {
 	return windows.GetDriveType(pointer)
 }
 
-// fileAttributes is GetFileAttributesW - the item's own attributes, a link not followed - or
-// invalidFileAttributes (every bit set, the reparse-point bit included) when it can't be read.
-func fileAttributes(path string) uint32 {
-	attributes, err := attributesOf(path)
-	if err != nil {
-		return invalidFileAttributes
-	}
-	return attributes
-}
-
-// attributesOf is GetFileAttributesW: the item's own attributes, a link not followed.
-func attributesOf(path string) (uint32, error) {
-	pointer, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return invalidFileAttributes, err
-	}
-	return windows.GetFileAttributes(pointer)
-}
-
-// openFile opens the file for reading with read sharing only - refused if another process has
-// it open for writing, and no one can open it for writing while it is held.
-func openFile(full, noun string) (windows.Handle, error) {
-	pointer, err := windows.UTF16PtrFromString(full)
-	if err != nil {
-		return windows.InvalidHandle, readFailure(full, noun, err)
-	}
-	handle, err := windows.CreateFile(pointer, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_SEQUENTIAL_SCAN, 0)
-	if err == nil {
-		return handle, nil
-	}
+// openFailure reports why the file itself couldn't be opened.
+func openFailure(full, noun string, err error) error {
 	var errno windows.Errno
 	errors.As(err, &errno)
 	switch errno {
 	case windows.ERROR_FILE_NOT_FOUND, windows.ERROR_PATH_NOT_FOUND, windows.ERROR_INVALID_NAME:
-		return windows.InvalidHandle, keyFileError(fs.ErrNotExist, full, "%s '%s' was not found.", capitalized(noun), full)
+		return keyFileError(fs.ErrNotExist, full, "%s '%s' was not found.", capitalized(noun), full)
 	case windows.ERROR_ACCESS_DENIED:
-		return windows.InvalidHandle, keyFileError(fs.ErrPermission, full, "This account may not read %s '%s' (or it is a folder).", noun, full)
+		return keyFileError(fs.ErrPermission, full, "This account may not read %s '%s' (or it is a folder).", noun, full)
 	case windows.ERROR_SHARING_VIOLATION:
-		return windows.InvalidHandle, keyFileError(ErrBusy, full, "%s '%s' is open for writing by another process.", capitalized(noun), full)
+		return keyFileError(ErrBusy, full, "%s '%s' is open for writing by another process.", capitalized(noun), full)
 	default:
-		return windows.InvalidHandle, keyFileError(err, full, "Could not open %s '%s' (Windows error %d).", noun, full, uint32(errno))
+		return keyFileError(err, full, "Could not open %s '%s' (Windows error %d).", noun, full, uint32(errno))
 	}
 }
 
