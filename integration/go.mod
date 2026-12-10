@@ -11,13 +11,13 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.49.1
 	github.com/aws/aws-sdk-go-v2/service/kms v1.64.0
 	github.com/googleapis/gax-go/v2 v2.27.1
-	github.com/runsecure/hkdfguard-go v0.9.1
-	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 v0.9.1
-	github.com/runsecure/hkdfguard-go/keywrapping/awskms v0.9.1
-	github.com/runsecure/hkdfguard-go/keywrapping/azurekeyvault v0.9.1
-	github.com/runsecure/hkdfguard-go/keywrapping/googlekms v0.9.1
-	github.com/runsecure/hkdfguard-go/keywrapping/nativev1 v0.9.1
-	github.com/runsecure/hkdfguard-go/securefile v0.9.1
+	github.com/runsecure/hkdfguard-go v0.9.2
+	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 v0.9.2
+	github.com/runsecure/hkdfguard-go/keywrapping/awskms v0.9.2
+	github.com/runsecure/hkdfguard-go/keywrapping/azurekeyvault v0.9.2
+	github.com/runsecure/hkdfguard-go/keywrapping/googlekms v0.9.2
+	github.com/runsecure/hkdfguard-go/keywrapping/nativev1 v0.9.2
+	github.com/runsecure/hkdfguard-go/securefile v0.9.2
 	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12
 )

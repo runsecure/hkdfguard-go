@@ -5,8 +5,8 @@ go 1.27.1
 toolchain go1.27.5
 
 require (
-	github.com/runsecure/hkdfguard-go v0.9.1
-	github.com/runsecure/hkdfguard-go/securefile v0.9.1
+	github.com/runsecure/hkdfguard-go v0.9.2
+	github.com/runsecure/hkdfguard-go/securefile v0.9.2
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 )

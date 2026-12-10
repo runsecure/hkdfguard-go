@@ -13,8 +13,8 @@ require (
 	cloud.google.com/go/auth v0.24.5
 	cloud.google.com/go/kms v1.37.0
 	github.com/googleapis/gax-go/v2 v2.27.1
-	github.com/runsecure/hkdfguard-go v0.9.1
-	github.com/runsecure/hkdfguard-go/securefile v0.9.1
+	github.com/runsecure/hkdfguard-go v0.9.2
+	github.com/runsecure/hkdfguard-go/securefile v0.9.2
 	golang.org/x/sys v0.51.0
 	google.golang.org/api v0.317.0
 	google.golang.org/grpc v1.85.1
