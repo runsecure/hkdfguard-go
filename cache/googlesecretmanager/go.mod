@@ -10,14 +10,14 @@ require (
 	cloud.google.com/go/secretmanager v1.25.0
 	github.com/googleapis/gax-go/v2 v2.27.1
 	github.com/runsecure/hkdfguard-go v0.9.2
-	google.golang.org/api v0.317.0
-	google.golang.org/grpc v1.85.1
+	google.golang.org/api v0.318.0
+	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )
 
 require (
 	cloud.google.com/go v0.123.0 // indirect
-	cloud.google.com/go/auth v0.24.5 // indirect
+	cloud.google.com/go/auth v0.24.6 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	cloud.google.com/go/iam v1.15.1 // indirect
