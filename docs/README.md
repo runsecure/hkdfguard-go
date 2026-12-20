@@ -54,6 +54,7 @@ byte-identical between the ports, so one deployment serves both.
 | Reference | [`hkdfguard` tool](reference/cli.md) | Draft (Windows and macOS; Linux partial) |
 | Reference | Native status codes | Planned (the shared table in `keywrapping/nativev1/status.go` for now) |
 | Reference | `dek.Options` / configuration schema | Planned |
+| Specification | [The pipeline tool, `hkdfguard-pipeline`](specs/pipeline-tool-v1.md) | Draft for review |
 | Reference | API | [pkg.go.dev](https://pkg.go.dev/github.com/runsecure/hkdfguard-go), generated from the doc comments |
 | Explanation | Key hierarchy: KEK, wrapped DEK, AES-GCM | Planned (see [How the pieces fit](getting-started.md#how-the-pieces-fit)) |
 | Explanation | Threat model and fail-closed behavior | Planned |
