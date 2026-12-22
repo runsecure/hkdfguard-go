@@ -18,15 +18,19 @@ import (
 	"github.com/runsecure/hkdfguard-go/pipeline/internal/pipelinetest"
 )
 
-// contractStore is the writer, with a real gRPC client and its scrubbing codec, against a fake
-// Secret Manager served on the loopback address.
+// contractStore is the writer as New makes it, with its own gRPC client and scrubbing codec, against
+// a fake Secret Manager served on the loopback address.
 type contractStore struct {
 	t    *testing.T
 	fake *fakeSecretManager
 }
 
 func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string) (hkdfguard.SecretPipelineWriter, error) {
-	return New(c.fake.client(c.t), testProjectID, protector, secretNames)
+	w, err := New(c.t.Context(), testProjectID, protector, secretNames, Options{ClientOptions: c.fake.grpcOptions()})
+	if err == nil {
+		c.t.Cleanup(func() { _ = w.Close() })
+	}
+	return w, err
 }
 func (c contractStore) SetText(name, text string) { c.fake.setString(name, text) }
 func (c contractStore) SetKeys(name, json string) { c.fake.setString(name, json) }
@@ -47,9 +51,9 @@ func TestContract(t *testing.T) {
 	})
 }
 
-func newWriter(t *testing.T, client Client, protector hkdfguard.PipelineDataProtector, names ...string) *pipeline.Writer {
+func newWriter(t *testing.T, client secretClient, protector hkdfguard.PipelineDataProtector, names ...string) *pipeline.Writer {
 	t.Helper()
-	w, err := New(client, testProjectID, protector, names)
+	w, err := newWriterWithClient(client, testProjectID, protector, names)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,10 +226,9 @@ func TestAnEndedContext_FailsThePull_MatchingItsError(t *testing.T) {
 }
 
 func TestAnIDSecretManagerCantHold_IsRefused(t *testing.T) {
-	stub := &stubClient{fake: newFakeSecretManager()}
 	protector := pipelinetest.NewProtector(t)
 	for _, secretName := range []string{"prod/app", "db.login"} {
-		_, err := New(stub, testProjectID, protector, []string{secretName})
+		_, err := New(t.Context(), testProjectID, protector, []string{secretName}, Options{})
 		if !errors.Is(err, ErrInvalidArgument) || !errors.Is(err, pipeline.ErrInvalidArgument) {
 			t.Errorf("%q: %v; want ErrInvalidArgument and pipeline.ErrInvalidArgument", secretName, err)
 		}
@@ -249,10 +252,22 @@ func TestNew_ChecksTheClientAndProject(t *testing.T) {
 	stub := &stubClient{fake: newFakeSecretManager()}
 	protector := pipelinetest.NewProtector(t)
 	for name, create := range map[string]func() error{
-		"no client":       func() error { _, err := New(nil, testProjectID, protector, []string{"item"}); return err },
-		"no project":      func() error { _, err := New(stub, "", protector, []string{"item"}); return err },
-		"a project path":  func() error { _, err := New(stub, "projects/x", protector, []string{"item"}); return err },
-		"a project slash": func() error { _, err := New(stub, "bad/project", protector, []string{"item"}); return err },
+		"no client": func() error {
+			_, err := newWriterWithClient(nil, testProjectID, protector, []string{"item"})
+			return err
+		},
+		"no project": func() error { _, err := newWriterWithClient(stub, "", protector, []string{"item"}); return err },
+		// Through New, the arguments are refused before a client is made.
+		"a project path": func() error {
+			_, err := New(t.Context(), "projects/x", protector, []string{"item"}, Options{})
+			return err
+		},
+		"a project slash": func() error {
+			_, err := New(t.Context(), "bad/project", protector, []string{"item"}, Options{})
+			return err
+		},
+		"no protector": func() error { _, err := New(t.Context(), testProjectID, nil, []string{"item"}, Options{}); return err },
+		"no names":     func() error { _, err := New(t.Context(), testProjectID, protector, nil, Options{}); return err },
 	} {
 		if err := create(); !errors.Is(err, ErrInvalidArgument) {
 			t.Errorf("%s: %v; want ErrInvalidArgument", name, err)

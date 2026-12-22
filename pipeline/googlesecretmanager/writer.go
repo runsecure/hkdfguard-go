@@ -2,10 +2,14 @@ package googlesecretmanager
 
 import (
 	"context"
+	"io"
+	"log/slog"
+	"slices"
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"github.com/googleapis/gax-go/v2"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -18,23 +22,50 @@ import (
 // MaxSecretNameLength is the longest ID Secret Manager accepts for a secret.
 const MaxSecretNameLength = gsmcheck.MaxSecretNameLength
 
-// Client is what the writer needs of a Secret Manager client: the one call it makes, as
-// cloud.google.com/go/secretmanager/apiv1 defines it. A *secretmanager.Client is one - over gRPC
-// (secretmanager.NewClient) or REST (secretmanager.NewRESTClient) - and so is a test double. Only
-// AccessSecretVersion is called; every response is checked before it is used.
-type Client interface {
+// secretClient is what the writer needs of a Secret Manager client: the one call it makes. New
+// makes a *secretmanager.Client; tests pass a double.
+type secretClient interface {
 	AccessSecretVersion(ctx context.Context, req *secretmanagerpb.AccessSecretVersionRequest,
 		opts ...gax.CallOption) (*secretmanagerpb.AccessSecretVersionResponse, error)
 }
 
-var _ Client = (*secretmanager.Client)(nil)
+var _ secretClient = (*secretmanager.Client)(nil)
+
+// Options are the writer's optional settings; the zero value makes a gRPC client with Application
+// Default Credentials.
+type Options struct {
+	// ClientOptions configure the Secret Manager client New makes - credentials
+	// (option.WithCredentialsFile, option.WithTokenSource, ...), endpoint, quota project, gRPC
+	// connection settings - as for secretmanager.NewClient. Any logger among them
+	// (option.WithLogger) is replaced by one that discards everything: the client's debug log
+	// writes every response in full, secret payloads included.
+	ClientOptions []option.ClientOption
+
+	// REST makes the client speak REST (secretmanager.NewRESTClient) rather than gRPC. Prefer gRPC:
+	// a REST response is a JSON body the client decodes out of the writer's reach, while over gRPC
+	// the buffer the response arrived in is zeroed.
+	REST bool
+}
+
+// newClient makes the Secret Manager client New uses: gRPC unless rest, with options, and a logger
+// that discards everything last, so it replaces any the options give - and the
+// GOOGLE_SDK_GO_LOGGING_LEVEL default, which the SDK consults only when it is given no logger.
+func newClient(ctx context.Context, rest bool, options []option.ClientOption) (*secretmanager.Client, error) {
+	options = append(slices.Clone(options), option.WithLogger(slog.New(slog.DiscardHandler)))
+	if rest {
+		return secretmanager.NewRESTClient(ctx, options...)
+	}
+	return secretmanager.NewClient(ctx, options...)
+}
 
 // New returns a *pipeline.Writer pulling secretNames from one Google Cloud project's Secret Manager
-// through client (a *secretmanager.Client), every value encrypted by protector - the Go port of the
-// .NET GoogleSecretManagerSecretPipelineWriter:
+// through a Secret Manager client of its own, configured by options.ClientOptions, every value
+// encrypted by protector - the Go port of the .NET GoogleSecretManagerSecretPipelineWriter:
 //
-//	client, err := secretmanager.NewClient(ctx) // Application Default Credentials: Workload Identity on GKE
-//	writer, err := googlesecretmanager.New(client, "my-project", protector, []string{"db-login#password", "api-key"})
+//	writer, err := googlesecretmanager.New(ctx, "my-project", protector,
+//		[]string{"db-login#password", "api-key"}, googlesecretmanager.Options{}) // Application Default Credentials: Workload Identity on GKE
+//	if err != nil { ... }
+//	defer writer.Close() // closes the client
 //
 // Each secret's latest version (projects/{project}/secrets/{id}/versions/latest) is read once with
 // AccessSecretVersion, so the principal needs only secretmanager.versions.access (the Secret Manager
@@ -62,21 +93,49 @@ var _ Client = (*secretmanager.Client)(nil)
 // into once it has been decoded, which gRPC would otherwise return to its buffer pool still holding
 // the secret. What can't be zeroed is below the codec: the connection's read buffer and TLS's
 // decryption buffers. Over REST the response is a JSON body the client decodes out of the writer's
-// reach; prefer gRPC. And keep the client's debug logging off: it logs every response in full.
+// reach; prefer gRPC (Options.REST false, the default).
 //
-// The client is the application's: it creates it (credentials, transport, retries), and closes it
-// once the pull is done; the writer never creates or closes one, and Close leaves it open. The
-// protector is the caller's too: the writer never closes it. New makes no call.
+// The writer makes its own client so that nothing logs a response: the client's debug log - on
+// with GOOGLE_SDK_GO_LOGGING_LEVEL=debug, or with a logger given to it - writes every response in
+// full, secret payloads included, and a client the application made could have either. New gives
+// the client a logger that discards everything, after Options.ClientOptions, so that it replaces any
+// logger they give and the environment variable is never consulted. Close the writer
+// (pipeline.Writer.Close) to close the client. The protector is the caller's: the writer never
+// closes it. New makes no call to Secret Manager.
 //
-// It fails with ErrInvalidArgument when client is nil, or projectID is empty or holds anything but
-// ASCII letters, digits, hyphens, dots and colons - it is spliced into every resource name, so
-// nothing that could change the path is allowed; and, matching pipeline.ErrInvalidArgument too,
-// when pipeline.New refuses the protector or secretNames: no protector, no names, an ID Secret
-// Manager can't hold (see IsValidSecretName) with a key after '#' if any, one whose file name
-// cache/filepersecret can't read, or two with the same file name in any case.
-func New(client Client, projectID string, protector hkdfguard.PipelineDataProtector, secretNames []string) (*pipeline.Writer, error) {
+// It fails with ErrInvalidArgument when projectID is empty or holds anything but ASCII letters,
+// digits, hyphens, dots and colons - it is spliced into every resource name, so nothing that could
+// change the path is allowed; matching pipeline.ErrInvalidArgument too, when pipeline.New refuses
+// the protector or secretNames: no protector, no names, an ID Secret Manager can't hold (see
+// IsValidSecretName) with a key after '#' if any, one whose file name cache/filepersecret can't
+// read, or two with the same file name in any case; and with the SDK's error when it can't make the
+// client (no Application Default Credentials, say). The arguments are checked before the client is
+// made.
+func New(ctx context.Context, projectID string, protector hkdfguard.PipelineDataProtector, secretNames []string, options Options) (*pipeline.Writer, error) {
+	if !gsmcheck.IsProjectID(projectID) {
+		return nil, invalidArgument("'%s' isn't a Google Cloud project ID or number.", projectID)
+	}
+	// pipeline.New's checks of the protector and the names, before a client is made.
+	if _, err := pipeline.New(protector, secretNames, &secretStore{projectID: projectID}, pipeline.Options{}); err != nil {
+		return nil, &argumentError{err: err}
+	}
+	client, err := newClient(ctx, options.REST, options.ClientOptions)
+	if err != nil {
+		return nil, err
+	}
+	writer, err := newWriterWithClient(client, projectID, protector, secretNames)
+	if err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	return writer, nil
+}
+
+// newWriterWithClient is New over client, which the writer closes when it is closed if client is an
+// io.Closer.
+func newWriterWithClient(client secretClient, projectID string, protector hkdfguard.PipelineDataProtector, secretNames []string) (*pipeline.Writer, error) {
 	if client == nil {
-		return nil, invalidArgument("a Secret Manager client is required (a *secretmanager.Client).")
+		return nil, invalidArgument("a Secret Manager client is required.")
 	}
 	if !gsmcheck.IsProjectID(projectID) {
 		return nil, invalidArgument("'%s' isn't a Google Cloud project ID or number.", projectID)
@@ -98,7 +157,7 @@ func IsValidSecretName(name string) bool { return gsmcheck.IsValidSecretName(nam
 
 // secretStore is the pipeline.SecretStore the Writer reads through.
 type secretStore struct {
-	client    Client
+	client    secretClient
 	projectID string
 
 	// callOptions go with every call: over gRPC, the codec that zeroes the receive buffer.
@@ -106,6 +165,14 @@ type secretStore struct {
 }
 
 func (s *secretStore) IsValidName(name string) bool { return IsValidSecretName(name) }
+
+// Close closes the client, when it is an io.Closer (the *secretmanager.Client New makes).
+func (s *secretStore) Close() error {
+	if closer, ok := s.client.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
 
 // ReadSecret reads the latest version of the secret name, checks the response, and encrypts its
 // payload - zeroing the payload either way.

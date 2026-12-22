@@ -41,7 +41,7 @@ Each batch is about one pull request. The batch is noted against each finding in
 | --- | --- | --- |
 | 1 | M3 | `enter()` refuses once `closed` is set, and re-checks after its compare-and-swap. **Done.** |
 | 2 | M1 | For an `http` address, `vaultcheck.Check` asks the transport's `Proxy` function and refuses any proxy. **Done.** |
-| 3 | M2 | Refuse `GOOGLE_SDK_GO_LOGGING_LEVEL=debug` in both Google Secret Manager `New` functions, and correct the spec. See decision D1. |
+| 3 | M2 | Both Google Secret Manager modules build their own client, with a logger that discards everything placed last, so neither a caller's logger nor `GOOGLE_SDK_GO_LOGGING_LEVEL=debug` reaches it; the spec is corrected. **Done** (decision D1). |
 
 ### Phase 2: small, self-contained fixes, by module
 
@@ -71,9 +71,9 @@ Each batch is about one pull request. The batch is noted against each finding in
 
 ### Decisions needed
 
-- **D1 (M2):** refusing the debug variable is a heuristic; a debug logger built into the client is
-  invisible to `New`. Should the Google Secret Manager modules build their own client, as the Azure
-  writer does, which closes it fully but breaks the API?
+- **D1 (M2), resolved:** the Google Secret Manager modules build their own client, configured
+  through `Options.ClientOptions`. This breaks the API (the `Client` interfaces and the client
+  argument are gone) but closes the exposure fully.
 - **D2 (L5):** should an empty value count as present? Empty means missing throughout
   `ProtectedReadOnlyCache`, so the change reaches beyond the resolver.
 - **D3 (L9):** should the read-permission check be on by default for private keys? Safer, but it
@@ -91,7 +91,7 @@ reference-count pattern: check each there when fixing it here.
 Medium:
 
 - [x] M1 Vault: proxy sends the token off-host in cleartext (batch 2)
-- [ ] M2 Google Secret Manager: SDK debug logging writes secret payloads (batch 3)
+- [x] M2 Google Secret Manager: SDK debug logging writes secret payloads (batch 3)
 - [x] M3 Native provider: `Close` does not stop new calls (batch 1)
 
 Low:

@@ -2,11 +2,14 @@ package googlesecretmanager
 
 import (
 	"context"
+	"io"
 	"log/slog"
+	"slices"
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"github.com/googleapis/gax-go/v2"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -19,30 +22,53 @@ import (
 // MaxSecretNameLength is the longest ID Secret Manager accepts for a secret.
 const MaxSecretNameLength = gsmcheck.MaxSecretNameLength
 
-// Client is what the cache needs of a Secret Manager client: the one call it makes, as
-// cloud.google.com/go/secretmanager/apiv1 defines it. A *secretmanager.Client is one - over gRPC
-// (secretmanager.NewClient) or REST (secretmanager.NewRESTClient) - and so is a test double. Only
-// AccessSecretVersion is called; every response is checked before it is used.
-type Client interface {
+// secretClient is what the cache needs of a Secret Manager client: the one call it makes. New makes
+// a *secretmanager.Client; tests pass a double.
+type secretClient interface {
 	AccessSecretVersion(ctx context.Context, req *secretmanagerpb.AccessSecretVersionRequest,
 		opts ...gax.CallOption) (*secretmanagerpb.AccessSecretVersionResponse, error)
 }
 
-var _ Client = (*secretmanager.Client)(nil)
+var _ secretClient = (*secretmanager.Client)(nil)
 
-// Options are the cache's optional settings; the zero value logs nothing.
+// Options are the cache's optional settings; the zero value makes a gRPC client with Application
+// Default Credentials, and logs nothing.
 type Options struct {
+	// ClientOptions configure the Secret Manager client New makes - credentials
+	// (option.WithCredentialsFile, option.WithTokenSource, ...), endpoint, quota project, gRPC
+	// connection settings - as for secretmanager.NewClient. Any logger among them
+	// (option.WithLogger) is replaced by one that discards everything: the client's debug log
+	// writes every response in full, secret payloads included.
+	ClientOptions []option.ClientOption
+
+	// REST makes the client speak REST (secretmanager.NewRESTClient) rather than gRPC. Prefer gRPC:
+	// a REST response is a JSON body the client decodes out of the cache's reach, while over gRPC the
+	// buffer the response arrived in is zeroed.
+	REST bool
+
 	// Logger receives a debug record per fetched secret's name (never a value) while sensitive
 	// logging is enabled (diagnostics.Cache), and an error record per failed fetch; see
-	// cache.RemoteOptions.
+	// cache.RemoteOptions. It is the cache's logger, never given to the client.
 	Logger *slog.Logger
 }
 
+// newClient makes the Secret Manager client New uses: gRPC unless rest, with
+// options, and a logger that discards everything last, so it replaces any the options give - and the
+// GOOGLE_SDK_GO_LOGGING_LEVEL default, which the SDK consults only when it is given no logger.
+func newClient(ctx context.Context, rest bool, options []option.ClientOption) (*secretmanager.Client, error) {
+	options = append(slices.Clone(options), option.WithLogger(slog.New(slog.DiscardHandler)))
+	if rest {
+		return secretmanager.NewRESTClient(ctx, options...)
+	}
+	return secretmanager.NewClient(ctx, options...)
+}
+
 // New returns a cache.RemoteCache over the secrets in one Google Cloud project's Secret Manager,
-// every call made through client (a *secretmanager.Client):
+// every call made through a Secret Manager client of its own, configured by options.ClientOptions:
 //
-//	client, err := secretmanager.NewClient(ctx) // the application's: credentials, transport, retries
-//	secrets, err := googlesecretmanager.New(client, "my-project", ring, googlesecretmanager.Options{})
+//	secrets, err := googlesecretmanager.New(ctx, "my-project", ring, googlesecretmanager.Options{}) // Application Default Credentials
+//	if err != nil { ... }
+//	defer secrets.Close() // closes the client
 //
 // The first lookup of a name that isn't cached yet reads that one secret's latest version
 // (projects/{project}/secrets/{name}/versions/latest) with AccessSecretVersion; fetching,
@@ -77,22 +103,45 @@ type Options struct {
 // buffer pool, or leave to the garbage collector, still holding the secret. What can't be zeroed is
 // below the codec: the connection's read buffer and TLS's decryption buffers. Over REST the
 // response is a JSON body the client reads into a []byte of its own and decodes from base64, out of
-// the cache's reach; prefer gRPC. And keep the client's debug logging off: with
-// GOOGLE_SDK_GO_LOGGING_LEVEL=debug, or a logger given to the client, it logs every response in
-// full, secret payloads included.
+// the cache's reach; prefer gRPC (Options.REST false, the default).
 //
-// The client is the application's: it creates it (credentials, transport, retries - by default it
-// retries UNAVAILABLE and RESOURCE_EXHAUSTED for up to 60 seconds), keeps it for as long as the
-// cache is used, and closes it; the cache never creates or closes one. The ring is the caller's
-// too: the cache never closes keys. New makes no call.
+// The cache makes its own client so that nothing logs a response: the client's debug log - on with
+// GOOGLE_SDK_GO_LOGGING_LEVEL=debug, or with a logger given to it - writes every response in full,
+// secret payloads included, and a client the application made could have either. New gives the
+// client a logger that discards everything, after Options.ClientOptions, so that it replaces any
+// logger they give and the environment variable is never consulted. The client retries UNAVAILABLE
+// and RESOURCE_EXHAUSTED for up to 60 seconds by default. Close the cache (cache.RemoteCache.Close)
+// to close the client. The ring is the caller's: the cache never closes keys. New makes no call
+// to Secret Manager.
 //
-// It fails with ErrInvalidArgument when client or ring is nil, or projectID is empty or holds
-// anything but ASCII letters, digits, hyphens, dots and colons (a project ID, a project number, or
-// a legacy domain-scoped ID such as "example.com:my-project") - it is spliced into every resource
-// name, so nothing that could change the path is allowed.
-func New(client Client, projectID string, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
+// It fails with ErrInvalidArgument when ring is nil, or projectID is empty or holds anything but
+// ASCII letters, digits, hyphens, dots and colons (a project ID, a project number, or a legacy
+// domain-scoped ID such as "example.com:my-project") - it is spliced into every resource name, so
+// nothing that could change the path is allowed; and with the SDK's error when it can't make the
+// client (no Application Default Credentials, say).
+func New(ctx context.Context, projectID string, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
+	if ring == nil {
+		return nil, invalidArgument("a key ring is required.")
+	}
+	if !gsmcheck.IsProjectID(projectID) {
+		return nil, invalidArgument("'%s' isn't a Google Cloud project ID or number.", projectID)
+	}
+	client, err := newClient(ctx, options.REST, options.ClientOptions)
+	if err != nil {
+		return nil, err
+	}
+	c, err := newCacheWithClient(client, projectID, ring, options)
+	if err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+// newCacheWithClient is New over client, which the cache closes when it is closed if client is an io.Closer.
+func newCacheWithClient(client secretClient, projectID string, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
 	if client == nil {
-		return nil, invalidArgument("a Secret Manager client is required (a *secretmanager.Client).")
+		return nil, invalidArgument("a Secret Manager client is required.")
 	}
 	if ring == nil {
 		return nil, invalidArgument("a key ring is required.")
@@ -113,7 +162,7 @@ func IsValidSecretName(name string) bool { return gsmcheck.IsValidSecretName(nam
 
 // secretStore is the cache.SecretStore the RemoteCache fetches through.
 type secretStore struct {
-	client    Client
+	client    secretClient
 	projectID string
 
 	// callOptions go with every call: over gRPC, the codec that zeroes the receive buffer.
@@ -121,6 +170,14 @@ type secretStore struct {
 }
 
 func (s *secretStore) IsValidName(name string) bool { return IsValidSecretName(name) }
+
+// Close closes the client, which New made.
+func (s *secretStore) Close() error {
+	if closer, ok := s.client.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
 
 // Fetch reads the latest version of the secret name, checks the response, and hands its payload to
 // sink - zeroing the payload either way.

@@ -664,7 +664,9 @@ summary or the CI system's outputs.
 
 - On Linux, at start: `prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_CORE` set to 0, so no core dump or
   same-user `ptrace` exposes memory.
-- SDK logging that would include response bodies is refused, as the store writers already do.
+- No SDK logger can write a response body. The Google Secret Manager writer builds its own client
+  and gives it a logger that discards everything, so neither a caller's logger nor
+  `GOOGLE_SDK_GO_LOGGING_LEVEL=debug` reaches it; the tool does the same for any client it makes.
 - Telemetry uses the existing `diagnostics` names, with no values.
 
 ### 11.4 Limits

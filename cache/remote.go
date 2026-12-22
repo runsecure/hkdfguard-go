@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
@@ -107,6 +109,7 @@ type RemoteCache struct {
 	defaultKey string
 	logger     *slog.Logger
 	fetches    sharedFetches // one fetch per uncached secret, by secret entry name
+	closed     atomic.Bool
 }
 
 var _ hkdfguard.ProtectedReadOnlyCache = (*RemoteCache)(nil)
@@ -153,6 +156,9 @@ func IsValidKey(key string) bool {
 // yet - and returns the number of bytes written, or 0 if there is none. Size result with
 // MaxDecryptedLength.
 func (c *RemoteCache) Decrypt(ctx context.Context, name string, result []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, errClosed()
+	}
 	entry, ok := c.entryName(name)
 	if !ok {
 		return 0, nil
@@ -163,12 +169,32 @@ func (c *RemoteCache) Decrypt(ctx context.Context, name string, result []byte) (
 // MaxDecryptedLength is an upper bound on how many bytes Decrypt will write for name, fetching its
 // secret first if needed; ok is false if there is no such value.
 func (c *RemoteCache) MaxDecryptedLength(ctx context.Context, name string) (int, bool, error) {
+	if c.closed.Load() {
+		return 0, false, errClosed()
+	}
 	entry, ok := c.entryName(name)
 	if !ok {
 		return 0, false, nil
 	}
 	return c.store.maxDecryptedLength(ctx, entry)
 }
+
+// Close marks the cache closed - every later Decrypt and MaxDecryptedLength fails with
+// hkdfguard.ErrClosed - and, the first time, closes the secret store when it is an io.Closer: one
+// that made its own client, such as the Google Secret Manager cache's, releases it here. A fetch in
+// flight may fail with the store's error. The ring is the caller's, and is left open. Safe to call
+// more than once; it returns the store's Close error, the first time.
+func (c *RemoteCache) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	if closer, ok := c.secrets.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+func errClosed() error { return fmt.Errorf("%w: the remote cache is closed", hkdfguard.ErrClosed) }
 
 // entryName is the entry name is stored under: its secret's entry name, then '#' and the
 // case-escaped key, if any; ok is false for a name that can't be fetched.

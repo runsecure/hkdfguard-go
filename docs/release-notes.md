@@ -89,6 +89,13 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
   `api.Config` before `api.NewClient`. **This refuses files a deployment or developer owns until
   `FileTrust` names that account.** A client with no CA or client certificate, which trusts the
   system's roots, is unaffected.
+- **The Google Secret Manager modules make their own client.** `cache/googlesecretmanager.New` is
+  now `New(ctx, projectID, ring, Options)` and `pipeline/googlesecretmanager.New` is
+  `New(ctx, projectID, protector, secretNames, Options)`. Each builds its `*secretmanager.Client`
+  from the new `Options.ClientOptions` (credentials, endpoint and so on, as for
+  `secretmanager.NewClient`), over gRPC unless `Options.REST` is set, and closes it when the cache
+  or writer is closed. The exported `Client` interfaces are gone. The new `cache.RemoteCache.Close`
+  closes a store that is an `io.Closer`, then refuses lookups with `hkdfguard.ErrClosed`.
 - `options/certificate` reads every certificate and key file through `securefile.ReadTrustedFile`
   (at most 1 MiB), as `cache/filepersecret` reads secrets files. A file that anyone but
   administrators could have written or replaced is refused with an error matching
@@ -189,6 +196,11 @@ ring, err := dek.Build(ctx, dek.Config{
   crossed the network in the clear and the proxy's answer was taken as the secret. The HashiCorp
   Vault cache and pipeline writer now refuse a plain-http client whose transport would use a
   proxy. https addresses and Unix-socket (`unix://`) addresses are unaffected.
+- **Google Secret Manager payloads never reach the SDK's debug log.** That log writes every
+  response in full, secret payloads included, to stderr when `GOOGLE_SDK_GO_LOGGING_LEVEL=debug` is
+  set, or to a logger given to the client; with an application-made client, the cache and pipeline
+  writer could not prevent either. Each now makes its own client with a logger that discards
+  everything, which overrides any logger in `Options.ClientOptions` and the environment variable.
 - **A closed native key refuses new calls at once.** `native.Provider.Close` stopped new calls only
   once no call was in flight, so under steady concurrent traffic a closed key - a rotated or retired
   native ephemeral key included - kept encrypting, and its native session was never released nor
