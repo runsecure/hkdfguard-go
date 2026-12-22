@@ -599,3 +599,40 @@ func TestTheProbeExport_IsOneTheBindingCalls(t *testing.T) {
 		t.Errorf("probeExport = %q", probeExport)
 	}
 }
+
+// An extended ACL entry grants what the mode bits don't show, so the same rule applies to it: a
+// user only as a trusted owner, a group only as an administrative group on a shared system
+// directory, and never a principal that maps to no user or group.
+func TestMacAnACLEntryLettingAnotherPrincipalWrite_IsRefused(t *testing.T) {
+	withGrants := func(status fileStatus, grants ...aclWriteGrant) fileStatus {
+		status.aclWriteGrants = grants
+		return status
+	}
+	for name, c := range map[string]struct {
+		path  string
+		grant aclWriteGrant
+		want  string
+	}{
+		"another user on the library": {macUserPath(macHome), aclWriteGrant{id: macOtherUser}, "lets uid 502 change it"},
+		"a group on the install":      {macHome + "/.hkdfguard", aclWriteGrant{group: true, id: macStaff}, "lets group 20 change it"},
+		"admin on the home folder":    {macHome, aclWriteGrant{group: true, id: macAdmin}, "lets group 80 change it"},
+		"everyone":                    {"/", aclWriteGrant{group: true, id: 12}, "lets group 12 change it"},
+		"an unresolvable principal":   {macHome, unknownACLGrantee, "lets an unresolvable principal change it"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs := macUserInstall()
+			fs[c.path] = withGrants(fs[c.path], c.grant)
+			requireUntrusted(t, macVerify(fs, macUserPath(macHome), macUserOwners), c.want, "chmod -a")
+		})
+	}
+
+	fs := macUserInstall()
+	fs[macHome] = withGrants(fs[macHome], aclWriteGrant{id: macUser}, aclWriteGrant{id: macRoot})
+	fs["/Users"] = withGrants(fs["/Users"], aclWriteGrant{group: true, id: macAdmin})
+	if err := macVerify(fs, macUserPath(macHome), macUserOwners); err != nil {
+		t.Errorf("the owner, root, and admin on a shared system directory: %v", err)
+	}
+	system := macSystemInstall()
+	system[macSystemPath] = withGrants(system[macSystemPath], aclWriteGrant{id: macUser})
+	requireUntrusted(t, macVerify(system, macSystemPath, macSystemOwners), "lets uid 501 change it")
+}

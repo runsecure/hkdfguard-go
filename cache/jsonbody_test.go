@@ -157,6 +157,43 @@ func TestCaptureJSONBody_ABodyThatCantBeTrusted_IsRefused_AndNothingIsHandedOver
 	}
 }
 
+// A property named as an expected one in another case is refused, and nothing is handed over:
+// matched exactly it would be passed over, and an SDK matching names ignoring case would read the
+// secret from it into a string. Other properties are left alone.
+func TestCaptureJSONBody_AnExpectedPropertyInAnotherCase_IsRefused(t *testing.T) {
+	for _, c := range []struct {
+		body string
+		path []string
+	}{
+		{`{"secretString":"s3cret"}`, nil},
+		{`{"SecretString":"","secretbinary":"czNjcmV0"}`, nil},
+		{`{"\u0073ecretString":"s3cret"}`, nil},
+		{"{\"Secret\u017Ftring\":\"s3cret\"}", nil}, // U+017F, long s, folds to s
+		{`{"Data":{"SecretString":"s3cret"}}`, []string{"data"}},
+	} {
+		sink, read := newSink(t)
+		_, err := CaptureJSONBody(strings.NewReader(c.body), sink, c.path, "SecretString", "SecretBinary")
+		if !errors.Is(err, ErrInvalidSecretData) || !strings.Contains(err.Error(), "only in case") || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: got %v", c.body, err)
+		}
+		if _, ok := read(""); ok {
+			t.Errorf("%s: handed over", c.body)
+		}
+	}
+	sink, _ := newSink(t)
+	if err := CaptureJSONKeys(strings.NewReader(`{"DATA":{"k":"v"}}`), sink, []string{"data"}); !errors.Is(err, ErrInvalidSecretData) {
+		t.Errorf("keys under a path step in another case: %v", err)
+	}
+
+	sink, read := newSink(t)
+	if _, err := CaptureJSONBody(strings.NewReader(`{"SecretStrings":"x","Name":"n","SecretString":"v"}`), sink, nil, "SecretString", "SecretBinary"); err != nil {
+		t.Fatalf("other properties: %v", err)
+	}
+	if value, _ := read(""); value != "v" {
+		t.Errorf("handed over %q", value)
+	}
+}
+
 func TestCaptureJSONBody_ABodyLargerThanTheFirstBuffer_IsReadWhole(t *testing.T) {
 	sink, read := newSink(t)
 	padding := strings.Repeat("x", 3*initialBodyBuffer)

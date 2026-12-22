@@ -9,6 +9,7 @@ replace github.com/runsecure/hkdfguard-go => ../..
 require (
 	github.com/hashicorp/vault/api v1.23.0
 	github.com/runsecure/hkdfguard-go v0.9.2
+	github.com/runsecure/hkdfguard-go/securefile v0.9.2
 )
 
 require (
@@ -35,6 +36,9 @@ require (
 	go.opentelemetry.io/otel/metric v1.48.0 // indirect
 	go.opentelemetry.io/otel/trace v1.48.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 )
+
+replace github.com/runsecure/hkdfguard-go/securefile => ../../securefile

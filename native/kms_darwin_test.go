@@ -250,3 +250,38 @@ func TestDarwin_TheDefaultTestService_IsFoundOnlyWhenProvisioned(t *testing.T) {
 		t.Errorf("environment = %+v, but the tool reports provisioned = %v", env, provisioned)
 	}
 }
+
+// darwinStatus reads a real extended ACL: an allow entry granting write is reported, and one that
+// only passes to new children, or only denies, is not.
+func TestDarwin_AnExtendedACLEntry_IsReadWithTheStatus(t *testing.T) {
+	directory, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Registered after t.TempDir, so it runs first: the deny entry would stop the folder's removal.
+	t.Cleanup(func() { _ = exec.Command("/bin/chmod", "-N", directory).Run() })
+	chmod := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("/bin/chmod", append(args, directory)...).CombinedOutput(); err != nil {
+			t.Skipf("chmod %v: %v %s (extended ACLs unavailable here)", args, err, out)
+		}
+	}
+
+	status, err := darwinStatus(directory)
+	if err != nil || len(status.aclWriteGrants) != 0 {
+		t.Fatalf("no ACL: %+v, %v", status.aclWriteGrants, err)
+	}
+
+	chmod("+a", "everyone deny delete")
+	chmod("+a", "everyone allow add_file,only_inherit,file_inherit")
+	if status, err = darwinStatus(directory); err != nil || len(status.aclWriteGrants) != 0 {
+		t.Fatalf("a deny and an inherit-only entry: %+v, %v", status.aclWriteGrants, err)
+	}
+
+	chmod("+a", "everyone allow write")
+	status, err = darwinStatus(directory)
+	if err != nil || len(status.aclWriteGrants) != 1 || status.aclWriteGrants[0] != (aclWriteGrant{group: true, id: 12}) {
+		t.Fatalf("everyone allow write: %+v, %v", status.aclWriteGrants, err)
+	}
+	requireUntrusted(t, macVerifyComponent(directory, status, []uint32{uint32(os.Getuid())}), "lets group 12 change it")
+}

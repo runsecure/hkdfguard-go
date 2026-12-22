@@ -470,3 +470,33 @@ func TestAnEndedContext_IsReturned(t *testing.T) {
 		t.Fatalf("got %v; want context.Canceled", err)
 	}
 }
+
+// A response for another secret is refused, and nothing from it is cached: the next lookup fetches
+// again. Key Vault's names ignore case, so one differing in case only is the same secret.
+func TestAResponseForAnotherSecret_IsRefused_AndNothingIsCached(t *testing.T) {
+	for _, id := range []string{vaultURL + "secrets/other/1", vaultURL + "keys/item/1", "x", ""} {
+		t.Run(id, func(t *testing.T) {
+			c, vault := newCache(t, fakeCredential{}, nil)
+			vault.rawBody = `{"value":"s3cret","id":"` + id + `"}`
+
+			_, err := c.Decrypt(t.Context(), "item", make([]byte, 16))
+			if !errors.Is(err, ErrInvalidResponse) || strings.Contains(err.Error(), "s3cret") {
+				t.Fatalf("got %v; want ErrInvalidResponse", err)
+			}
+
+			vault.rawBody = ""
+			vault.set("item", "right")
+			result := make([]byte, 16)
+			if n, err := c.Decrypt(t.Context(), "item", result); err != nil || string(result[:n]) != "right" {
+				t.Fatalf("after: %q, %v; want the secret fetched again", result[:n], err)
+			}
+		})
+	}
+
+	c, vault := newCache(t, fakeCredential{}, nil)
+	vault.rawBody = `{"value":"right","id":"` + vaultURL + `secrets/ITEM/1"}`
+	result := make([]byte, 16)
+	if n, err := c.Decrypt(t.Context(), "item", result); err != nil || string(result[:n]) != "right" {
+		t.Fatalf("another case: %q, %v", result[:n], err)
+	}
+}

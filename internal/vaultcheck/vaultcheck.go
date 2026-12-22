@@ -14,12 +14,14 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/runsecure/hkdfguard-go/internal/vaulttls"
 )
 
 // Check returns why a module's New refuses the *api.Client client - whose address is address, and
 // whose configuration's HttpClient httpClient returns - and the KV engine's mountPath: the first of
-// Address, SRVLookup, TLSVerification, Redirects (unless allowRedirects) and MountPath to refuse; ""
-// when none does.
+// Address, SRVLookup, TLSVerification, TLSFiles, Redirects (unless allowRedirects) and MountPath to
+// refuse; "" when none does.
 func Check(address string, client any, httpClient func() *http.Client, allowRedirects bool, mountPath string) string {
 	reason := Address(address)
 	if reason == "" {
@@ -27,6 +29,9 @@ func Check(address string, client any, httpClient func() *http.Client, allowRedi
 	}
 	if reason == "" {
 		reason = TLSVerification(httpClient())
+	}
+	if reason == "" {
+		reason = TLSFiles(httpClient())
 	}
 	if reason == "" && !allowRedirects {
 		reason = Redirects(client, httpClient)
@@ -114,6 +119,13 @@ func TLSVerification(httpClient *http.Client) string {
 		return "the Vault client doesn't verify the server's TLS certificate (InsecureSkipVerify, as VAULT_SKIP_VERIFY or api.Config.ConfigureTLS with Insecure sets), so anyone on the network path could receive the token and every secret or DEK. Unset VAULT_SKIP_VERIFY and give the client the CA that issued Vault's certificate (VAULT_CACERT) instead."
 	}
 	return ""
+}
+
+// TLSFiles returns why a Vault client's HTTP client is refused for TLS settings - a CA pool or a
+// client certificate - that hashicorpvault.ConfigureTLS didn't load (see vaulttls.Check): they were
+// read from files no one checked only a trusted account could write.
+func TLSFiles(httpClient *http.Client) string {
+	return vaulttls.Check(httpClient, "hashicorpvault.ConfigureTLS")
 }
 
 // isLoopback reports whether host is a loopback IP address, or localhost resolving to loopback

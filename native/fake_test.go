@@ -30,6 +30,10 @@ type fakeLibrary struct {
 	generateHook func(service string) int32
 	releaseHook  func() int32
 
+	// scribble, when set, has a failing encrypt or decrypt hook leave this byte in every byte of
+	// its output, as a library that doesn't clean up after itself might.
+	scribble byte
+
 	// secretFiles maps a path to the wrapped payload it holds; secrets maps service, NUL, name,
 	// NUL, payload to the secret it unwraps to.
 	secretFiles map[string][]byte
@@ -46,6 +50,14 @@ type fakeLibrary struct {
 	generated       int
 	released        [][]byte // a copy of each payload released
 	lastPlaintext   []byte   // the plaintext slice of the last encrypt, as passed
+}
+
+func (f *fakeLibrary) scribbleOn(output []byte) {
+	if f.scribble != 0 {
+		for i := range output {
+			output[i] = f.scribble
+		}
+	}
 }
 
 func withCaps(caps Capabilities) *fakeLibrary { return &fakeLibrary{caps: caps, capsSet: true} }
@@ -112,6 +124,7 @@ func (f *fakeLibrary) encrypt(service, keyFilePath string, algorithm int32, aad,
 	f.mu.Unlock()
 	if f.encryptHook != nil {
 		if status := f.encryptHook(keyFilePath, aad); status != statusOK {
+			f.scribbleOn(value)
 			return status, 0
 		}
 	}
@@ -124,6 +137,7 @@ func (f *fakeLibrary) decrypt(service, keyFilePath string, algorithm int32, aad,
 	f.mu.Unlock()
 	if f.decryptHook != nil {
 		if status := f.decryptHook(keyFilePath); status != statusOK {
+			f.scribbleOn(plaintext)
 			return status, 0
 		}
 	}
@@ -154,6 +168,7 @@ func (f *fakeLibrary) encryptWrapped(service string, payload []byte, algorithm i
 	f.mu.Unlock()
 	if f.encryptHook != nil {
 		if status := f.encryptHook("", aad); status != statusOK {
+			f.scribbleOn(value)
 			return status, 0
 		}
 	}
@@ -166,6 +181,7 @@ func (f *fakeLibrary) decryptWrapped(service string, payload []byte, algorithm i
 	f.mu.Unlock()
 	if f.decryptHook != nil {
 		if status := f.decryptHook(""); status != statusOK {
+			f.scribbleOn(plaintext)
 			return status, 0
 		}
 	}

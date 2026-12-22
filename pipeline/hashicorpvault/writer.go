@@ -94,7 +94,9 @@ type secretStore struct {
 // HTTP stack's own buffers, and the token, which the client holds as a Go string.
 //
 // New refuses, with ErrInvalidArgument, a nil client; a client whose address isn't https, or http
-// on a loopback address (or a Unix socket), or that holds credentials, a query or a fragment; and,
+// on a loopback address (or a Unix socket), or that holds credentials, a query or a fragment; a
+// client that doesn't verify Vault's certificate, or whose CA pool or client certificate
+// ConfigureTLS didn't load; and,
 // unless Options.AllowRedirects is set, a client that would follow a redirect - one whose api.Config
 // left DisableRedirects false, or whose HttpClient's CheckRedirect is nil or lets a redirect through
 // - since the redirect would carry X-Vault-Token wherever it points. It also refuses a mount path

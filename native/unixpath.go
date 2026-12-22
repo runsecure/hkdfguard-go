@@ -1,5 +1,7 @@
 package native
 
+import "fmt"
+
 // What lstat/statx report about one path, shared by the macOS and Linux loader policies. Plain
 // data, so the policies can be checked against simulated filesystems on any platform.
 
@@ -39,6 +41,31 @@ type fileStatus struct {
 	gid  uint32
 	perm uint32 // the low 12 mode bits
 	typ  fileType
+
+	// aclWriteGrants is who the path's own macOS extended ACL lets change it, which the mode bits
+	// don't show; always empty on Linux.
+	aclWriteGrants []aclWriteGrant
+}
+
+// aclWriteGrant is one principal a macOS extended ACL allow entry lets change a file or directory:
+// a user or a group, by id, or unknownACLGrantee when its GUID maps to neither.
+type aclWriteGrant struct {
+	group bool
+	id    uint32
+}
+
+// unknownACLGrantee is a grantee whose GUID maps to no local user or group; never trusted.
+var unknownACLGrantee = aclWriteGrant{id: ^uint32(0)}
+
+func (g aclWriteGrant) String() string {
+	switch {
+	case g == unknownACLGrantee:
+		return "an unresolvable principal"
+	case g.group:
+		return fmt.Sprintf("group %d", g.id)
+	default:
+		return fmt.Sprintf("uid %d", g.id)
+	}
 }
 
 // statusFromMode builds a fileStatus from a raw st_mode.

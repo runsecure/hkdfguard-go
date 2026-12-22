@@ -9,8 +9,10 @@
 // A name is the secret's path with the key after '#'; a name without one reads Options.DefaultKey
 // ("value" unless set):
 //
-//	config := api.DefaultConfig() // VAULT_ADDR, VAULT_CACERT, VAULT_NAMESPACE, ... from the environment
+//	config := api.DefaultConfig() // VAULT_ADDR, VAULT_NAMESPACE, ... from the environment
 //	config.DisableRedirects = true // or VAULT_DISABLE_REDIRECTS=true; New refuses a client that follows redirects
+//	// VAULT_CACERT, VAULT_CLIENT_CERT, ... read again, each only from where no untrusted account could write it
+//	if err := hashicorpvault.ConfigureTLS(ctx, config, hashicorpvault.TLSOptions{FileTrust: deployers}); err != nil { ... }
 //	client, err := api.NewClient(config) // VAULT_TOKEN, or log in with an auth method and SetToken
 //	if err != nil { ... }
 //	secrets, err := hashicorpvault.New(client, ring, hashicorpvault.Options{MountPath: "secret"}) // KV version 2
@@ -25,8 +27,14 @@
 //
 //   - The address (the .NET constructor's address): api.Config.Address or VAULT_ADDR, or
 //     AgentAddress / VAULT_AGENT_ADDR for a local Vault Agent - a path kept as a prefix, as in .NET.
-//   - TLS (a .NET HttpMessageHandler trusting a private CA): api.Config.ConfigureTLS, or VAULT_CACERT
-//     and the other VAULT_* TLS variables.
+//   - TLS (.NET's VaultTlsOptions): ConfigureTLS, which reads the CA file or folder and the client
+//     certificate and key - from TLSOptions, or VAULT_CACERT and the other VAULT_* TLS variables -
+//     each through securefile.ReadTrustedFile, refusing one that anyone but administrators and the
+//     principals TLSOptions.FileTrust names could have written (.NET's FileTrust). New refuses a
+//     client whose CA pool or client certificate came from anywhere else - api.DefaultConfig and
+//     api.Config.ConfigureTLS read those files without asking who could write them, and whoever can
+//     add a CA certificate the client trusts can intercept the token. A client with neither trusts
+//     the system's roots, and is accepted.
 //   - The namespace (Namespace): client.SetNamespace or VAULT_NAMESPACE; it is sent as
 //     X-Vault-Namespace on every read.
 //   - The token (IVaultTokenProvider, StaticVaultToken, TokenPurpose): client.SetToken or

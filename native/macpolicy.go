@@ -344,6 +344,23 @@ func macVerifyComponent(path string, status fileStatus, trustedOwners []uint32) 
 		return untrusted("'%s' is writable by group %d; the HkdfGuard native library is only loaded from a location only its owner can modify (administrators may also write only to the system directories above an install: %s).",
 			path, status.gid, strings.Join(macSharedSystemDirectories, ", "))
 	}
+
+	// An extended ACL entry grants what the mode bits don't show; the same rule applies to it: a
+	// user only as a trusted owner could own it, a group only as an administrative group may write
+	// a shared system directory.
+	for _, grant := range status.aclWriteGrants {
+		allowed := false
+		switch {
+		case grant == unknownACLGrantee:
+		case grant.group:
+			allowed = slices.Contains(macAdministrativeGroups, grant.id) && slices.Contains(macSharedSystemDirectories, path)
+		default:
+			allowed = grant.id == 0 || slices.Contains(trustedOwners, grant.id)
+		}
+		if !allowed {
+			return untrusted("'%s' has an access control list entry that lets %s change it; the HkdfGuard native library is only loaded from a location only its owner can modify. Remove the entry (chmod -a).", path, grant)
+		}
+	}
 	return nil
 }
 

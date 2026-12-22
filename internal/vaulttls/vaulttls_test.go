@@ -1,0 +1,235 @@
+package vaulttls
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"io/fs"
+	"math/big"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// pemPair is a fresh self-signed certificate and its key, as PEM.
+func pemPair(t *testing.T, name string) (certificate, key []byte) {
+	t.Helper()
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &private.PublicKey, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+}
+
+// memoryReader reads files from a map, recording each path read and every buffer handed out.
+type memoryReader struct {
+	files   map[string][]byte
+	read    []string
+	handed  [][]byte
+	refuses map[string]error
+}
+
+func (m *memoryReader) Read(path string) ([]byte, error) {
+	m.read = append(m.read, path)
+	if err := m.refuses[path]; err != nil {
+		return nil, err
+	}
+	data, ok := m.files[path]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	copied := append([]byte(nil), data...)
+	m.handed = append(m.handed, copied)
+	return copied, nil
+}
+
+func defaultTransport() *http.Transport {
+	return &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "vault.internal"}}
+}
+
+func subjects(pool *x509.CertPool) int {
+	//lint:ignore SA1019 counting the pool's certificates is all a test needs
+	return len(pool.Subjects()) //nolint:staticcheck
+}
+
+func TestInstall_LoadsEachCASource_InTheSDKsPrecedence(t *testing.T) {
+	a, _ := pemPair(t, "a")
+	b, _ := pemPair(t, "b")
+	c, _ := pemPair(t, "c")
+	reader := &memoryReader{files: map[string][]byte{"/ca/a.pem": a}}
+
+	transport := defaultTransport()
+	if err := Install(transport, Settings{CACert: "/ca/a.pem", CACertPEM: b, CAPath: "/ignored"}, reader.Read); err != nil {
+		t.Fatal(err)
+	}
+	if subjects(transport.TLSClientConfig.RootCAs) != 1 || strings.Join(reader.read, ",") != "/ca/a.pem" {
+		t.Errorf("CACert first: read %v", reader.read)
+	}
+
+	if err := Install(transport, Settings{CACertPEM: append(b, c...)}, reader.Read); err != nil {
+		t.Fatal(err)
+	}
+	if subjects(transport.TLSClientConfig.RootCAs) != 2 {
+		t.Error("CACertPEM: want both certificates")
+	}
+
+	folder := t.TempDir()
+	for name, data := range map[string][]byte{"a.pem": a, "sub/b.pem": b} {
+		path := filepath.Join(folder, name)
+		_ = os.MkdirAll(filepath.Dir(path), 0o700)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	diskReader := func(path string) ([]byte, error) { reader.read = append(reader.read, path); return os.ReadFile(path) }
+	reader.read = nil
+	if err := Install(transport, Settings{CAPath: folder}, diskReader); err != nil {
+		t.Fatal(err)
+	}
+	if subjects(transport.TLSClientConfig.RootCAs) != 2 || len(reader.read) != 2 {
+		t.Errorf("CAPath: read %v", reader.read)
+	}
+
+	if err := Install(transport, Settings{}, reader.Read); err != nil || transport.TLSClientConfig.RootCAs != nil {
+		t.Errorf("none: %v, %v; want the system's roots", transport.TLSClientConfig.RootCAs, err)
+	}
+	if transport.TLSClientConfig.ServerName != "vault.internal" || transport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Error("the rest of the configuration wasn't kept")
+	}
+}
+
+func TestInstall_LoadsTheClientCertificate_AndZeroesTheKeyBytes(t *testing.T) {
+	certificate, key := pemPair(t, "client")
+	reader := &memoryReader{files: map[string][]byte{"/c.pem": certificate, "/k.pem": key}}
+	transport := defaultTransport()
+
+	if err := Install(transport, Settings{ClientCert: "/c.pem", ClientKey: "/k.pem"}, reader.Read); err != nil {
+		t.Fatal(err)
+	}
+	got, err := transport.TLSClientConfig.GetClientCertificate(&tls.CertificateRequestInfo{})
+	if err != nil || got == nil || got.PrivateKey == nil {
+		t.Fatalf("GetClientCertificate = %v, %v", got, err)
+	}
+	keyBuffer := reader.handed[1]
+	if strings.Trim(string(keyBuffer), "\x00") != "" {
+		t.Error("the key's bytes weren't zeroed")
+	}
+}
+
+func TestInstall_RefusesWhatCantMakeTLSSettings_AndChangesNothing(t *testing.T) {
+	certificate, key := pemPair(t, "client")
+	_, otherKey := pemPair(t, "other")
+	refused := errors.New("untrusted")
+	reader := &memoryReader{
+		files:   map[string][]byte{"/c.pem": certificate, "/k.pem": key, "/other.pem": otherKey, "/junk": []byte("junk")},
+		refuses: map[string]error{"/planted.pem": refused},
+	}
+	for name, c := range map[string]struct {
+		settings Settings
+		want     error
+	}{
+		"a certificate without its key": {Settings{ClientCert: "/c.pem"}, ErrInvalid},
+		"a key without its certificate": {Settings{ClientKey: "/k.pem"}, ErrInvalid},
+		"a key that doesn't match":      {Settings{ClientCert: "/c.pem", ClientKey: "/other.pem"}, ErrInvalid},
+		"a CA file with no certificate": {Settings{CACert: "/junk"}, ErrInvalid},
+		"in-memory PEM with none":       {Settings{CACertPEM: []byte("junk")}, ErrInvalid},
+		"a missing CA file":             {Settings{CACert: "/absent"}, fs.ErrNotExist},
+		"a file the reader refuses":     {Settings{CACert: "/planted.pem"}, refused},
+		"an empty CA folder":            {Settings{CAPath: t.TempDir()}, ErrInvalid},
+	} {
+		transport := defaultTransport()
+		before := transport.TLSClientConfig
+		err := Install(transport, c.settings, reader.Read)
+		if !errors.Is(err, c.want) {
+			t.Errorf("%s: %v; want %v", name, err, c.want)
+		}
+		if transport.TLSClientConfig != before {
+			t.Errorf("%s: the transport was changed", name)
+		}
+	}
+}
+
+func TestCheck_AcceptsOnlySettingsInstallLoaded(t *testing.T) {
+	ca, _ := pemPair(t, "ca")
+	certificate, key := pemPair(t, "client")
+	reader := &memoryReader{files: map[string][]byte{"/c.pem": certificate, "/k.pem": key}}
+	check := func(transport http.RoundTripper) string {
+		return Check(&http.Client{Transport: transport}, "ConfigureTLS")
+	}
+
+	if reason := check(defaultTransport()); reason != "" {
+		t.Errorf("the system's roots: %s", reason)
+	}
+	if reason := Check(nil, "ConfigureTLS"); reason != "" {
+		t.Errorf("the default transport: %s", reason)
+	}
+
+	installed := defaultTransport()
+	if err := Install(installed, Settings{CACertPEM: ca, ClientCert: "/c.pem", ClientKey: "/k.pem"}, reader.Read); err != nil {
+		t.Fatal(err)
+	}
+	if reason := check(installed); reason != "" {
+		t.Errorf("installed: %s", reason)
+	}
+
+	// As api.Config.ConfigureTLS would leave it: a pool or callback of its own, on the same config.
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca)
+	installed.TLSClientConfig.RootCAs = pool
+	if reason := check(installed); !strings.Contains(reason, "weren't loaded by ConfigureTLS") {
+		t.Errorf("a pool set after: %q", reason)
+	}
+	if err := Install(installed, Settings{ClientCert: "/c.pem", ClientKey: "/k.pem"}, reader.Read); err != nil {
+		t.Fatal(err)
+	}
+	pair, _ := tls.X509KeyPair(certificate, key)
+	installed.TLSClientConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &pair, nil }
+	if reason := check(installed); reason == "" {
+		t.Error("a client certificate callback set after was accepted")
+	}
+
+	for name, config := range map[string]*tls.Config{
+		"a pool of its own":     {RootCAs: pool},
+		"certificates":          {Certificates: []tls.Certificate{pair}},
+		"a callback of its own": {GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &pair, nil }},
+	} {
+		if reason := check(&http.Transport{TLSClientConfig: config}); reason == "" {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+func TestWithEnvironment_FillsOnlyWhatIsntGiven(t *testing.T) {
+	env := map[string]string{EnvCACert: "/env/ca.pem", EnvCAPath: "/env/ca", EnvCACertBytes: "pem", EnvClientCert: "/env/c.pem", EnvClientKey: "/env/k.pem"}
+	getenv := func(name string) string { return env[name] }
+
+	all := Settings{}.WithEnvironment(getenv)
+	if all.CACert != "/env/ca.pem" || all.CAPath != "/env/ca" || string(all.CACertPEM) != "pem" || all.ClientCert != "/env/c.pem" || all.ClientKey != "/env/k.pem" {
+		t.Errorf("from the environment: %+v", all)
+	}
+	given := Settings{CAPath: "/mine", ClientKey: "/mine.key"}.WithEnvironment(getenv)
+	if given.CACert != "" || given.CACertPEM != nil || given.CAPath != "/mine" || given.ClientCert != "" || given.ClientKey != "/mine.key" {
+		t.Errorf("given: %+v", given)
+	}
+}

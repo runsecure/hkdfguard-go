@@ -131,6 +131,8 @@ func (p *Provider) Encrypt(ctx context.Context, plaintext, aad, value []byte) (i
 		status, written = p.library.encryptWrapped(p.service, p.payload, int32(p.algorithm), aad, plaintext, value)
 	}
 	if status != statusOK {
+		// Whatever the library wrote is cleared, rather than relying on it to have left nothing.
+		hkdfguard.Wipe(value)
 		return 0, p.failed(ctx, status, phaseEncrypt)
 	}
 	p.succeeded(ctx)
@@ -143,7 +145,7 @@ func (p *Provider) Encrypt(ctx context.Context, plaintext, aad, value []byte) (i
 
 // Decrypt decrypts value (the value form, as ASCII bytes) bound to aad into result and returns the
 // number of bytes written; result must hold MaxPlaintextLength(len(value)) bytes. value is never
-// modified, and the library zeroes result on failure.
+// modified, and result is zeroed on failure.
 //
 // It fails with an error wrapping hkdfguard.ErrClosed once the provider is closed; ErrInvalidValue
 // for a value of an impossible length; ErrBufferTooSmall for a result too small; and an *Error for a
@@ -173,6 +175,9 @@ func (p *Provider) Decrypt(ctx context.Context, value, aad, result []byte) (int,
 		status, written = p.library.decryptWrapped(p.service, p.payload, int32(p.algorithm), aad, value, result)
 	}
 	if status != statusOK {
+		// Whatever the library wrote - plaintext of a value that failed authentication, say - is
+		// cleared, rather than relying on it to have left nothing.
+		hkdfguard.Wipe(result)
 		return 0, p.failed(ctx, status, phaseDecrypt)
 	}
 	p.succeeded(ctx)

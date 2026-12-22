@@ -79,6 +79,16 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
   `WriteProtectedSecretFiles(folder, hkdfguard.ReplaceExisting(false))`.
 - `cache/filepersecret` names may no longer end with `.` or be a Windows device name (`CON`, `NUL`,
   `COM1`, ...).
+- **Vault TLS files are read through `securefile`.** `cache/hashicorpvault` and
+  `pipeline/hashicorpvault` gain `ConfigureTLS(ctx, config, TLSOptions)`, which reads the CA file or
+  folder and the client certificate and key - from `TLSOptions`, or `VAULT_CACERT`, `VAULT_CAPATH`,
+  `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY` - through `securefile.ReadTrustedFile`, and refuses
+  any that anyone but administrators and the principals `TLSOptions.FileTrust` names could have
+  written. `New` now refuses a client whose CA pool or client certificate came from anywhere else,
+  including `api.DefaultConfig()`'s own reading of those variables: call `ConfigureTLS` on the
+  `api.Config` before `api.NewClient`. **This refuses files a deployment or developer owns until
+  `FileTrust` names that account.** A client with no CA or client certificate, which trusts the
+  system's roots, is unaffected.
 - `options/certificate` reads every certificate and key file through `securefile.ReadTrustedFile`
   (at most 1 MiB), as `cache/filepersecret` reads secrets files. A file that anyone but
   administrators could have written or replaced is refused with an error matching
@@ -173,6 +183,24 @@ ring, err := dek.Build(ctx, dek.Config{
   scheme, host and path only, never quoting user information, a query or a fragment it may hold;
   one that can't be parsed isn't quoted at all.
 - **A certificate thumbprint over 256 characters is refused before it is read.**
+- **A failed native call leaves nothing in its output.** Whatever the native library wrote into
+  the value or result buffer is zeroed when `Encrypt` or `Decrypt` fails - a decrypt whose
+  authentication fails, say - instead of relying on the library to have left it clean.
+- **Remote secret bodies refuse an expected property in another case.** The AWS Secrets Manager,
+  Azure Key Vault and HashiCorp Vault caches and pipeline writers matched `SecretString`,
+  `SecretBinary`, `value` and path steps such as `data` exactly, and passed over a property that
+  differed only in case - which an SDK matching names ignoring case might still read into a string.
+  Such a property is now refused with `ErrInvalidSecretData`; other properties are left alone.
+- **AWS and Azure responses must be for the secret asked for.** The caches and pipeline writers
+  check the response's secret name - Secrets Manager's `Name`, exactly; Key Vault's `id`, ignoring
+  case as Key Vault does - and fail with the module's new `ErrInvalidResponse` otherwise, keeping
+  nothing from it. (The Google Secret Manager modules already checked.)
+- **On macOS, the native loader reads extended ACLs.** It checked only owners and mode bits, so
+  `chmod +a "everyone allow write"` on the library or a folder above it went unseen. An ACL entry
+  that lets anyone but root or the install's owner change a file or folder now refuses it, as the
+  same grant in the mode bits would; an administrative group may write only the shared system
+  folders above an install, as with the mode bits. Deny entries, read-only grants and entries that
+  only pass to new children are ignored. (`securefile` already read them.)
   `certificate.StoreOptions.Thumbprint` is checked for length first, and the validation message
   gives its length rather than quoting it.
 - **Pipeline secret names can no longer make the same file name.** A pipeline file name is the

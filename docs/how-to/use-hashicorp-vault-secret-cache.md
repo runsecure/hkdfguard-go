@@ -18,7 +18,8 @@ is for any other use of that client:
 | .NET option | Go |
 |---|---|
 | The constructor's `address` | `api.Config.Address` or `VAULT_ADDR`; `AgentAddress` or `VAULT_AGENT_ADDR` for a local Vault Agent |
-| `HttpMessageHandler` (a private CA, a proxy) | `api.Config.ConfigureTLS`, `VAULT_CACERT` and the other `VAULT_*` TLS variables, or `api.Config.HttpClient` |
+| `VaultTlsOptions` (a private CA, a client certificate) and its `FileTrust` | `hashicorpvault.ConfigureTLS` with `TLSOptions` and its `FileTrust`, or `VAULT_CACERT` and the other `VAULT_*` TLS variables, which it reads (see [TLS files](#tls-files)) |
+| `HttpMessageHandler` (a proxy) | `api.Config.HttpClient` |
 | `Namespace` | `client.SetNamespace` or `VAULT_NAMESPACE` |
 | `IVaultTokenProvider`, `StaticVaultToken`, `TokenPurpose` | `client.SetToken` or `VAULT_TOKEN`; an auth method with `client.Auth().Login` and an `api.LifetimeWatcher`; or Vault Agent's `use_auto_auth_token` |
 | `Timeout` | `api.Config.Timeout` or `VAULT_CLIENT_TIMEOUT`, plus the lookup's `context.Context` |
@@ -103,6 +104,11 @@ if config.Error != nil {
 	log.Fatal(config.Error)
 }
 config.DisableRedirects = true // or VAULT_DISABLE_REDIRECTS=true
+// VAULT_CACERT, VAULT_CAPATH, VAULT_CLIENT_CERT and VAULT_CLIENT_KEY, read again through securefile.
+// deployers is a securefile.KeyFileTrust naming the account that deploys them.
+if err := hashicorpvault.ConfigureTLS(ctx, config, hashicorpvault.TLSOptions{FileTrust: deployers}); err != nil {
+	log.Fatal(err)
+}
 client, err := api.NewClient(config) // VAULT_TOKEN, if set
 if err != nil {
 	log.Fatal(err)
@@ -148,6 +154,30 @@ when a value may be long.
   leaves the host, and the socket's file permissions decide who can listen on it.
 - A mount path that isn't a Vault path, a default key that isn't a key, or a KV version that
   isn't `V1` or `V2`.
+
+
+### TLS files
+
+A CA certificate the client trusts decides who it sends the token to: whoever could add one could
+intercept the token and every secret read. So the CA file or folder, the client certificate and
+its key are read only through `hashicorpvault.ConfigureTLS`, which reads each through
+`securefile.ReadTrustedFile` (at most 1 MiB) and refuses one that anyone but administrators and
+the principals `TLSOptions.FileTrust` names could have written or replaced - the file, and every
+folder above it.
+
+- It reads `TLSOptions.CACert`, `CACertPEM` (in memory, no file) or `CAPath`, in that order, and
+  `ClientCert` with `ClientKey`; any left empty come from `VAULT_CACERT`, `VAULT_CACERT_BYTES`,
+  `VAULT_CAPATH`, `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`. With no CA, the system's roots verify
+  Vault.
+- Call it after `api.DefaultConfig()` and anything else that sets TLS, and before
+  `api.NewClient`. `api.DefaultConfig()` has already read the same variables with plain file
+  reads; `ConfigureTLS` replaces what it loaded.
+- `hashicorpvault.New` refuses a client whose CA pool or client certificate `ConfigureTLS` didn't
+  load: from `api.Config.ConfigureTLS`, say, or set on the transport by hand.
+- A file refused for its location fails with a `*securefile.KeyFileError` matching
+  `securefile.ErrUntrusted` and `fs.ErrPermission`. Add the account that deploys the files to
+  `FileTrust`, never the one the service runs as.
+
 
 ## 5. Put it behind your other sources
 

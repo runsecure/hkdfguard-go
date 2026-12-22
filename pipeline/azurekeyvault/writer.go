@@ -13,6 +13,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/answercheck"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -24,6 +25,10 @@ const MaxSecretNameLength = 127
 // pipeline.ErrInvalidArgument too, whatever pipeline.New refuses of the protector and the secret
 // names.
 var ErrInvalidArgument = errors.New("azurekeyvault: invalid argument")
+
+// ErrInvalidResponse reports a Get Secret response for a secret other than the one asked for.
+// Nothing from it is written.
+var ErrInvalidResponse = errors.New("azurekeyvault: invalid Key Vault response")
 
 // Options are a writer's optional settings; the zero value gives its Key Vault client the SDK's
 // defaults.
@@ -54,7 +59,8 @@ type Options struct {
 // A secret that doesn't exist (404) or whose value is empty is reported missing
 // (pipeline.ErrSecretNotFound). A response body that isn't one a Get Secret answers with, or a JSON
 // object value holding a key twice, fails the pull with pipeline.ErrInvalidSecretData, and isn't
-// retried. Any other failure is returned as the Azure SDK's error: an *azcore.ResponseError for a
+// retried; one whose id names another secret (ignoring case, as Key Vault does) fails it with
+// ErrInvalidResponse, and nothing from it is written. Any other failure is returned as the Azure SDK's error: an *azcore.ResponseError for a
 // refusal (access denied, a disabled secret), or the credential's or transport's error (no token,
 // the vault unreachable).
 //
@@ -128,7 +134,8 @@ func (secretStore) IsValidName(name string) bool { return IsValidSecretName(name
 // ReadSecret reads the secret's current version. The value reaches secret through capturePolicy;
 // what GetSecret returns holds nothing, so it isn't read here.
 func (s secretStore) ReadSecret(ctx context.Context, name string, secret *pipeline.Secret) error {
-	_, err := s.client.GetSecret(context.WithValue(ctx, captureKey{}, &capture{ctx: ctx, secret: secret}), name, "", nil)
+	c := &capture{ctx: ctx, secret: secret}
+	_, err := s.client.GetSecret(context.WithValue(ctx, captureKey{}, c), name, "", nil)
 	if err != nil {
 		secret.Reset()
 	}
@@ -139,8 +146,15 @@ func (s secretStore) ReadSecret(ctx context.Context, name string, secret *pipeli
 		return nil // missing: nothing handed over
 	case errors.As(err, &captureErr):
 		return captureErr.err
+	case err != nil:
+		return err
 	}
-	return err
+	// The values are protected already; dropping them keeps them from being written under name.
+	if reason := answercheck.KeyVault(name, c.answered); reason != "" {
+		secret.Reset()
+		return fmt.Errorf("%w: %s", ErrInvalidResponse, reason)
+	}
+	return nil
 }
 
 // argumentError is what pipeline.New refused, matching both ErrInvalidArgument and

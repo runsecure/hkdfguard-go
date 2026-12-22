@@ -9,6 +9,7 @@ require (
 	github.com/runsecure/hkdfguard-go v0.9.2
 	github.com/runsecure/hkdfguard-go/cryptoprovider/managed v0.9.2
 	github.com/runsecure/hkdfguard-go/pipeline v0.9.2
+	github.com/runsecure/hkdfguard-go/securefile v0.9.2
 )
 
 require (
@@ -29,7 +30,6 @@ require (
 	github.com/mitchellh/go-homedir v1.1.0 // indirect
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/runsecure/hkdfguard-go/cache/filepersecret v0.9.2 // indirect
-	github.com/runsecure/hkdfguard-go/securefile v0.9.2 // indirect
 	github.com/ryanuber/go-glob v1.0.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/otel v1.48.0 // indirect

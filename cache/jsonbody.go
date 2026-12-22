@@ -33,7 +33,8 @@ var ErrInvalidSecretData = errors.New("cache: invalid secret data")
 // missing, null or empty property. Every buffer that held the value is zeroed before returning.
 //
 // It fails with ErrInvalidSecretData when body isn't a JSON object, is MaxJSONBodyLength bytes or
-// more, holds more than one non-empty secret value, or a base64 value that isn't base64, or the text
+// more, has a property named as textProperty, base64Property or a step of objectPath in another case
+// (which an SDK matching names ignoring case would read), holds more than one non-empty secret value, or a base64 value that isn't base64, or the text
 // value is a JSON object holding a member name more than once; with the reader's error when body
 // can't be read; and as the sink does.
 func CaptureJSONBody(body io.Reader, sink *SecretSink, objectPath []string, textProperty, base64Property string) ([]byte, error) {
@@ -51,7 +52,8 @@ func CaptureJSONBody(body io.Reader, sink *SecretSink, objectPath []string, text
 // nothing over. Every buffer that held a value is zeroed before returning.
 //
 // It fails with ErrInvalidSecretData when body isn't a JSON object or is MaxJSONBodyLength bytes or
-// more, or the object holds a member name more than once; with the reader's error when body can't
+// more, has a property named as a step of objectPath in another case, or the object holds a member
+// name more than once; with the reader's error when body can't
 // be read; and as the sink does.
 func CaptureJSONKeys(body io.Reader, sink *SecretSink, objectPath []string) error {
 	_, err := capture(body, objectPath, &captureTarget{sink: sink})
@@ -106,8 +108,12 @@ func readObject(data []byte, i int, objectPath []string, t *captureTarget) {
 	}
 	secretjson.Members(data, i, func(m secretjson.Member) bool {
 		if len(objectPath) > 0 {
-			if m.NameIs(objectPath[0]) && secretjson.KindAt(data, m.Start) == secretjson.Object {
-				readObject(data, m.Start, objectPath[1:], t)
+			if m.NameIs(objectPath[0]) {
+				if secretjson.KindAt(data, m.Start) == secretjson.Object {
+					readObject(data, m.Start, objectPath[1:], t)
+				}
+			} else {
+				t.err = refuseOtherCase(m, objectPath[0])
 			}
 		} else {
 			readProperty(data, m, t)
@@ -120,7 +126,11 @@ func readObject(data []byte, i int, objectPath []string, t *captureTarget) {
 func readProperty(data []byte, m secretjson.Member, t *captureTarget) {
 	isText := m.NameIs(t.text)
 	isBase64 := !isText && t.base64 != "" && m.NameIs(t.base64)
-	if !(isText || isBase64) || secretjson.KindAt(data, m.Start) != secretjson.String {
+	if !(isText || isBase64) {
+		t.err = refuseOtherCase(m, t.text, t.base64)
+		return
+	}
+	if secretjson.KindAt(data, m.Start) != secretjson.String {
 		return
 	}
 	if m.End-m.Start > 2 {
@@ -134,6 +144,18 @@ func readProperty(data []byte, m secretjson.Member, t *captureTarget) {
 		t.handedOver = true
 	}
 	t.secrets = append(t.secrets, [2]int{m.Start, m.End})
+}
+
+// refuseOtherCase refuses a member named as one of expected in another case ("secretString" for
+// "SecretString"): matched exactly, it would be passed over, and an SDK that matches names ignoring
+// case would read the secret from it into a string. No store sends one, so it means the body isn't
+// what this was written for. Property names aren't secret, so it is named.
+func refuseOtherCase(m secretjson.Member, expected ...string) error {
+	if name, ok := m.OtherCaseOf(expected...); ok {
+		return fmt.Errorf("%w: the response body has a property '%s', which differs from '%s' only in case; refusing it rather than leave a secret in it unprotected",
+			ErrInvalidSecretData, m.Name(), name)
+	}
+	return nil
 }
 
 func handOver(raw []byte, isBase64 bool, sink *SecretSink) error {

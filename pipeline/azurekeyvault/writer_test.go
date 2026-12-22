@@ -139,7 +139,7 @@ func TestAResponseThatIsntKeyVaultsJSON_IsRefused_AndNotRetried(t *testing.T) {
 
 func TestAResponseWithoutAStringValue_HoldsNothing(t *testing.T) {
 	vault := newFakeVault()
-	vault.rawBody = `{"value":5,"id":"x"}`
+	vault.rawBody = `{"value":5,"id":"` + vaultURL + `secrets/Item/1"}`
 	w := newWriter(t, vault, pipelinetest.NewProtector(t), "Item")
 
 	if err := w.PullSecrets(t.Context()); !errors.Is(err, pipeline.ErrSecretNotFound) {
@@ -221,5 +221,31 @@ func TestASecretAnsweredWithAnother2xx_NeverReachesTheSDK_OrItsError(t *testing.
 				}
 			}
 		})
+	}
+}
+
+// A response for another secret is refused, and nothing from it is written. Key Vault's names
+// ignore case, so one differing in case only is the same secret.
+func TestAResponseForAnotherSecret_IsRefused_AndNothingIsKept(t *testing.T) {
+	for _, id := range []string{vaultURL + "secrets/other/1", vaultURL + "keys/Item/1", "x", ""} {
+		t.Run(id, func(t *testing.T) {
+			vault := newFakeVault()
+			vault.rawBody = `{"value":"s3cret","id":"` + id + `"}`
+			w := newWriter(t, vault, pipelinetest.NewProtector(t), "Item")
+
+			if err := w.PullSecrets(t.Context()); !errors.Is(err, ErrInvalidResponse) || strings.Contains(err.Error(), "s3cret") {
+				t.Fatalf("PullSecrets: %v; want ErrInvalidResponse", err)
+			}
+			if len(w.ProtectedSecrets()) != 0 {
+				t.Fatal("something was kept")
+			}
+		})
+	}
+
+	vault := newFakeVault()
+	vault.rawBody = `{"value":"right","id":"` + vaultURL + `secrets/ITEM/1"}`
+	w := newWriter(t, vault, pipelinetest.NewProtector(t), "Item")
+	if err := w.PullSecrets(t.Context()); err != nil || len(w.ProtectedSecrets()) != 1 {
+		t.Fatalf("another case: %v, kept %d", err, len(w.ProtectedSecrets()))
 	}
 }

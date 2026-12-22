@@ -280,6 +280,29 @@ func TestProtectBodyValue_TakesTheTextProperty_AndRefusesABinaryOne(t *testing.T
 	}
 }
 
+// A property named as an expected one in another case is refused: matched exactly it would be
+// passed over, and an SDK matching names ignoring case would read the secret from it. Other
+// properties are left alone.
+func TestProtectBody_RefusesAnExpectedPropertyInAnotherCase(t *testing.T) {
+	for _, body := range []string{
+		`{"secretString":"s3cret"}`,
+		`{"SECRETBINARY":"AQID"}`,
+		`{"\u0073ecretString":"s3cret"}`,
+		"{\"Secret\u017Ftring\":\"s3cret\"}", // U+017F, long s, folds to s
+	} {
+		_, err := pullBody(t, bodyStore{body: body, text: "SecretString", bin: "SecretBinary"}, "s")
+		if !errors.Is(err, pipeline.ErrInvalidSecretData) || !strings.Contains(err.Error(), "only in case") || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: %v; want pipeline.ErrInvalidSecretData naming the property", body, err)
+		}
+	}
+	if _, err := pullBody(t, bodyStore{body: `{"DATA":{"data":{"k":"v"}}}`, objectPath: []string{"data", "data"}}, "s#k"); !errors.Is(err, pipeline.ErrInvalidSecretData) {
+		t.Errorf("a path step in another case: %v; want pipeline.ErrInvalidSecretData", err)
+	}
+	if _, err := pullBody(t, bodyStore{body: `{"SecretStrings":"x","SecretString":"v"}`, text: "SecretString", bin: "SecretBinary"}, "s"); err != nil {
+		t.Errorf("another property: %v", err)
+	}
+}
+
 func TestReadBody_ReadsTheWholeBody_GrowingAsNeeded(t *testing.T) {
 	body, _ := json.Marshal(map[string]string{"value": strings.Repeat("x", 100_000)})
 

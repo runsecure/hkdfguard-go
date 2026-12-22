@@ -15,6 +15,8 @@ package native
 #include <libproc.h>
 #include <sys/proc_info.h>
 #include <mach-o/dyld.h>
+#include <sys/acl.h>
+#include <membership.h>
 
 // The effective user's home folder from the account database (getpwuid_r), never from $HOME.
 // Copies it into out (cap bytes) and returns 0, or returns -1 if there is no entry, it doesn't
@@ -105,6 +107,73 @@ static uint32_t hg_image_count(void) { return _dyld_image_count(); }
 
 // The path of loaded image i, or NULL once i is past the last.
 static const char* hg_image_name(uint32_t i) { return _dyld_get_image_name(i); }
+
+// hg_acl_write_grants reads path's own extended ACL (a symbolic link's never followed) and writes,
+// for each allow entry that applies to path itself (not inherit-only) and grants a right that
+// changes it, the grantee: kinds[i] 0 for a uid, 1 for a gid, 2 for a GUID that maps to neither;
+// ids[i] its id. It returns how many it wrote - 0 when there is no ACL - or -1 with errno set when
+// the ACL can't be read, or holds more than max such entries (E2BIG).
+static int hg_acl_write_grants(const char* path, uint32_t* ids, int32_t* kinds, int max) {
+	// Write data or add a file, delete, append or add a subdirectory, delete a child, write
+	// attributes or extended attributes, write the ACL and mode, change the owner.
+	static const acl_perm_t write_rights[] = {
+		ACL_WRITE_DATA, ACL_DELETE, ACL_APPEND_DATA, ACL_DELETE_CHILD,
+		ACL_WRITE_ATTRIBUTES, ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER,
+	};
+	errno = 0;
+	acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
+	if (acl == NULL) {
+		if (errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP)
+			return 0; // no extended ACL; a path that vanished is lstat's to report
+		if (errno == 0)
+			errno = EINVAL;
+		return -1;
+	}
+	int count = 0;
+	acl_entry_t entry;
+	for (int which = ACL_FIRST_ENTRY; acl_get_entry(acl, which, &entry) == 0; which = ACL_NEXT_ENTRY) {
+		acl_tag_t tag;
+		acl_flagset_t flags;
+		acl_permset_t permissions;
+		if (acl_get_tag_type(entry, &tag) != 0 || acl_get_flagset_np(entry, &flags) != 0 || acl_get_permset(entry, &permissions) != 0) {
+			acl_free(acl);
+			if (errno == 0)
+				errno = EINVAL;
+			return -1;
+		}
+		if (tag != ACL_EXTENDED_ALLOW || acl_get_flag_np(flags, ACL_ENTRY_ONLY_INHERIT) == 1)
+			continue;
+		int writes = 0;
+		for (size_t r = 0; r < sizeof(write_rights) / sizeof(write_rights[0]); r++) {
+			if (acl_get_perm_np(permissions, write_rights[r]) == 1) {
+				writes = 1;
+				break;
+			}
+		}
+		if (!writes)
+			continue;
+		if (count == max) {
+			acl_free(acl);
+			errno = E2BIG;
+			return -1;
+		}
+		kinds[count] = 2;
+		ids[count] = UINT32_MAX;
+		void* guid = acl_get_qualifier(entry);
+		if (guid != NULL) {
+			id_t id;
+			int type;
+			if (mbr_uuid_to_id((const unsigned char*)guid, &id, &type) == 0 && (type == ID_TYPE_UID || type == ID_TYPE_GID)) {
+				kinds[count] = type == ID_TYPE_UID ? 0 : 1;
+				ids[count] = (uint32_t)id;
+			}
+			acl_free(guid);
+		}
+		count++;
+	}
+	acl_free(acl);
+	return count;
+}
 */
 import "C"
 
@@ -320,7 +389,44 @@ func darwinStatus(path string) (fileStatus, error) {
 	if err := unix.Lstat(path, &st); err != nil {
 		return fileStatus{}, untrustedCause(err, "lstat('%s') failed", path)
 	}
-	return statusFromMode(st.Uid, st.Gid, uint32(st.Mode)), nil
+	status := statusFromMode(st.Uid, st.Gid, uint32(st.Mode))
+	grants, err := darwinACLWriteGrants(path)
+	if err != nil {
+		return fileStatus{}, err
+	}
+	status.aclWriteGrants = grants
+	return status, nil
+}
+
+// darwinMaxACLWriteGrants is the most write-granting ACL entries read on one path; more refuses it.
+const darwinMaxACLWriteGrants = 64
+
+// darwinACLWriteGrants is who path's own extended ACL lets change it (hg_acl_write_grants); an ACL
+// that can't be read refuses the location, since what it grants can't be known.
+func darwinACLWriteGrants(path string) ([]aclWriteGrant, error) {
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	var ids [darwinMaxACLWriteGrants]C.uint32_t
+	var kinds [darwinMaxACLWriteGrants]C.int32_t
+	count, err := C.hg_acl_write_grants(cPath, &ids[0], &kinds[0], darwinMaxACLWriteGrants)
+	if count < 0 {
+		if err == nil {
+			err = unix.EINVAL
+		}
+		return nil, untrustedCause(err, "the access control list of '%s' could not be read", path)
+	}
+	grants := make([]aclWriteGrant, 0, int(count))
+	for i := 0; i < int(count); i++ {
+		switch kinds[i] {
+		case 0:
+			grants = append(grants, aclWriteGrant{id: uint32(ids[i])})
+		case 1:
+			grants = append(grants, aclWriteGrant{group: true, id: uint32(ids[i])})
+		default:
+			grants = append(grants, unknownACLGrantee)
+		}
+	}
+	return grants, nil
 }
 
 func darwinExists(path string) bool {

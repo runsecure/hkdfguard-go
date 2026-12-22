@@ -610,3 +610,41 @@ func TestProvider_ConcurrentCallsAndClose_AreRaceFree(t *testing.T) {
 		t.Errorf("%d releases", len(library.releases()))
 	}
 }
+
+// A failed native call leaves nothing in its output, whatever the library wrote there: the
+// provider zeroes it rather than relying on the library to have left it clean.
+func TestProvider_AFailedCall_LeavesItsOutputZeroed(t *testing.T) {
+	for _, kind := range []string{"key file", "native ephemeral"} {
+		t.Run(kind, func(t *testing.T) {
+			library := &fakeLibrary{scribble: 0xAA}
+			var p *Provider
+			if kind == "key file" {
+				p = openFake(t, library, hkdfguard.AES256GCM)
+			} else {
+				p = ephemeralFake(t, library)
+			}
+			value := make([]byte, p.ValueBufferLength(5))
+			n, err := p.Encrypt(context.Background(), []byte("hello"), []byte("a"), value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			library.encryptHook = func(string, []byte) int32 { return errProviderUnavailable }
+			library.decryptHook = func(string) int32 { return errCiphertextAuthFailed }
+
+			failedValue := make([]byte, p.ValueBufferLength(5))
+			if _, err := p.Encrypt(context.Background(), []byte("hello"), []byte("a"), failedValue); err == nil {
+				t.Fatal("encrypt succeeded")
+			}
+			if !bytes.Equal(failedValue, make([]byte, len(failedValue))) {
+				t.Errorf("encrypt left %x", failedValue)
+			}
+			result := make([]byte, p.MaxPlaintextLength(n))
+			if _, err := p.Decrypt(context.Background(), value[:n], []byte("a"), result); err == nil {
+				t.Fatal("decrypt succeeded")
+			}
+			if !bytes.Equal(result, make([]byte, len(result))) {
+				t.Errorf("decrypt left %x", result)
+			}
+		})
+	}
+}

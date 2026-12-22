@@ -40,7 +40,8 @@
 //	macOS:   /Library/Application Support/HkdfGuard/v1/libhkdfguard.dylib
 //	Linux:   /usr/lib/<multiarch>/libhkdfguard.so.1, or /usr/lib64/libhkdfguard.so.1
 //
-// Verification checks the ownership and permissions of every path component, the platform code
+// Verification checks the ownership and permissions of every path component (on macOS its extended
+// ACL entries too, which the mode bits don't show), the platform code
 // signature (Authenticode on Windows, Developer ID on macOS) and whether its certificate or
 // notarization has been revoked, the dynamic linker's environment, and - after loading - which file
 // the dynamic linker actually mapped. The library must also be release 0.9.4 or later on every

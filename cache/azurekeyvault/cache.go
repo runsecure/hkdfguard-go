@@ -15,6 +15,7 @@ import (
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache"
+	"github.com/runsecure/hkdfguard-go/internal/answercheck"
 )
 
 // MaxSecretNameLength is the longest name Key Vault accepts for a secret.
@@ -23,6 +24,10 @@ const MaxSecretNameLength = 127
 // ErrInvalidArgument reports an argument New refuses: a vault URL that isn't an https URL, no
 // credential or key ring, or client options that log response bodies.
 var ErrInvalidArgument = errors.New("azurekeyvault: invalid argument")
+
+// ErrInvalidResponse reports a Get Secret response for a secret other than the one asked for.
+// Nothing from it is cached.
+var ErrInvalidResponse = errors.New("azurekeyvault: invalid Key Vault response")
 
 // Options are a cache's optional settings; the zero value gives its Key Vault client the SDK's
 // defaults and logs nothing.
@@ -61,7 +66,9 @@ type Options struct {
 // is returned as the Azure SDK's error: an *azcore.ResponseError for a refusal (access denied, a
 // disabled secret), or the credential's or transport's error (no token, the vault unreachable). A
 // response body that isn't one a Get Secret answers with fails with cache.ErrInvalidSecretData,
-// and isn't retried.
+// and isn't retried. A response whose id names another secret - Key Vault's names ignore case, so
+// one differing in case only is the same - fails with ErrInvalidResponse, and nothing from it is
+// cached.
 //
 // The secret never becomes a Go string. The cache makes its own azsecrets.Client, with a pipeline
 // policy that stops azcore buffering the Get Secret response, reads the body off the network into a
@@ -130,7 +137,7 @@ func (secretStore) IsValidName(name string) bool { return IsValidSecretName(name
 // Fetch reads the secret's current version. The value reaches sink through capturePolicy; what
 // GetSecret returns holds it blanked, so it isn't read here.
 func (s secretStore) Fetch(ctx context.Context, name string, sink *cache.SecretSink) error {
-	_, err := s.client.GetSecret(context.WithValue(ctx, sinkKey{}, sink), name, "", nil)
+	response, err := s.client.GetSecret(context.WithValue(ctx, sinkKey{}, sink), name, "", nil)
 	var responseErr *azcore.ResponseError
 	var captureErr *captureError
 	switch {
@@ -138,8 +145,15 @@ func (s secretStore) Fetch(ctx context.Context, name string, sink *cache.SecretS
 		return nil // missing: nothing handed over
 	case errors.As(err, &captureErr):
 		return captureErr.err
+	case err != nil:
+		return err
 	}
-	return err
+	// The value is already in the sink; failing here discards it, since a fetch's values are kept
+	// only once it returns.
+	if reason := answercheck.KeyVault(name, (*string)(response.ID)); reason != "" {
+		return fmt.Errorf("%w: %s", ErrInvalidResponse, reason)
+	}
+	return nil
 }
 
 var _ policy.Policy = capturePolicy{}

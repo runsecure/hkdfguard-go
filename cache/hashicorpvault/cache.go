@@ -102,7 +102,8 @@ type secretStore struct {
 //
 // New refuses, with ErrInvalidArgument, a nil client or ring; a client whose address isn't https,
 // or http on a loopback address (or a Unix socket), or that holds credentials, a query or a
-// fragment; and, unless Options.AllowRedirects is set, a client that would follow a redirect - one
+// fragment; a client that doesn't verify Vault's certificate, or whose CA pool or client certificate
+// ConfigureTLS didn't load; and, unless Options.AllowRedirects is set, a client that would follow a redirect - one
 // whose api.Config left DisableRedirects false, or whose HttpClient's CheckRedirect is nil or lets
 // a redirect through - since the redirect would carry X-Vault-Token wherever it points. It also
 // refuses a mount path that isn't a Vault path, a default key that isn't a key, and a KV version

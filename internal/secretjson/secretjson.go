@@ -12,6 +12,7 @@ package secretjson
 
 import (
 	"encoding/json"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -81,6 +82,28 @@ func (m Member) NameIs(name string) bool {
 		return string(m.RawName) == name
 	}
 	return m.Name() == name
+}
+
+// OtherCaseOf returns the one of names that the member's name equals ignoring case - with
+// strings.EqualFold's Unicode folding - but not exactly, if any. Such a name would be passed over by
+// an exact match, yet an SDK that matches names ignoring case would read a secret from it. Only a
+// name short enough to fold to one of names is decoded.
+func (m Member) OtherCaseOf(names ...string) (string, bool) {
+	longest := 0
+	for _, name := range names {
+		longest = max(longest, len(name))
+	}
+	// A rune folds to one of at most 4 bytes, and an escape is at most 6 bytes for 1 to 3.
+	if len(m.RawName) > 6*longest {
+		return "", false
+	}
+	actual := m.Name()
+	for _, name := range names {
+		if name != "" && actual != name && strings.EqualFold(actual, name) {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // Name is the member's name, unescaped.
