@@ -11,6 +11,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
+	"math/big"
 	"os"
 	"os/exec"
 	"strings"
@@ -173,4 +174,16 @@ func TestWindowsStore_AnECDSAKey_SignsInASN1(t *testing.T) {
 		}
 	}
 	assertHandshake(t, c)
+}
+
+// A hash value crypto doesn't know is refused before its size is asked for, which would panic. No
+// call reaches CNG.
+func TestCNG_AnUnknownHash_IsRefused_WithoutPanicking(t *testing.T) {
+	key := &ncryptKey{}
+	public := &rsa.PublicKey{N: new(big.Int).Lsh(big.NewInt(1), 2047), E: 65537}
+	for _, opts := range []crypto.SignerOpts{crypto.Hash(99), &rsa.PSSOptions{SaltLength: 10, Hash: crypto.Hash(99)}} {
+		if _, err := key.signRSA(public, 256, make([]byte, 32), opts); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%v: %v; want ErrUnsupported", opts, err)
+		}
+	}
 }

@@ -206,6 +206,25 @@ ring, err := dek.Build(ctx, dek.Config{
   native ephemeral key included - kept encrypting, and its native session was never released nor
   its payload zeroed. Every call that starts after `Close` now fails with `hkdfguard.ErrClosed`;
   calls already in flight finish, and the key is released when the last of them returns.
+- **A certificate password that decrypts to nothing is not found.** `options/certificate` checked
+  only `MaxDecryptedLength`; a secret that was empty, or gone by the time it was read, was used as
+  the empty password - so a file exported with no password (.NET's, its key encrypted under "")
+  loaded where a password was required. It now fails with `ErrPasswordNotFound`.
+- **An oversized private key is refused before it is parsed.** Parsing validates an RSA key in time
+  quadratic in its size, so one of hundreds of KiB, within the 1 MiB file cap, took minutes. A key
+  over 16 KiB as DER (beyond RSA-16384) now fails with `ErrInvalidFile`.
+- **The password-derivation budget counts the hashing done.** It counted each derivation's stated
+  iterations once, though PBKDF2 runs a chain per output block and PKCS#12 3DES derives a key and an
+  IV. It now charges every chain, so a crafted file costs at most what the limits say. Files written
+  by OpenSSL, Windows and .NET are well within it.
+- **Certificate subjects compare ignoring ASCII case only.** Unicode folding let `CN=ſervice` match
+  `CN=service`. A subject attribute whose value isn't text never matches.
+- **Fewer stray copies of a key.** A PEM file holding a certificate and its key is wiped once its
+  certificates are read, as are the key blocks decoded on the way; and a BER-encoded PKCS#12 file
+  no longer leaves an unwiped copy of its contents.
+- **An unsupported signing hash is refused, not a panic.** The macOS keychain and Windows CNG
+  signers asked for a caller-chosen hash's size before checking it, which panics for a hash crypto
+  doesn't know.
 - **Only Vault's own 404 means a secret is missing.** The HashiCorp Vault cache and pipeline writer
   took any 404 with a JSON body - `{}`, `null`, a gateway's or a Kubernetes `Status` - as "not
   found", so a `cache.Collection` answered from a later source. A 404 now means missing only when

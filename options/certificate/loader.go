@@ -129,6 +129,12 @@ func (l *Loader) LoadContext(ctx context.Context, options *Options, name string)
 	if err != nil {
 		return nil, err
 	}
+	// 0 is "nothing stored" (hkdfguard.ProtectedReadOnlyCache): MaxDecryptedLength is only a bound,
+	// and the secret may be empty or gone by now. Never the empty password: that would let a file
+	// with no password stand where one was required.
+	if n == 0 {
+		return nil, fmt.Errorf("%w: the password source holds no secret named '%s', or it is empty", ErrPasswordNotFound, passwordName)
+	}
 	return l.open(ctx, options, password[:n], true)
 }
 
@@ -313,7 +319,13 @@ func (l *Loader) readCertificates(ctx context.Context, path string) ([]*x509.Cer
 	if err != nil {
 		return nil, err
 	}
-	return parseCertificates(data)
+	certificates, err := parseCertificates(data)
+	// A PEM file may hold the private key too. Its certificates are parsed from decoded copies of
+	// their own, so the file's bytes can go; a DER certificate is parsed in place (its Raw is data).
+	if isPEM(data) {
+		hkdfguard.Wipe(data)
+	}
+	return certificates, err
 }
 
 func (l *Loader) fromFile(ctx context.Context, file *FileOptions, requirePrivateKey bool, password []byte, hasPassword bool) (*Certificate, error) {

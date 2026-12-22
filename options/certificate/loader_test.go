@@ -376,6 +376,24 @@ func TestAPasswordSourceFailure_IsReported(t *testing.T) {
 	}
 }
 
+// A password secret that decrypts to nothing - empty, or gone since MaxDecryptedLength - is not
+// found: the empty password would let a file with no password stand where one is required.
+func TestAPasswordThatDecryptsToNothing_IsNotFound_NeverTheEmptyPassword(t *testing.T) {
+	options := testOptions()
+	options.Now = func() time.Time { return time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC) } // within the .NET file's validity
+	loader := newLoader(&failingPasswords{}, options, newValidatorFor(platformWindows), nil)
+	// Generated here with no password, and .NET's export with none - its key encrypted under the
+	// empty password, which opening with "" would succeed on.
+	for _, path := range []string{
+		writeFile(t, "tls.pfx", encodePFX(t, testKey(), nil, selfSigned(t, testKey(), testSubject, -1, 100))),
+		writeFile(t, "dotnet.pfx", mustReadFile(t, "testdata/dotnet-nopassword.pfx")),
+	} {
+		if _, err := loader.Load(pfxOptions(path, "tls-password", false, true), ""); !errors.Is(err, ErrPasswordNotFound) {
+			t.Errorf("%s: got %v; want ErrPasswordNotFound", path, err)
+		}
+	}
+}
+
 type failingPasswords struct{ lengthErr, decryptErr error }
 
 func (p *failingPasswords) Decrypt(context.Context, string, []byte) (int, error) {
@@ -763,4 +781,13 @@ func TestAFileOverOneMiB_IsRefused(t *testing.T) {
 	if _, err := loader.Load(options, ""); !errors.Is(err, securefile.ErrTooLarge) {
 		t.Fatalf("got %v", err)
 	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

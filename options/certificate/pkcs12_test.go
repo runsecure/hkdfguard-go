@@ -324,17 +324,48 @@ func TestTheBMPPassword_IsBigEndianUTF16_WithATerminator(t *testing.T) {
 func TestAnIterationCount_IsBounded(t *testing.T) {
 	budget := &iterationBudget{}
 	for _, n := range []int{0, -1, maxIterations + 1} {
-		if err := budget.spend(n); !errors.Is(err, ErrInvalidFile) {
+		if err := budget.spend(n, 1); !errors.Is(err, ErrInvalidFile) {
 			t.Fatalf("%d iterations: %v", n, err)
 		}
 	}
+	if err := budget.spend(1, 0); !errors.Is(err, ErrInvalidFile) {
+		t.Fatalf("no chains: %v", err)
+	}
 	for range maxTotalIterations / maxIterations {
-		if err := budget.spend(maxIterations); err != nil {
+		if err := budget.spend(maxIterations, 1); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := budget.spend(1); err == nil {
+	if err := budget.spend(1, 1); err == nil {
 		t.Fatal("a file's total isn't bounded")
+	}
+}
+
+// The budget is charged for the work: a chain per block derived, and the key and IV both.
+func TestTheBudget_ChargesEveryHashChain(t *testing.T) {
+	for _, tc := range []struct {
+		length, hashSize, chains int
+	}{
+		{32, 32, 1}, // AES-256 with HMAC-SHA256
+		{32, 20, 2}, // AES-256 with HMAC-SHA1
+		{24, 20, 2}, // 3DES with SHA-1
+		{16, 64, 1}, // AES-128 with HMAC-SHA512
+		{8, 20, 1},  // a 3DES IV
+	} {
+		if got := chainsFor(tc.length, tc.hashSize); got != tc.chains {
+			t.Errorf("%d bytes from a %d-byte hash: %d chains; want %d", tc.length, tc.hashSize, got, tc.chains)
+		}
+	}
+	// Two AES-256/HMAC-SHA1 derivations at the per-derivation maximum cost 4,000,000: the budget.
+	budget := &iterationBudget{}
+	if err := budget.spend(maxIterations, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := budget.spend(maxIterations, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := budget.spend(1, 1); err == nil {
+		t.Fatal("charged per derivation, not per chain")
 	}
 }
 

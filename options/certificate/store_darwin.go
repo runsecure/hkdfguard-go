@@ -351,6 +351,11 @@ func (k *keychainKey) close() {
 func (k *keychainKey) signRSA(digest []byte, opts crypto.SignerOpts) ([]byte, error) {
 	hash := opts.HashFunc()
 	if pss, ok := opts.(*rsa.PSSOptions); ok {
+		// The hash first: hash.Size panics for one that isn't available (0, say), which the caller
+		// chooses.
+		if hash != crypto.SHA1 && hash != crypto.SHA256 && hash != crypto.SHA384 && hash != crypto.SHA512 {
+			return nil, fmt.Errorf("%w: signing a %v digest with a keychain key", ErrUnsupported, hash)
+		}
 		// The Security framework's PSS salt is always the hash's length.
 		if pss.SaltLength != rsa.PSSSaltLengthEqualsHash && pss.SaltLength != hash.Size() {
 			return nil, fmt.Errorf("%w: a PSS salt other than the hash's length with a keychain key", ErrUnsupported)

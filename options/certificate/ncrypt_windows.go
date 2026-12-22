@@ -86,6 +86,9 @@ func (k *ncryptKey) ecdsa(public *ecdsa.PublicKey) privateKey {
 		public:  public,
 		release: k.close,
 		sign: func(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+			if hash := opts.HashFunc(); hash != 0 && !knownHash(hash) {
+				return nil, fmt.Errorf("%w: signing a %v digest with a CNG key", ErrUnsupported, hash)
+			}
 			if opts.HashFunc() != 0 && len(digest) != opts.HashFunc().Size() {
 				return nil, fmt.Errorf("certificate: the digest is %d bytes, not %v's %d", len(digest), opts.HashFunc(), opts.HashFunc().Size())
 			}
@@ -124,6 +127,9 @@ func cngHashName(hash crypto.Hash) (string, error) {
 
 func (k *ncryptKey) signRSA(public *rsa.PublicKey, size int, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
 	hash := opts.HashFunc()
+	if hash != 0 && !knownHash(hash) {
+		return nil, fmt.Errorf("%w: signing a %v digest with a CNG key", ErrUnsupported, hash)
+	}
 	if hash != 0 && len(digest) != hash.Size() {
 		return nil, fmt.Errorf("certificate: the digest is %d bytes, not %v's %d", len(digest), hash, hash.Size())
 	}
@@ -241,3 +247,7 @@ func (k *ncryptKey) decryptData(paddingInfo unsafe.Pointer, ciphertext []byte, f
 	clear(plaintext[written:])
 	return plaintext[:written], nil
 }
+
+// knownHash reports whether hash is one of crypto's hash values, whose size crypto.Hash.Size knows:
+// it panics for any other, and a signer's caller chooses the hash.
+func knownHash(hash crypto.Hash) bool { return hash >= crypto.MD4 && hash <= crypto.BLAKE2b_512 }

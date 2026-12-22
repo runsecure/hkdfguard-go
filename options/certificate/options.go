@@ -108,7 +108,7 @@ type StoreOptions struct {
 
 	// Subject is the certificate's subject distinguished name, as the certificate states it:
 	// "CN=api.example.com, O=Contoso". Compared to each certificate's whole subject, decoded,
-	// ignoring case - never as a substring, so "CN=api" doesn't match "CN=api.example.com".
+	// ignoring ASCII case only - never as a substring, so "CN=api" doesn't match "CN=api.example.com".
 	Subject string `json:"Subject,omitempty"`
 
 	// Issuer, when set, is the issuer distinguished name the certificate must also carry, written
@@ -235,7 +235,8 @@ type FileOptions struct {
 	// PasswordSecretName is the name of the secret holding the key's password, as a protected
 	// secret source - a native.SecretSource (protected-secret files on Linux), a filepersecret.Cache,
 	// a remote secret cache - is asked for it; empty for none. The password is decrypted only while the key is read, into memory
-	// zeroed straight after.
+	// zeroed straight after. A secret that is empty, or gone by the time it is read, fails with
+	// ErrPasswordNotFound: it is never taken as the empty password.
 	PasswordSecretName string `json:"PasswordSecretName,omitempty"`
 
 	// AllowUnprotectedPrivateKey accepts a key file with no password - a PKCS#12 file without one,
