@@ -30,6 +30,7 @@ func listingFor(t *testing.T, target string, environment []string) []string {
 }
 
 func TestLinuxListing_OfASystemBinary_NamesLibcAndPassesThePathChecks(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	paths := listingFor(t, "/bin/sh", nil)
 	if !slices.ContainsFunc(paths, func(p string) bool { return strings.Contains(filepath.Base(p), "libc.so") }) {
 		t.Errorf("listing of /bin/sh names no libc: %v", paths)
@@ -40,6 +41,7 @@ func TestLinuxListing_OfASystemBinary_NamesLibcAndPassesThePathChecks(t *testing
 }
 
 func TestLinuxListing_ADependencyFoundInAWritableFolder_IsRefusedBeforeAnythingLoads(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	// The real dynamic linker, told by LD_LIBRARY_PATH to look in a folder anyone can write, finds
 	// a copy of libc there; the check refuses it whoever owns it, since the folder is 0777.
 	libc := ""
@@ -82,6 +84,7 @@ func TestLinuxListing_OfAFileThatDoesNotExist_Fails(t *testing.T) {
 }
 
 func TestLinuxListing_OfASharedLibrary_NamesTheDynamicLinker(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	// libhkdfguard.so.1 is a shared object, not an executable; list mode works on those too.
 	libc := ""
 	for _, p := range listingFor(t, "/bin/sh", nil) {

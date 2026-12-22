@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/runsecure/hkdfguard-go"
@@ -30,6 +31,20 @@ func trustThisUser() KeyFileTrust {
 
 func isRoot() bool { return os.Geteuid() == 0 }
 
+// requireRootOwnedFileSystem skips a test that relies on this host's / (and so /etc, /tmp) being
+// root's: in a user-namespace sandbox (a Flatpak, bubblewrap or similar), / is a tmpfs the user
+// owns, so every path beneath it is - rightly - refused before the test's own point is reached.
+func requireRootOwnedFileSystem(t *testing.T) {
+	t.Helper()
+	info, err := os.Stat("/")
+	if err != nil {
+		t.Skipf("/: %v", err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+		t.Skipf("/ is owned by uid %d, not root (a user-namespace sandbox?): nothing here is trusted", st.Uid)
+	}
+}
+
 func writeUnixKeyFile(t *testing.T, path string, contents []byte, mode os.FileMode) {
 	t.Helper()
 	if err := os.WriteFile(path, contents, mode); err != nil {
@@ -46,6 +61,7 @@ func readUnix(t *testing.T, path string, trust KeyFileTrust) ([]byte, error) {
 }
 
 func TestUnixKeyFile_RefusesAFileUnderTheSharedTempDirectory(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	// /tmp is writable by everyone (sticky or not), so nothing beneath it is trusted.
 	directory, err := os.MkdirTemp("/tmp", "hkdfguard-")
 	if err != nil {
@@ -86,11 +102,13 @@ func TestUnixKeyFile_RefusesAFileOwnedByAnAccountTheTrustDoesNotName(t *testing.
 }
 
 func TestUnixKeyFile_ReportsAMissingFileAsNotFound(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	_, err := readUnix(t, fmt.Sprintf("/hkdfguard-missing-%x.key", random(8)), AdministratorsOnly())
 	requireKeyFileError(t, err, fs.ErrNotExist)
 }
 
 func TestUnixKeyFile_PassesARootOwnedSystemFilesLocation(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	// /etc/hosts: root-owned all the way up, and not a key - so it may be refused for its contents
 	// (or size), never for where it lives.
 	if _, err := os.Stat("/etc/hosts"); err != nil {

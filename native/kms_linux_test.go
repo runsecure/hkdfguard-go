@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // The Linux loader's path checks against this machine's real filesystem, and the
@@ -66,11 +68,26 @@ func TestLinuxSystem_TheInstalledLibrary_IsAtLeastTheMinimumVersion(t *testing.T
 	t.Logf("installed %s %s", linuxPackageName, version)
 }
 
+// requireRootOwnedFileSystem skips a test that relies on this host's system library chain being
+// root's: in a user-namespace sandbox (a Flatpak, bubblewrap or similar), / is a tmpfs the user
+// owns, so the loader - rightly - trusts nothing beneath it.
+func requireRootOwnedFileSystem(t *testing.T) {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Stat("/", &st); err != nil {
+		t.Skipf("/: %v", err)
+	}
+	if st.Uid != 0 {
+		t.Skipf("/ is owned by uid %d, not root (a user-namespace sandbox?): the loader trusts nothing here", st.Uid)
+	}
+}
+
 func resolveReal(path string, expected fileType, allowMissing bool) (string, bool, error) {
 	return linuxResolveTrusted(path, expected, linuxStatus, linuxReadLink, allowMissing)
 }
 
 func TestLinuxSystem_TheRootAndSystemLibraryDirectories_AreTrusted(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	for _, directory := range []string{"/", "/usr/lib"} {
 		resolved, found, err := resolveReal(directory, fileDirectory, false)
 		if err != nil || !found || resolved != directory {

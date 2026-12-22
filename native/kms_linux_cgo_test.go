@@ -51,6 +51,7 @@ func platformTestEnvironment() testEnvironment {
 // --- The dynamic linker -----------------------------------------------------------------------
 
 func TestLinuxSystem_ThisProcesssLibc_IsLoadedFromATrustedFile(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	libc, ok := linuxLoadedPath("libc.so.6")
 	if !ok {
 		t.Fatal("libc.so.6 is not loaded")
@@ -70,6 +71,7 @@ func TestLinuxSystem_ANameNothingIsLoadedUnder_HasNoLoadedPath(t *testing.T) {
 }
 
 func TestLinuxSystem_ThisProcesssLibc_PassesTheLoadedImageAndDependencyChecks(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	// The post-load checks (dladdr, DT_NEEDED parsing, dlopen(RTLD_NOLOAD) + dlinfo, the path
 	// checks) against a real loaded library, so they run on any Linux host, package or not.
 	loaded, ok := linuxLoadedPath("libc.so.6")

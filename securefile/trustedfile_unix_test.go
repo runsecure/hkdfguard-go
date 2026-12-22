@@ -14,6 +14,7 @@ import (
 // directory as the key file tests use (see keyFileDirectory).
 
 func TestUnixTrustedFile_ReadsARootOwnedSystemFile_ThroughEitherFunction(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	// /etc/hosts: root-owned all the way up (through macOS's root-owned /etc link), and any contents
 	// at all are accepted.
 	expected, err := os.ReadFile("/etc/hosts")
@@ -32,6 +33,7 @@ func TestUnixTrustedFile_ReadsARootOwnedSystemFile_ThroughEitherFunction(t *test
 }
 
 func TestUnixTrustedFile_RefusesAFileUnderTheSharedTempDirectory(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	directory, err := os.MkdirTemp("/tmp", "hkdfguard-")
 	if err != nil {
 		t.Fatal(err)
@@ -66,6 +68,7 @@ func TestUnixTrustedFile_RefusesAFileOverTheLimit(t *testing.T) {
 }
 
 func TestUnixTrustedFile_ReportsAMissingFileAsNotFound(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	_, err := ReadTrustedFile(t.Context(), "/hkdfguard-missing-file.enc", AdministratorsOnly(), trustedFileLimit)
 	requireKeyFileError(t, err, fs.ErrNotExist, "was not found")
 }

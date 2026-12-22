@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -28,6 +30,22 @@ func accessACL(namedUser uint32) []byte {
 	return value
 }
 
+// uidIsMapped reports whether uid is inside this process's user namespace's uid map (always, in
+// the initial namespace, whose map is 0 0 4294967295).
+func uidIsMapped(uid uint32) bool {
+	data, err := os.ReadFile("/proc/self/uid_map")
+	if err != nil {
+		return true
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var inside, outside, length uint64
+		if _, err := fmt.Sscan(line, &inside, &outside, &length); err == nil && uint64(uid) >= inside && uint64(uid) < inside+length {
+			return true
+		}
+	}
+	return false
+}
+
 func TestUnixKeyFile_RefusesAGroupWritableFileWhoseAccessACLLetsAnUntrustedUserWrite(t *testing.T) {
 	key := wrapped()
 	path := filepath.Join(keyFileDirectory(t), "v1.key")
@@ -42,6 +60,10 @@ func TestUnixKeyFile_RefusesAGroupWritableFileWhoseAccessACLLetsAnUntrustedUserW
 	if err := unix.Lsetxattr(path, posixACLAccessAttribute, accessACL(stranger), 0); err != nil {
 		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EPERM) {
 			t.Skipf("this filesystem won't take a POSIX ACL here: %v", err)
+		}
+		if errors.Is(err, unix.EINVAL) && !uidIsMapped(stranger) {
+			// In a user namespace, an ACL naming a uid outside its map is invalid.
+			t.Skipf("uid %d is not mapped in this user namespace, so no ACL can name it: %v", stranger, err)
 		}
 		t.Fatal(err)
 	}
