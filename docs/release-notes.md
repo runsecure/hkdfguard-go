@@ -328,6 +328,17 @@ ring, err := dek.Build(ctx, dek.Config{
   `TLSOptions.CACertPEM` and `VAULT_CACERT_BYTES` are now documented as trusted as given, since no
   file is read, and `New`'s documentation says the client is checked once and must not be changed
   afterwards.
+- **The Linux test-key script never follows a link as root.** `provision-linux-test-key.sh` now
+  refuses a TPM key folder that is a symbolic link, not root-owned, or writable by a group or
+  others (the package makes it `root:hkdfguard 0750`), and refuses an authValue file that is a
+  symbolic link before shredding it or changing its group, which it now does with `chgrp -h`.
+  Anyone who could write in that folder could otherwise have turned either onto any file on the
+  host.
+- **The Windows test-key script's `-Remove` can't be redirected mid-removal.** It deleted the test
+  account's folder by path, after checking each entry for a link, so the test account - which has
+  full control there - could swap a subfolder for a junction in between. It now opens each entry
+  without following a link, checks the handle resolves to exactly where the entry should be, and
+  deletes it through that handle; an entry that resolves anywhere else stops the removal.
 
 ### Telemetry and logging
 

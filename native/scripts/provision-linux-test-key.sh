@@ -130,6 +130,23 @@ fi
 # RLIMIT_MEMLOCK. Never fails: callers read what it said.
 hkdfguard_says() { "$@" 2>&1 | grep -v 'memory not locked' || true; }
 
+# Refuses $1 unless it is a folder only root can change: not a symbolic link, root-owned, and
+# writable by no group or other. This script shreds and changes the group of key files in the TPM
+# key folder as root, and whoever could write there could leave a symbolic link in a key file's
+# place, turning either onto any file on the host. The package makes it root:hkdfguard 0750.
+require_root_only_folder() {
+    local folder=$1 owner mode
+    [[ ! -L ${folder} ]] || die "${folder} is a symbolic link; refusing to change files through it as root"
+    read -r owner mode < <(stat -c '%U %a' -- "${folder}")
+    [[ ${owner} == root ]] && (( (8#${mode} & 8#022) == 0 )) \
+        || die "${folder} is ${owner} ${mode}; it must be root-owned and writable by root alone (the package makes it root:hkdfguard 0750)"
+}
+
+# Refuses $1 if it is a symbolic link: shred and chgrp would act on whatever it points to.
+require_not_link() {
+    [[ ! -L $1 ]] || die "$1 is a symbolic link; refusing to act on what it points to as root. Remove the link by hand"
+}
+
 # A pinned value in the current policy: $1 is the key as it appears there, a TOML bare key or a
 # quoted service name.
 read_pin() {
@@ -148,12 +165,15 @@ retire() {
         note "${svc}: no key to retire"
         return
     fi
+    require_root_only_folder "${KEY_DIR}"
     output="$(hkdfguard_says "${TOOL}" provision --service-name "${svc}")"
     fingerprint="$(grep -oE '\b[0-9a-f]{64}\b' <<<"${output}" | tail -n 1 || true)"
     if [[ -n ${fingerprint} ]] && "${TOOL}" retire --service-name "${svc}" --fingerprint "${fingerprint}" >/dev/null 2>&1; then
         note "${svc}: retired KEK ${fingerprint}"
         return
     fi
+    # rm deletes a link as the link; shred would overwrite what it points to.
+    require_not_link "${KEY_DIR}/${svc}.tpmauth"
     [[ -e ${KEY_DIR}/${svc}.tpmauth ]] && shred -u -- "${KEY_DIR}/${svc}.tpmauth"
     rm -f -- "${KEY_DIR}/${svc}.tpmkey"
     note "${svc}: its key wouldn't load to be retired, so its key file and authValue file were deleted"
@@ -219,6 +239,7 @@ in_group "${TEST_USER}" tss \
     || die "${TEST_USER} is not in the tss group, so it can't open ${TPM_DEVICE}: sudo usermod -aG tss ${TEST_USER}, then sign out and in"
 
 [[ -d ${KEY_DIR} ]] || die "${KEY_DIR} is missing; the hkdfguard package creates it - reinstall the package"
+require_root_only_folder "${KEY_DIR}"
 key_group="$(stat -c '%G' -- "${KEY_DIR}")"
 in_group "${TEST_USER}" "${key_group}" \
     || die "${TEST_USER} is not in ${key_group}, the group that may read ${KEY_DIR}: sudo usermod -aG ${key_group} ${TEST_USER}, then sign out and in"
@@ -312,8 +333,10 @@ echo "         the library, not only the tests. Keep this host for development; 
 # unless that is the group policy names.
 for svc in "${SERVICES[@]}"; do
     auth="${KEY_DIR}/${svc}.tpmauth"
+    require_not_link "${auth}"
     if [[ -e ${auth} && $(stat -c '%G' -- "${auth}") != "${GROUP}" ]]; then
-        chgrp -- "${GROUP}" "${auth}"
+        # -h: the file itself, never what a link put in its place since the check points to.
+        chgrp -h -- "${GROUP}" "${auth}"
         note "${svc}: its authValue file is now readable by ${GROUP}"
     fi
 done

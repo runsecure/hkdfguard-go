@@ -23,7 +23,9 @@
     The test account has full control of its folder, so everything in it is that account's to
     change. Run elevated, the script never follows a link there: it refuses the folder itself if it
     is a junction or symbolic link, sets its ACL with icacls /L, and removes it (-Remove) entry by
-    entry, deleting a link as a link rather than what it points to.
+    entry through handles: each entry is opened without following a link, checked to resolve to
+    exactly where it should be, and deleted through that handle, a link as a link rather than what
+    it points to - so swapping a folder for a junction mid-removal stops it instead of redirecting it.
 
     The library trusts the test account's own folders and key files only under the developer
     security model (SecurityModel = 1), or, under the production model (the default), when the
@@ -312,28 +314,180 @@ function New-ProtectedFolder([string] $Path, [hashtable] $Grants) {
     }
 }
 
-# Deletes $Path and everything beneath it without following a link: a junction or symbolic link is
-# deleted as the link, never descended into, so a link the test account planted in its folder can't
-# turn an elevated delete onto what it points to. (Remove-Item -Recurse in Windows PowerShell
-# follows directory junctions.)
-function Remove-TreeWithoutFollowingLinks([string] $Path) {
-    $attributes = [IO.File]::GetAttributes($Path)
-    $isDirectory = [bool]($attributes -band [IO.FileAttributes]::Directory)
-    if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
-        if ($isDirectory) { [IO.Directory]::Delete($Path, $false) } else { [IO.File]::Delete($Path) }
-        return
-    }
-    # Read-only or hidden entries delete as any other, as Remove-Item -Force deleted them.
-    [IO.File]::SetAttributes($Path, [IO.FileAttributes]::Normal)
-    if ($isDirectory) {
-        foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
-            Remove-TreeWithoutFollowingLinks $entry
+# Deletes a folder and everything beneath it without following a link, working through handles
+# rather than paths: the test account has full control of everything in its folder, and could swap
+# a subfolder for a junction - or, through a handle it already holds, turn an empty one into a
+# junction - between any check by path and the act. So each entry is opened without following a
+# link at its end (FILE_FLAG_OPEN_REPARSE_POINT), the handle's final path is checked to be exactly
+# where the entry should be - so no folder above it was redirected - and the entry is deleted
+# through that same handle. A link is deleted as the link, never descended into; an entry that
+# resolves anywhere else stops the removal. (Remove-Item -Recurse in Windows PowerShell follows
+# directory junctions.) Written for C# 5, which Windows PowerShell's Add-Type compiles.
+$treeRemoverSource = @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class HkdfGuardTreeRemover
+{
+    const uint Delete = 0x00010000, ReadAttributes = 0x80, WriteAttributes = 0x100, Synchronize = 0x00100000;
+    const uint ShareAll = 7, OpenExisting = 3;
+    const uint BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
+    const uint AttributeDirectory = 0x10, AttributeReparsePoint = 0x400, AttributeNormal = 0x80;
+    const int FileBasicInfo = 0, FileDispositionInfo = 4, FileAttributeTagInfo = 9, FileDispositionInfoEx = 21;
+    // FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE
+    const uint DispositionFlags = 0x1 | 0x2 | 0x10;
+    const int FileNotFound = 2, PathNotFound = 3;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct AttributeTagInfo { public uint FileAttributes; public uint ReparseTag; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicInfo { public long CreationTime, LastAccessTime, LastWriteTime, ChangeTime; public uint FileAttributes; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out AttributeTagInfo info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, ref uint info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, ref byte info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, ref BasicInfo info, uint size);
+
+    // Deletes the folder path and everything beneath it. path must not itself be a link; every
+    // folder above it must be one the test account can't change (the caller checks).
+    public static void Remove(string path)
+    {
+        using (SafeFileHandle handle = Open(Path.GetFullPath(path), false))
+        {
+            uint attributes = Attributes(handle);
+            if ((attributes & AttributeReparsePoint) != 0 || (attributes & AttributeDirectory) == 0)
+            {
+                throw new IOException("'" + path + "' is not a folder, or is a junction, symbolic link or mount point; refusing to remove it.");
+            }
+            // The folder's own final path is where everything beneath it must resolve.
+            string actual = FinalPath(handle);
+            RemoveChildren(actual);
+            MarkForDeletion(handle, actual);
         }
-        [IO.Directory]::Delete($Path, $false)
     }
-    else {
-        [IO.File]::Delete($Path)
+
+    static void RemoveChildren(string folder)
+    {
+        // Listed by path: if the folder became a link since it was opened, what is listed is
+        // somewhere else, and the first entry opened below fails the final-path check.
+        foreach (string entry in Directory.GetFileSystemEntries(folder))
+        {
+            RemoveEntry(folder + "\\" + Path.GetFileName(entry));
+        }
     }
+
+    static void RemoveEntry(string expected)
+    {
+        SafeFileHandle opened = Open(expected, true);
+        if (opened == null)
+        {
+            return; // gone since the folder was listed
+        }
+        using (SafeFileHandle handle = opened)
+        {
+            string actual = FinalPath(handle);
+            if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException("'" + expected + "' resolves to '" + actual + "': a folder above it is now a link. Refusing to go on removing through it.");
+            }
+            uint attributes = Attributes(handle);
+            if ((attributes & AttributeReparsePoint) == 0 && (attributes & AttributeDirectory) != 0)
+            {
+                RemoveChildren(expected);
+            }
+            MarkForDeletion(handle, expected);
+        } // deleted as the handle closes
+    }
+
+    // Opens path without following a link at its end; null when missingIsNull and nothing is there.
+    static SafeFileHandle Open(string path, bool missingIsNull)
+    {
+        SafeFileHandle handle = CreateFileW("\\\\?\\" + path, Delete | ReadAttributes | WriteAttributes | Synchronize,
+            ShareAll, IntPtr.Zero, OpenExisting, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (missingIsNull && (error == FileNotFound || error == PathNotFound))
+            {
+                return null;
+            }
+            throw new Win32Exception(error, "Could not open '" + path + "' to remove it");
+        }
+        return handle;
+    }
+
+    static string FinalPath(SafeFileHandle handle)
+    {
+        StringBuilder path = new StringBuilder(512);
+        uint length = GetFinalPathNameByHandleW(handle, path, (uint)path.Capacity, 0);
+        if (length >= path.Capacity)
+        {
+            path = new StringBuilder((int)length + 1);
+            length = GetFinalPathNameByHandleW(handle, path, (uint)path.Capacity, 0);
+        }
+        if (length == 0 || length >= path.Capacity)
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not read where an entry being removed resolves to");
+        }
+        string result = path.ToString();
+        return result.StartsWith("\\\\?\\", StringComparison.Ordinal) ? result.Substring(4) : result;
+    }
+
+    static uint Attributes(SafeFileHandle handle)
+    {
+        AttributeTagInfo info;
+        if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, out info, (uint)Marshal.SizeOf(typeof(AttributeTagInfo))))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not read the attributes of an entry being removed");
+        }
+        return info.FileAttributes;
+    }
+
+    static void MarkForDeletion(SafeFileHandle handle, string path)
+    {
+        // POSIX semantics take the name away at once, even while another handle is open, so the
+        // folder above is empty when its turn comes; read-only entries go too, as with Remove-Item -Force.
+        uint flags = DispositionFlags;
+        if (SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4))
+        {
+            return;
+        }
+        // Before Windows 10 1709, or on a filesystem without them: clear read-only, then delete.
+        BasicInfo basic = new BasicInfo();
+        basic.FileAttributes = AttributeNormal; // zero times are left unchanged
+        byte delete = 1;
+        if (!SetFileInformationByHandle(handle, FileBasicInfo, ref basic, (uint)Marshal.SizeOf(typeof(BasicInfo))) ||
+            !SetFileInformationByHandle(handle, FileDispositionInfo, ref delete, 1))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not delete '" + path + "'");
+        }
+    }
+}
+'@
+
+function Remove-TreeWithoutFollowingLinks([string] $Path) {
+    if (-not ('HkdfGuardTreeRemover' -as [type])) {
+        Add-Type -TypeDefinition $treeRemoverSource -Language CSharp
+    }
+    [HkdfGuardTreeRemover]::Remove($Path)
 }
 
 # Runs icacls, failing on a non-zero exit.

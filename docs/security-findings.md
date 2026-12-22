@@ -66,7 +66,7 @@ Each batch is about one pull request. The batch is noted against each finding in
 | Batch | Findings | Change |
 | --- | --- | --- |
 | I, release pipeline | L7 | Check that a tagged commit is on `main` and passed CI; sign tags; attest the module zip the proxy serves; add a tag ruleset in the repository settings, which needs an administrator. |
-| J, test-host scripts | L15, L16 | The Linux script refuses symlinks and uses `chgrp -h`; the Windows `-Remove` takes ownership before recursing. |
+| J, test-host scripts | L15, L16 | The Linux script refuses symlinks and uses `chgrp -h`; the Windows `-Remove` takes ownership before recursing. **Done**, with the Windows fix through handles instead: taking ownership doesn't revoke a handle the test account already holds, through which it could still turn an empty subfolder into a junction. Each entry is opened without following a link, its final path checked, and deleted through that handle. Not yet run on a Windows host. |
 | K, documentation | L12, I1, I3, I12, I19, L22, I24 | Trusted-file paths must be chosen by an administrator; the RPM version source, or drop the lib64 candidate; the ELF walk's limits; multi-file writes aren't atomic as a set; keep the test helper out of production; the RSA key-exchange and legacy-algorithm guidance (decision D4). Then one more fuzz pass on the ELF, Mach-O and dpkg parsers. |
 
 ### Decisions needed
@@ -111,8 +111,8 @@ Low:
 - [ ] L12 securefile, Linux: unlisted filesystem types are treated as local (batch K)
 - [ ] L13 securefile, macOS: generic-right ACL entries are not seen (batch E)
 - [x] L14 Native, Windows: buffer addresses computed outside `SyscallN` (batch A)
-- [ ] L15 Linux provisioning script follows symlinks as root (batch J)
-- [ ] L16 Windows provisioning script: junction race in recursive delete (batch J)
+- [x] L15 Linux provisioning script follows symlinks as root (batch J)
+- [x] L16 Windows provisioning script: junction race in recursive delete (batch J)
 - [x] L17 Native, macOS: `DYLD_FALLBACK_*` variables not refused (batch A)
 - [x] L18 Native `Decrypt` does not zero `result` on early failures (batch A)
 - [x] L19 Certificate: zero-byte password secret is used as the empty password (batch C)
