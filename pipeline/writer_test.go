@@ -243,7 +243,7 @@ func pullBody(t *testing.T, store bodyStore, names ...string) (map[string]string
 }
 
 func TestProtectBodyKeys_FollowsThePath(t *testing.T) {
-	secrets, err := pullBody(t, bodyStore{body: `{"data":"x","x":{"data":{"k":"v"}},"data":{"data":{"k":"v"}}}`, objectPath: []string{"data", "data"}}, "s#k")
+	secrets, err := pullBody(t, bodyStore{body: `{"x":{"data":{"k":"v"}},"data":{"data":{"k":"v"}}}`, objectPath: []string{"data", "data"}}, "s#k")
 	if err != nil || len(secrets) != 1 {
 		t.Fatalf("PullSecrets: %v, kept %d; want s__k", err, len(secrets))
 	}
@@ -252,7 +252,11 @@ func TestProtectBodyKeys_FollowsThePath(t *testing.T) {
 	if !errors.Is(err, pipeline.ErrSecretNotFound) {
 		t.Fatalf("a path leading to no object: %v; want pipeline.ErrSecretNotFound", err)
 	}
-	for _, body := range []string{`[]`, ``, `{"data":`, "{\"data\":\"\xff\"}"} {
+	for _, body := range []string{`[]`, ``, `{"data":`, "{\"data\":\"\xff\"}",
+		// A path step named twice: which one the store meant is ambiguous.
+		`{"data":"x","data":{"k":"v"}}`, `{"data":{"k":"v"},"data":{"k":"w"}}`,
+		// A lone surrogate has no UTF-8 form.
+		`{"data":{"k":"a\ud800b"}}`} {
 		if _, err := pullBody(t, bodyStore{body: body, objectPath: []string{"data"}}, "s#k"); !errors.Is(err, pipeline.ErrInvalidSecretData) {
 			t.Errorf("%q: %v; want pipeline.ErrInvalidSecretData", body, err)
 		}

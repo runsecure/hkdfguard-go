@@ -340,7 +340,7 @@ func (c *RemoteCache) populate(ctx context.Context, secretEntry string) (bool, e
 func (c *RemoteCache) fetchInto(ctx context.Context, secret string, sink *SecretSink) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("cache: the secret store's Fetch panicked: %v", r)
+			err = panicked("the secret store's Fetch", r)
 		}
 	}()
 	return c.secrets.Fetch(ctx, secret, sink)

@@ -2,6 +2,7 @@ package azurekeyvault
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/errorbody"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 	"github.com/runsecure/hkdfguard-go/pipeline/internal/pipelinetest"
 )
@@ -183,6 +185,13 @@ func TestNew_ChecksTheVaultCredentialAndOptions(t *testing.T) {
 			return err
 		},
 		"no credential": func() error { _, err := New(vaultURL, nil, protector, names, Options{}); return err },
+		"a vault URL with credentials": func() error {
+			_, err := New("http://user:hunter2@x.vault.azure.net/?sig=hunter2", fakeCredential{}, protector, names, Options{})
+			if err != nil && strings.Contains(err.Error(), "hunter2") {
+				t.Errorf("the error quotes the URL whole: %v", err)
+			}
+			return err
+		},
 		"logged bodies": func() error {
 			_, err := New(vaultURL, fakeCredential{}, protector, names, Options{ClientOptions: logging})
 			return err
@@ -227,7 +236,9 @@ func TestASecretAnsweredWithAnother2xx_NeverReachesTheSDK_OrItsError(t *testing.
 // A response for another secret is refused, and nothing from it is written. Key Vault's names
 // ignore case, so one differing in case only is the same secret.
 func TestAResponseForAnotherSecret_IsRefused_AndNothingIsKept(t *testing.T) {
-	for _, id := range []string{vaultURL + "secrets/other/1", vaultURL + "keys/Item/1", "x", ""} {
+	for _, id := range []string{vaultURL + "secrets/other/1", vaultURL + "keys/Item/1", "x", "",
+		// The same secret name, in another vault or not over https.
+		"https://attacker-vault.vault.azure.net/secrets/Item/1", "http://hkdfguard-test.vault.azure.net/secrets/Item/1"} {
 		t.Run(id, func(t *testing.T) {
 			vault := newFakeVault()
 			vault.rawBody = `{"value":"s3cret","id":"` + id + `"}`
@@ -247,5 +258,19 @@ func TestAResponseForAnotherSecret_IsRefused_AndNothingIsKept(t *testing.T) {
 	w := newWriter(t, vault, pipelinetest.NewProtector(t), "Item")
 	if err := w.PullSecrets(t.Context()); err != nil || len(w.ProtectedSecrets()) != 1 {
 		t.Fatalf("another case: %v, kept %d", err, len(w.ProtectedSecrets()))
+	}
+}
+
+// azcore reads an error response's body whole and quotes it; under the client's transport it is cut
+// at errorbody.MaxBytes.
+func TestAnErrorResponsesBody_IsReadOnlyUpToItsLimit(t *testing.T) {
+	vault := newFakeVault()
+	vault.rawStatus = http.StatusInternalServerError
+	vault.rawBody = `{"error":{"code":"Huge","message":"` + strings.Repeat("x", 4*errorbody.MaxBytes) + `"}}`
+	w := newWriter(t, vault, pipelinetest.NewProtector(t), "Item")
+
+	err := w.PullSecrets(t.Context())
+	if err == nil || len(err.Error()) > errorbody.MaxBytes+4096 {
+		t.Fatalf("got an error of %d bytes", len(fmt.Sprint(err)))
 	}
 }

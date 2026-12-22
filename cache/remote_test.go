@@ -508,3 +508,18 @@ func TestRemoteCache_Close_ClosesAStoreThatIsACloserOnce_AndRefusesLookups(t *te
 		t.Errorf("a store that isn't a Closer: %v", err)
 	}
 }
+
+// A panic's value can be anything, a secret included: the error names its type only, unless
+// sensitive logging is on.
+func TestAPanickingStore_ErrorQuotesThePanicValue_OnlyWithSensitiveLogging(t *testing.T) {
+	original := diagnostics.Cache.SensitiveLoggingEnabled()
+	t.Cleanup(func() { diagnostics.Cache.SetSensitiveLogging(original) })
+	for _, sensitive := range []bool{false, true} {
+		diagnostics.Cache.SetSensitiveLogging(sensitive)
+		c := newRemote(t, storeFunc(func(context.Context, string, *SecretSink) error { panic("s3cret-in-panic") }), RemoteOptions{})
+		_, err := c.Decrypt(bg, "s", make([]byte, 8))
+		if err == nil || !strings.Contains(err.Error(), "panicked") || strings.Contains(err.Error(), "s3cret-in-panic") != sensitive {
+			t.Errorf("sensitive %v: %v", sensitive, err)
+		}
+	}
+}

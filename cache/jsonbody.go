@@ -106,9 +106,17 @@ func readObject(data []byte, i int, objectPath []string, t *captureTarget) {
 		t.err = setKeys(data, i, t.sink, t.keys)
 		return
 	}
+	seen := false
 	secretjson.Members(data, i, func(m secretjson.Member) bool {
 		if len(objectPath) > 0 {
 			if m.NameIs(objectPath[0]) {
+				// A second member on the path would be merged with the first: which one the store
+				// meant is ambiguous. Path names aren't secret, so it is named.
+				if seen {
+					t.err = fmt.Errorf("%w: the response body names '%s' more than once", ErrInvalidSecretData, objectPath[0])
+					return false
+				}
+				seen = true
 				if secretjson.KindAt(data, m.Start) == secretjson.Object {
 					readObject(data, m.Start, objectPath[1:], t)
 				}
@@ -158,11 +166,21 @@ func refuseOtherCase(m secretjson.Member, expected ...string) error {
 	return nil
 }
 
+// errLoneSurrogate refuses a value holding a \u escape for a lone surrogate, which has no UTF-8
+// form: decoded as U+FFFD, the value cached would not be the secret.
+func errLoneSurrogate() error {
+	return fmt.Errorf("%w: a secret value holds a \\u escape for a lone UTF-16 surrogate, which isn't text", ErrInvalidSecretData)
+}
+
 func handOver(raw []byte, isBase64 bool, sink *SecretSink) error {
 	// Unescaped, a string is never longer than it is escaped.
 	text := make([]byte, len(raw))
 	defer hkdfguard.Wipe(text)
-	text = text[:secretjson.Unescape(text, raw)]
+	n, ok := secretjson.UnescapeValue(text, raw)
+	if !ok {
+		return errLoneSurrogate()
+	}
+	text = text[:n]
 	if !isBase64 {
 		return sink.SetBytesWithJSONKeys(text)
 	}
@@ -207,7 +225,11 @@ func setKeys(data []byte, i int, sink *SecretSink, seen map[string]struct{}) err
 		case secretjson.String:
 			raw := secretjson.StringContent(data, m.Start, m.End)
 			buffer := make([]byte, len(raw))
-			err = sink.SetKeyBytes(key, buffer[:secretjson.Unescape(buffer, raw)])
+			if n, ok := secretjson.UnescapeValue(buffer, raw); ok {
+				err = sink.SetKeyBytes(key, buffer[:n])
+			} else {
+				err = errLoneSurrogate()
+			}
 			hkdfguard.Wipe(buffer)
 		case secretjson.Number, secretjson.True, secretjson.False:
 			buffer := append([]byte(nil), data[m.Start:m.End]...)

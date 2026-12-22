@@ -232,3 +232,11 @@ func TestReadOnlyCache_AFailedFetch_IsLoggedWithoutTheName_WithSensitiveLoggingO
 		t.Errorf("failures: %v, error %q", messages(failures), attrText(failures[0], "error"))
 	}
 }
+
+func TestAPanickingSource_ErrorNamesThePanicsTypeOnly(t *testing.T) {
+	c := newReadOnly(t, SourceFunc(func(context.Context, string) ([]byte, bool, error) { panic("s3cret-in-panic") }))
+	_, err := c.Decrypt(bg, "s", make([]byte, 8))
+	if err == nil || strings.Contains(err.Error(), "s3cret-in-panic") || !strings.Contains(err.Error(), "string") {
+		t.Errorf("got %v", err)
+	}
+}

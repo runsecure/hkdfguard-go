@@ -83,15 +83,22 @@ func (s *Secret) ProtectBodyKeys(ctx context.Context, body []byte, objectPath []
 	i := secretjson.SkipSpace(body, 0)
 	for _, name := range objectPath {
 		next := -1
+		seen := false
 		var err error
 		secretjson.Members(body, i, func(m secretjson.Member) bool {
 			if !m.NameIs(name) {
 				err = refuseOtherCase(m, name)
 				return err == nil
 			}
+			// A second member on the path makes which one the store meant ambiguous. Path names
+			// aren't secret, so it is named.
+			if seen {
+				err = invalidData("the response body names '%s' more than once", name)
+				return false
+			}
+			seen = true
 			if secretjson.KindAt(body, m.Start) == secretjson.Object {
 				next = m.Start
-				return false
 			}
 			return true
 		})
@@ -197,7 +204,12 @@ func protectString(raw []byte, protect func([]byte) error) error {
 	// Unescaped, a string is never longer than it is escaped.
 	text := make([]byte, len(raw))
 	defer hkdfguard.Wipe(text)
-	return protect(text[:secretjson.Unescape(text, raw)])
+	n, ok := secretjson.UnescapeValue(text, raw)
+	if !ok {
+		// Decoded as U+FFFD, the value protected would not be the secret.
+		return invalidData("a secret value holds a \\u escape for a lone UTF-16 surrogate, which isn't text")
+	}
+	return protect(text[:n])
 }
 
 // protectValue encrypts a key's value, unless it is empty.

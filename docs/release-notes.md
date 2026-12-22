@@ -206,6 +206,33 @@ ring, err := dek.Build(ctx, dek.Config{
   native ephemeral key included - kept encrypting, and its native session was never released nor
   its payload zeroed. Every call that starts after `Close` now fails with `hkdfguard.ErrClosed`;
   calls already in flight finish, and the key is released when the last of them returns.
+- **Only Vault's own 404 means a secret is missing.** The HashiCorp Vault cache and pipeline writer
+  took any 404 with a JSON body - `{}`, `null`, a gateway's or a Kubernetes `Status` - as "not
+  found", so a `cache.Collection` answered from a later source. A 404 now means missing only when
+  its body is `{"errors":[]}` or a deleted KV version 2 secret's metadata; any other fails.
+- **Key Vault answers must come from the vault asked.** The Azure Key Vault cache and pipeline
+  writer now also require a response's `id` to be an https URL on the vault URL's host, so a
+  same-named secret from another vault is refused with `ErrInvalidResponse`.
+- **A refused response never names the secret it answered with.** `ErrInvalidResponse` from the AWS,
+  Azure and Google modules quoted the other secret's name, or the Key Vault id or Secret Manager
+  resource name holding it, which `LoggedError` couldn't redact. It now says only what kind of
+  mismatch it was.
+- **`LoggedError` removes escaped spellings of a name.** As well as the name as written and
+  URL-escaped, it now removes it as Go's `%q` and `%+q` and JSON encoders escape it (`prod\/orders`,
+  `my\u0020secret`, `caf\u00e9`), which a wrapped service's error may quote.
+- **A duplicated member on a response's path is refused.** A Vault body naming `data` twice had both
+  objects merged by the cache, and all but the first ignored by the pipeline writer; both now fail
+  with `ErrInvalidSecretData`.
+- **A lone UTF-16 surrogate in a secret is refused.** A `\u` escape for one has no UTF-8 form and was
+  read as U+FFFD, a different value; it now fails with `ErrInvalidSecretData`.
+- **Azure error bodies are read up to 64 KiB.** azcore reads an error response's body whole and
+  quotes it in its error. The Azure Key Vault cache and pipeline writer now wrap the client's
+  transport - yours, or one configured as azcore's default - so no more is read.
+- **A refused Azure vault URL isn't quoted whole.** It is named by scheme, host and path, never its
+  user information or query; one that can't be parsed isn't quoted.
+- **A panicking store or source is named by the panic's type.** The error, which is logged and
+  traced, quoted the panic's value, which could hold anything; it does now only while sensitive
+  logging is on.
 - **A native `Decrypt` that fails before the library is called zeroes its result too.** A closed
   key, an ended context, an impossible value or a result buffer too small now zero `result`, as a
   native failure already did, so a reused buffer never keeps an earlier plaintext.

@@ -1,6 +1,7 @@
 package azurekeyvault
 
 import (
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -41,7 +42,7 @@ type fakeVault struct {
 
 	failWith int    // when set, an authorized Get Secret is answered with this status and an error body
 	rawBody  string // when set, an authorized Get Secret is answered with this body as it is
-	okStatus int    // when set, a secret found is answered with this status rather than 200
+	okStatus int    // when set, a secret found, or rawBody, is answered with this status rather than 200
 	onGet    func() // runs inside every authorized Get Secret before it answers, e.g. to hold it open
 }
 
@@ -108,7 +109,7 @@ func (v *fakeVault) Do(req *http.Request) (*http.Response, error) {
 	case failWith != 0:
 		return respond(req, failWith, `{"error":{"code":"Forbidden","message":"Refused in a test."}}`), nil
 	case rawBody != "":
-		return respond(req, http.StatusOK, rawBody), nil
+		return respond(req, cmp.Or(okStatus, http.StatusOK), rawBody), nil
 	case !found:
 		return respond(req, http.StatusNotFound,
 			fmt.Sprintf(`{"error":{"code":"SecretNotFound","message":"A secret with (name/id) %s was not found in this key vault."}}`, name)), nil

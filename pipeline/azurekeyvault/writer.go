@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/answercheck"
+	"github.com/runsecure/hkdfguard-go/internal/errorbody"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -72,6 +72,12 @@ type Options struct {
 // read buffer, and gzip's when the transport decompresses a response). Retries and timeouts are the
 // client options'. The protector is the caller's: the writer never closes it. New makes no call.
 //
+// The client's transport - Options.ClientOptions.Transport, or one configured as azcore's default -
+// is wrapped so that no error response's body is read past 64 KiB: azcore reads an error body
+// whole, and quotes it in its *azcore.ResponseError. azcore sets no overall deadline on a call by
+// default, so give each call a context with one, or set ClientOptions.Retry.TryTimeout. A response
+// must come from the vault asked: its id must be an https URL on vaultURL's host.
+//
 // It fails with ErrInvalidArgument when vaultURL isn't an https URL, credential is nil, or
 // options.ClientOptions log response bodies; with the SDK's error when it refuses the client
 // options; and, matching pipeline.ErrInvalidArgument too, when pipeline.New refuses the protector or
@@ -80,8 +86,9 @@ type Options struct {
 // file name in any case.
 func New(vaultURL string, credential azcore.TokenCredential, protector hkdfguard.PipelineDataProtector, secretNames []string,
 	options Options) (*pipeline.Writer, error) {
-	if u, err := url.Parse(vaultURL); err != nil || u.Scheme != "https" || u.Host == "" {
-		return nil, fmt.Errorf("%w: the vault URL '%s' isn't one: https://{vault}.vault.azure.net/", ErrInvalidArgument, vaultURL)
+	vaultHost, reason := answercheck.KeyVaultHost(vaultURL)
+	if reason != "" {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidArgument, reason)
 	}
 	if credential == nil {
 		return nil, fmt.Errorf("%w: a credential is required (an azcore.TokenCredential, from azidentity for example)", ErrInvalidArgument)
@@ -98,11 +105,18 @@ func New(vaultURL string, credential azcore.TokenCredential, protector hkdfguard
 	// Last of the per-retry policies: closest to the transport, so every policy the caller added
 	// sees the empty object.
 	clientOptions.PerRetryPolicies = append(slices.Clip(clientOptions.PerRetryPolicies), capturePolicy{})
+	// Under the transport - the caller's, or one configured as azcore's default - every error
+	// body is cut at errorbody.MaxBytes: azcore reads it whole, below any policy, and quotes it.
+	var transport errorbody.Doer = clientOptions.Transport
+	if clientOptions.Transport == nil {
+		transport = errorbody.AzureDefaultClient()
+	}
+	clientOptions.Transport = errorbody.Transport{Next: transport}
 	client, err := azsecrets.NewClient(vaultURL, credential, &clientOptions)
 	if err != nil {
 		return nil, err
 	}
-	writer, err := pipeline.New(protector, secretNames, secretStore{client: client}, pipeline.Options{})
+	writer, err := pipeline.New(protector, secretNames, secretStore{client: client, vaultHost: vaultHost}, pipeline.Options{})
 	if err != nil {
 		return nil, &argumentError{err: err}
 	}
@@ -127,6 +141,10 @@ func IsValidSecretName(name string) bool {
 // secretStore reads one secret by name from one vault, for a pipeline.Writer.
 type secretStore struct {
 	client *azsecrets.Client
+
+	// vaultHost is the vault's host, as answercheck.KeyVaultHost gives it: every answer's id must
+	// be on it.
+	vaultHost string
 }
 
 func (secretStore) IsValidName(name string) bool { return IsValidSecretName(name) }
@@ -150,7 +168,7 @@ func (s secretStore) ReadSecret(ctx context.Context, name string, secret *pipeli
 		return err
 	}
 	// The values are protected already; dropping them keeps them from being written under name.
-	if reason := answercheck.KeyVault(name, c.answered); reason != "" {
+	if reason := answercheck.KeyVault(s.vaultHost, name, c.answered); reason != "" {
 		secret.Reset()
 		return fmt.Errorf("%w: %s", ErrInvalidResponse, reason)
 	}

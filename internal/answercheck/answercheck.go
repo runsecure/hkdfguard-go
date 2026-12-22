@@ -8,50 +8,89 @@ package answercheck
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 
 	"github.com/runsecure/hkdfguard-go/internal/secretjson"
 )
 
+// The reasons never quote what the response answered with - another secret's name, or a Key Vault
+// id or resource name holding one - only the name asked for, which the callers' logged errors
+// redact. A misrouted answer names a secret this lookup was never about.
+
 // SecretsManager returns why a GetSecretValue response for the secret name is refused: its Name,
 // answered (nil when it has none), isn't name exactly. Secrets Manager's names are case-sensitive,
 // and these modules ask by name, never by ARN.
 func SecretsManager(name string, answered *string) string {
-	if answered == nil || *answered != name {
-		return fmt.Sprintf("Secrets Manager answered a request for secret '%s' with '%s'.", name, deref(answered))
+	switch {
+	case answered == nil || *answered == "":
+		return fmt.Sprintf("Secrets Manager answered a request for secret '%s' with no secret name.", name)
+	case *answered != name:
+		return fmt.Sprintf("Secrets Manager answered a request for secret '%s' with another secret.", name)
 	}
 	return ""
 }
 
-// KeyVault returns why a Get Secret response for the secret name is refused: its id (nil when it
-// has none) isn't a secret's, https://{vault}/secrets/{name}[/{version}], or names another secret.
-// Key Vault's names ignore case, so the answer may differ from name in ASCII case only.
-func KeyVault(name string, id *string) string {
-	answered, ok := KeyVaultSecretName(deref(id))
-	if !ok || !asciiEqualFold(answered, name) {
-		shown := answered
-		if !ok {
-			shown = deref(id)
+// KeyVaultHost is the host of the vault at vaultURL as KeyVault compares it - lowercased, without
+// the https default port - and reason is why vaultURL isn't an https URL with a host ("" when it
+// is). The reason names the URL by scheme, host and path alone, never its user information, query
+// or fragment, and doesn't quote one that can't be parsed.
+func KeyVaultHost(vaultURL string) (host, reason string) {
+	u, err := url.Parse(vaultURL)
+	if err != nil {
+		return "", "the vault URL isn't one (it isn't quoted here, since it may hold credentials): https://{vault}.vault.azure.net/"
+	}
+	if u.Scheme != "https" || u.Host == "" {
+		return "", fmt.Sprintf("the vault URL '%s' isn't one: https://{vault}.vault.azure.net/",
+			(&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String())
+	}
+	return canonicalHost(u), ""
+}
+
+// canonicalHost is u's host lowercased, with the https default port dropped.
+func canonicalHost(u *url.URL) string {
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if port == "" || port == "443" {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
 		}
-		return fmt.Sprintf("Key Vault answered a request for secret '%s' with '%s'.", name, shown)
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// KeyVault returns why a Get Secret response for the secret name, asked of the vault whose host is
+// vaultHost (from KeyVaultHost), is refused: its id (nil when it has none) isn't a secret's,
+// https://{vault}/secrets/{name}[/{version}], is another vault's or isn't https, or names another
+// secret. Key Vault's names and hosts ignore case, so the answer may differ from name in ASCII case
+// only.
+func KeyVault(vaultHost, name string, id *string) string {
+	u, answered, ok := keyVaultSecretID(deref(id))
+	switch {
+	case !ok:
+		return fmt.Sprintf("Key Vault answered a request for secret '%s' with an id that isn't a secret's.", name)
+	case u.Scheme != "https" || canonicalHost(u) != vaultHost:
+		return fmt.Sprintf("Key Vault answered a request for secret '%s' with an id from another vault, or not https.", name)
+	case !asciiEqualFold(answered, name):
+		return fmt.Sprintf("Key Vault answered a request for secret '%s' with another secret.", name)
 	}
 	return ""
 }
 
-// KeyVaultSecretName is the secret's name in a Get Secret id, https://{vault}/secrets/{name} or
-// https://{vault}/secrets/{name}/{version}; ok is false for anything else - a key's or a
-// certificate's id included.
-func KeyVaultSecretName(id string) (string, bool) {
+// keyVaultSecretID parses a Get Secret id, https://{vault}/secrets/{name} or
+// https://{vault}/secrets/{name}/{version}, into the URL and the secret's name; ok is false for
+// anything else - a key's or a certificate's id included.
+func keyVaultSecretID(id string) (*url.URL, string, bool) {
 	u, err := url.Parse(id)
 	if err != nil || !u.IsAbs() || u.Host == "" {
-		return "", false
+		return nil, "", false
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
 	if len(parts) < 2 || len(parts) > 3 || !asciiEqualFold(parts[0], "secrets") || parts[1] == "" {
-		return "", false
+		return nil, "", false
 	}
-	return parts[1], true
+	return u, parts[1], true
 }
 
 // TopLevelString is the string value of property in body's top-level object - Secrets Manager's
@@ -74,8 +113,10 @@ func TopLevelString(body []byte, property string) *string {
 		}
 		raw := secretjson.StringContent(body, m.Start, m.End)
 		buffer := make([]byte, len(raw))
-		text := string(buffer[:secretjson.Unescape(buffer, raw)])
-		value = &text
+		if n, ok := secretjson.UnescapeValue(buffer, raw); ok {
+			text := string(buffer[:n])
+			value = &text
+		}
 		return true
 	})
 	if count != 1 {

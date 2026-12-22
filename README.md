@@ -376,8 +376,11 @@ ctx, span := diagnostics.Cache.Start(ctx, diagnostics.SpanCacheAdd)
 defer span.End()
 
 if err := doWork(ctx); err != nil {
-	diagnostics.RecordError(span, err)
-	diagnostics.OperationFailed(ctx, logger, diagnostics.SpanCacheAdd, err)
+	// Never the raw error: it may quote the secret's name. LoggedError removes it, in every
+	// spelling, unless sensitive logging is on.
+	logged := diagnostics.Cache.LoggedError(err, name)
+	diagnostics.RecordError(span, logged)
+	diagnostics.OperationFailed(ctx, logger, diagnostics.SpanCacheAdd, logged)
 	diagnostics.CacheOperations().Add(ctx, 1, metric.WithAttributes(
 		diagnostics.AttrOperationName.String(diagnostics.SpanCacheAdd),
 		diagnostics.AttrResult.String(diagnostics.ResultError)))

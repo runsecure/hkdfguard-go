@@ -220,6 +220,18 @@ func hasEscape(raw []byte) bool {
 // string is never longer than it is escaped. A \u escape naming a lone surrogate becomes U+FFFD, as
 // encoding/json decodes it. Nothing else is written or allocated.
 func Unescape(dst, raw []byte) int {
+	n, _ := unescape(dst, raw)
+	return n
+}
+
+// UnescapeValue is Unescape for a secret's value, or anything else that must come through exactly:
+// ok is false when raw holds a \u escape naming a lone surrogate, which has no UTF-8 form - Unescape
+// and encoding/json would silently make it U+FFFD, a different value. dst may then hold part of the
+// value, for the caller to zero.
+func UnescapeValue(dst, raw []byte) (n int, ok bool) { return unescape(dst, raw) }
+
+func unescape(dst, raw []byte) (int, bool) {
+	ok := true
 	n := 0
 	for i := 0; i < len(raw); {
 		c := raw[i]
@@ -255,6 +267,7 @@ func Unescape(dst, raw []byte) int {
 					i += 6
 				} else {
 					r = utf8.RuneError
+					ok = false
 				}
 			}
 			n += utf8.EncodeRune(dst[n:], r)
@@ -263,7 +276,7 @@ func Unescape(dst, raw []byte) int {
 		n++
 		i += 2
 	}
-	return n
+	return n, ok
 }
 
 func hex4(b []byte) rune {

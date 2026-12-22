@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"slices"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -16,6 +15,7 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/internal/answercheck"
+	"github.com/runsecure/hkdfguard-go/internal/errorbody"
 )
 
 // MaxSecretNameLength is the longest name Key Vault accepts for a secret.
@@ -77,12 +77,19 @@ type Options struct {
 // encrypted. What can't be zeroed is below the pipeline: the HTTP stack's own buffers (TLS
 // decryption, the connection's read buffer, and gzip's when the transport decompresses a response).
 //
+// The client's transport - Options.ClientOptions.Transport, or one configured as azcore's default -
+// is wrapped so that no error response's body is read past 64 KiB: azcore reads an error body
+// whole, and quotes it in its *azcore.ResponseError. azcore sets no overall deadline on a call by
+// default, so give each call a context with one, or set ClientOptions.Retry.TryTimeout. A response
+// must come from the vault asked: its id must be an https URL on vaultURL's host.
+//
 // It fails with ErrInvalidArgument when vaultURL isn't an https URL, credential or ring is nil, or
 // options.ClientOptions log response bodies; or with the SDK's error when it refuses the client
 // options.
 func New(vaultURL string, credential azcore.TokenCredential, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
-	if u, err := url.Parse(vaultURL); err != nil || u.Scheme != "https" || u.Host == "" {
-		return nil, fmt.Errorf("%w: the vault URL '%s' isn't one: https://{vault}.vault.azure.net/", ErrInvalidArgument, vaultURL)
+	vaultHost, reason := answercheck.KeyVaultHost(vaultURL)
+	if reason != "" {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidArgument, reason)
 	}
 	if credential == nil {
 		return nil, fmt.Errorf("%w: a credential is required (an azcore.TokenCredential, from azidentity for example)", ErrInvalidArgument)
@@ -102,11 +109,18 @@ func New(vaultURL string, credential azcore.TokenCredential, ring hkdfguard.KeyR
 	// Last of the per-retry policies: closest to the transport, so every policy the caller added
 	// sees the body with the value blanked.
 	clientOptions.PerRetryPolicies = append(slices.Clip(clientOptions.PerRetryPolicies), capturePolicy{})
+	// Under the transport - the caller's, or one configured as azcore's default - every error
+	// body is cut at errorbody.MaxBytes: azcore reads it whole, below any policy, and quotes it.
+	var transport errorbody.Doer = clientOptions.Transport
+	if clientOptions.Transport == nil {
+		transport = errorbody.AzureDefaultClient()
+	}
+	clientOptions.Transport = errorbody.Transport{Next: transport}
 	client, err := azsecrets.NewClient(vaultURL, credential, &clientOptions)
 	if err != nil {
 		return nil, err
 	}
-	return cache.NewRemote(ring, secretStore{client: client}, cache.RemoteOptions{
+	return cache.NewRemote(ring, secretStore{client: client, vaultHost: vaultHost}, cache.RemoteOptions{
 		Matching: cache.IgnoreASCIICase,
 		Logger:   options.Logger,
 	})
@@ -130,6 +144,10 @@ func IsValidSecretName(name string) bool {
 // secretStore reads one secret by name from one vault, for a cache.RemoteCache.
 type secretStore struct {
 	client *azsecrets.Client
+
+	// vaultHost is the vault's host, as answercheck.KeyVaultHost gives it: every answer's id must
+	// be on it.
+	vaultHost string
 }
 
 func (secretStore) IsValidName(name string) bool { return IsValidSecretName(name) }
@@ -150,7 +168,7 @@ func (s secretStore) Fetch(ctx context.Context, name string, sink *cache.SecretS
 	}
 	// The value is already in the sink; failing here discards it, since a fetch's values are kept
 	// only once it returns.
-	if reason := answercheck.KeyVault(name, (*string)(response.ID)); reason != "" {
+	if reason := answercheck.KeyVault(s.vaultHost, name, (*string)(response.ID)); reason != "" {
 		return fmt.Errorf("%w: %s", ErrInvalidResponse, reason)
 	}
 	return nil

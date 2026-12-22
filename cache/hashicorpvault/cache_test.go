@@ -287,6 +287,13 @@ func TestAnyOtherAnswer_IsAnError_WithVaultsStatusAndErrors(t *testing.T) {
 		{http.StatusNotFound, `{"errors":["no handler for route \"nope/data/item\". route entry not found."]}`, "no handler for route", []string{`no handler for route "nope/data/item". route entry not found.`}},
 		{http.StatusNotFound, "<html>Not Found</html>", "404 Not Found", nil},
 		{http.StatusNotFound, "", "404 Not Found", nil},
+		// JSON 404s that aren't Vault's answer for a missing secret: a gateway's, another service's.
+		{http.StatusNotFound, `{}`, "404 Not Found", nil},
+		{http.StatusNotFound, `null`, "404 Not Found", nil},
+		{http.StatusNotFound, `{"message":"no route matched","code":404}`, "404 Not Found", nil},
+		{http.StatusNotFound, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`, "404 Not Found", nil},
+		{http.StatusNotFound, `{"ERRORS":[]}`, "404 Not Found", nil},
+		{http.StatusNotFound, `{"data":{"data":null}}`, "404 Not Found", nil},
 		{http.StatusForbidden, `{"errors":["permission denied"]}`, "403 Forbidden: permission denied", []string{"permission denied"}},
 		{http.StatusServiceUnavailable, `{"errors":["Vault is sealed"]}`, "Vault is sealed", []string{"Vault is sealed"}},
 		{http.StatusInternalServerError, `["internal"]`, "500 Internal Server Error", nil},

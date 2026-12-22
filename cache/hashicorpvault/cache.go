@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -97,7 +98,12 @@ type secretStore struct {
 // The secret never becomes a string: the raw response's body is read off the network into a buffer
 // of the cache's own, and each value is unescaped into another and encrypted from there
 // (cache.CaptureJSONKeys); every buffer that held it is zeroed. Error answers, which hold no secret,
-// are parsed by the client. What can't be zeroed is below the client: Go's HTTP stack's own buffers
+// are parsed by the client, which reads an error's body whole: nothing here can bound its size
+// without changing the client, so use a Vault reached over a path you trust, and bound how long a
+// lookup takes with api.Config.Timeout (VAULT_CLIENT_TIMEOUT) or the lookup's context. A 404 means
+// the secret is missing only when its body is Vault's own answer for that - an empty error list, or
+// a deleted KV version 2 secret's metadata; any other 404, a gateway's or another service's, fails
+// the lookup. What can't be zeroed is below the client: Go's HTTP stack's own buffers
 // (TLS decryption, socket reads), and the token, which the client holds as a Go string.
 //
 // New refuses, with ErrInvalidArgument, a nil client or ring; a client whose address isn't https,
@@ -171,8 +177,11 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 
 		// Nothing at the path: Vault answers 404 with an empty error list - or, for a KV version 2
 		// secret whose latest version is deleted or destroyed, with its metadata and none. A 404
-		// naming an error (no such mount) or that isn't Vault's JSON (a proxy's page) is a failure.
-		if refused.StatusCode == http.StatusNotFound && !refused.RawError && len(refused.Errors) == 0 {
+		// naming an error (no such mount), or whose body isn't in either of Vault's shapes (a proxy's
+		// page, a gateway's or another service's JSON), is a failure. The client leaves the body it
+		// read for the error in response.Body.
+		if refused.StatusCode == http.StatusNotFound && !refused.RawError && len(refused.Errors) == 0 &&
+			isMissingSecret(response) {
 			return nil
 		}
 		var listed []string
@@ -194,6 +203,20 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 	}
 	return nil
 }
+
+// isMissingSecret reports whether a 404 response's body is Vault's answer for nothing at the path
+// (see vaultcheck.IsMissingSecretBody).
+func isMissingSecret(response *api.Response) bool {
+	if response == nil || response.Body == nil {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxNotFoundBody))
+	return err == nil && vaultcheck.IsMissingSecretBody(body)
+}
+
+// maxNotFoundBody is the most of a 404 body read to tell whether it is Vault's: a deleted KV
+// version 2 secret's metadata, with its custom metadata, fits well within it.
+const maxNotFoundBody = 64 * 1024
 
 func vaultError(path string, status int, listed []string, cause error) *Error {
 	detail := ""

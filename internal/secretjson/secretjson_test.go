@@ -21,6 +21,22 @@ func TestUnescape_MatchesEncodingJSON(t *testing.T) {
 	}
 }
 
+func TestUnescapeValue_RefusesALoneSurrogate_AndAcceptsAPair(t *testing.T) {
+	for s, want := range map[string]bool{
+		`plain`: true, `\ud83d\ude00`: true, `😀`: true, `\u00e9`: true,
+		`\ud800`: false, `\ud800x`: false, `\udc00`: false, `\ud800A`: false, `😀\ud83d`: false, `\ud83d\u0041`: false, `\ude00\ud83d`: false,
+	} {
+		dst := make([]byte, len(s))
+		n, ok := UnescapeValue(dst, []byte(s))
+		if ok != want {
+			t.Errorf("%s: ok = %v; want %v", s, ok, want)
+		}
+		if n != Unescape(make([]byte, len(s)), []byte(s)) {
+			t.Errorf("%s: wrote %d bytes, unlike Unescape", s, n)
+		}
+	}
+}
+
 func TestMembers_WalksEveryKindOfValue(t *testing.T) {
 	data := []byte(` { "s" : "a\"}" , "n":-1.5e3,"t":true,"f":false,"z":null,"o":{"x":[1,{"y":"]"}]},"a":[ ],"e":{}} `)
 	if !IsObject(data) {

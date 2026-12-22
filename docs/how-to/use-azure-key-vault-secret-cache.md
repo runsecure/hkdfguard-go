@@ -90,7 +90,11 @@ too, if it isn't cached yet. `New` makes no call: the first lookup does.
   Key Vault client: retries, an HTTP transport with timeouts, the API version. `New` copies it and
   adds its own policy to the copy only, so the value you pass, and any other client built from it,
   is unchanged. Every lookup takes a `context.Context`, whose cancellation and deadline the SDK
-  honours.
+  honours. The SDK sets no overall deadline of its own, so give each lookup a context with one, or
+  set `ClientOptions.Retry.TryTimeout`. Whichever transport is used, the cache reads at most 64 KiB
+  of an error response's body.
+- **Answers from another vault are refused.** A response's `id` must be an https URL on the vault
+  URL's host, and name the secret asked for; anything else fails with `ErrInvalidResponse`.
 - **Logging.** With `Options.Logger` set, a failed fetch is logged at error level and, while
   `diagnostics.Cache` has sensitive logging enabled, each fetched secret's name (never its value) at
   debug level.

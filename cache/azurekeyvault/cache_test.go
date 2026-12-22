@@ -3,6 +3,7 @@ package azurekeyvault
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
+	"github.com/runsecure/hkdfguard-go/internal/errorbody"
 )
 
 // A real azsecrets client, with the cache's own pipeline policy, against a fake Key Vault transport.
@@ -442,6 +444,16 @@ func TestTheDefaultOptions_MakeNoCallUntilASecretIsRequested(t *testing.T) {
 	requireMissing(t, c, "not:a:secret")
 }
 
+// A refused vault URL is named by scheme, host and path alone: it may carry credentials.
+func TestNew_ARefusedVaultURL_IsNeverQuotedWhole(t *testing.T) {
+	for _, vaultURL := range []string{"http://user:hunter2@myvault.vault.azure.net/?sig=hunter2#hunter2", "https://user:hunter2@[::1/"} {
+		_, err := New(vaultURL, fakeCredential{}, newRing(t), Options{})
+		if !errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("got %v", err)
+		}
+	}
+}
+
 func TestNew_RefusesMissingOrInvalidArguments(t *testing.T) {
 	ring := newRing(t)
 	for name, call := range map[string]func() error{
@@ -474,7 +486,9 @@ func TestAnEndedContext_IsReturned(t *testing.T) {
 // A response for another secret is refused, and nothing from it is cached: the next lookup fetches
 // again. Key Vault's names ignore case, so one differing in case only is the same secret.
 func TestAResponseForAnotherSecret_IsRefused_AndNothingIsCached(t *testing.T) {
-	for _, id := range []string{vaultURL + "secrets/other/1", vaultURL + "keys/item/1", "x", ""} {
+	for _, id := range []string{vaultURL + "secrets/other/1", vaultURL + "keys/item/1", "x", "",
+		// The same secret name, in another vault or not over https.
+		"https://attacker-vault.vault.azure.net/secrets/item/1", "http://hkdfguard-test.vault.azure.net/secrets/item/1"} {
 		t.Run(id, func(t *testing.T) {
 			c, vault := newCache(t, fakeCredential{}, nil)
 			vault.rawBody = `{"value":"s3cret","id":"` + id + `"}`
@@ -498,5 +512,18 @@ func TestAResponseForAnotherSecret_IsRefused_AndNothingIsCached(t *testing.T) {
 	result := make([]byte, 16)
 	if n, err := c.Decrypt(t.Context(), "item", result); err != nil || string(result[:n]) != "right" {
 		t.Fatalf("another case: %q, %v", result[:n], err)
+	}
+}
+
+// azcore reads an error response's body whole and quotes it; under the client's transport it is cut
+// at errorbody.MaxBytes.
+func TestAnErrorResponsesBody_IsReadOnlyUpToItsLimit(t *testing.T) {
+	c, vault := newCache(t, fakeCredential{}, nil)
+	vault.okStatus = http.StatusInternalServerError
+	vault.rawBody = `{"error":{"code":"Huge","message":"` + strings.Repeat("x", 4*errorbody.MaxBytes) + `"}}`
+
+	_, err := c.Decrypt(t.Context(), "item", make([]byte, 16))
+	if err == nil || len(err.Error()) > errorbody.MaxBytes+4096 {
+		t.Fatalf("got an error of %d bytes", len(fmt.Sprint(err)))
 	}
 }

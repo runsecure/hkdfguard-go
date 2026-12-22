@@ -7,6 +7,7 @@ package vaultcheck
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -299,4 +300,30 @@ func IsValidPath(path string) bool {
 		}
 	}
 	return true
+}
+
+// IsMissingSecretBody reports whether body, the body of a 404 answer, is Vault's own answer for
+// "nothing at this path": a JSON object with an "errors" array that is empty, or - for a KV version
+// 2 secret whose latest version is deleted or destroyed - one with no errors whose "data" object
+// holds a "metadata" object. Anything else, such as {}, null, or a gateway's or another service's
+// JSON, is not: a 404 from something other than Vault's KV engine must fail the lookup, not report
+// the secret missing and let a later source answer. Member names are matched exactly.
+func IsMissingSecretBody(body []byte) bool {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil || top == nil {
+		return false
+	}
+	if raw, ok := top["errors"]; ok {
+		var errs []json.RawMessage
+		if json.Unmarshal(raw, &errs) != nil || errs == nil || len(errs) != 0 {
+			return false
+		}
+		return true
+	}
+	var data map[string]json.RawMessage
+	if json.Unmarshal(top["data"], &data) != nil || data == nil {
+		return false
+	}
+	var metadata map[string]json.RawMessage
+	return json.Unmarshal(data["metadata"], &metadata) == nil && metadata != nil
 }

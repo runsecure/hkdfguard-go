@@ -214,6 +214,12 @@ What can't be zeroed:
 - **A secret that's missing, or a key it doesn't hold, is read again on every lookup.** Neither is
   remembered, so a secret created later is found.
 - **Only KV.** Dynamic secrets (database credentials, leases) aren't read.
+- **An error response's body is read whole by the Vault client.** The cache can't cap it without
+  changing your client, so reach Vault over a path you trust and bound each lookup with
+  `api.Config.Timeout` or the lookup's context.
+- **Only Vault's own 404 means "missing".** A 404 whose body isn't Vault's answer for an empty path
+  (`{"errors":[]}`, or a deleted KV version 2 secret's metadata) - a gateway's, or another
+  service's - fails the lookup instead, so a later source in a `cache.Collection` doesn't answer.
 
 ## If something goes wrong
 

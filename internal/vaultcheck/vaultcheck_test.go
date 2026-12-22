@@ -166,3 +166,31 @@ type roundTripper struct{}
 func (roundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("unused")
 }
+
+func TestIsMissingSecretBody_AcceptsOnlyVaultsTwoShapes(t *testing.T) {
+	for body, want := range map[string]bool{
+		`{"errors":[]}`: true,
+		`{"request_id":"1","data":{"data":null,"metadata":{"version":2,"destroyed":true}}}`: true,
+		` {"errors": [ ] } `: true,
+
+		``:                                 false,
+		`{}`:                               false,
+		`null`:                             false,
+		`[]`:                               false,
+		`{"errors":null}`:                  false,
+		`{"errors":["permission denied"]}`: false,
+		`{"errors":{}}`:                    false,
+		`{"ERRORS":[]}`:                    false,
+		`{"message":"no route matched"}`:   false,
+		`{"data":null}`:                    false,
+		`{"data":{"data":null}}`:           false,
+		`{"data":{"metadata":null}}`:       false,
+		`{"data":{"metadata":[]}}`:         false,
+		`{"errors":[]} trailing`:           false,
+		`<html>Not Found</html>`:           false,
+	} {
+		if got := IsMissingSecretBody([]byte(body)); got != want {
+			t.Errorf("%q: %v; want %v", body, got, want)
+		}
+	}
+}

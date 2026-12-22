@@ -297,12 +297,23 @@ func (s *store) storeFromSource(ctx context.Context, key, name string) (populate
 	return true, nil
 }
 
+// panicked is the error for a recovered panic in what. The panic's value is quoted only while
+// sensitive logging is on (diagnostics.Cache): a source or store can panic with anything, a secret
+// or a value holding one included, and the error is logged and recorded on spans. Otherwise only its
+// type is named.
+func panicked(what string, r any) error {
+	if diagnostics.Cache.SensitiveLoggingEnabled() {
+		return fmt.Errorf("cache: %s panicked: %v", what, r)
+	}
+	return fmt.Errorf("cache: %s panicked with a %T (its value is quoted only with sensitive logging on)", what, r)
+}
+
 // callSource calls the Source's Fetch, turning a panic into an error so the lookups sharing the
 // fetch are released with it rather than told the name is missing.
 func (s *store) callSource(ctx context.Context, name string) (plaintext []byte, found bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			plaintext, found, err = nil, false, fmt.Errorf("cache: the source's Fetch panicked: %v", r)
+			plaintext, found, err = nil, false, panicked("the source's Fetch", r)
 		}
 	}()
 	return s.source.Fetch(ctx, name)

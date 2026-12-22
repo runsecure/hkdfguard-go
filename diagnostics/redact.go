@@ -1,9 +1,15 @@
 package diagnostics
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // RedactedName replaces a secret's name in a failure that is logged or traced while sensitive
@@ -16,8 +22,9 @@ const RedactedName = "[redacted]"
 // Pass every name the failure could quote: the name looked up, and any secret or member name it
 // involved. nil for a nil err.
 //
-// A name is matched ignoring ASCII case, as written and as URL path- or query-escaped (an SDK's
-// error may quote the request URL), wherever it appears - also inside a longer word, since a
+// A name is matched ignoring ASCII case, as written, as URL path- or query-escaped (an SDK's
+// error may quote the request URL), and as Go's %q and %+q and JSON encoders escape it inside a
+// string (a service's JSON error body may quote it), wherever it appears - also inside a longer word, since a
 // service may quote a name with something of its own attached (AWS Secrets Manager's ARNs end
 // "name-AbCdEf"). So a message can lose more than the name: "db-password" becomes
 // "[redacted]-password" for a secret named "pass". Only a name of one or two bytes is matched as
@@ -81,13 +88,79 @@ func redactName(message, name string) string {
 		return message
 	}
 	wholeToken := len(name) < wholeTokenBelow
-	message = redactToken(message, name, wholeToken)
-	for _, escaped := range []string{url.PathEscape(name), url.QueryEscape(name)} {
-		if escaped != name {
-			message = redactToken(message, escaped, wholeToken)
-		}
+	for _, spelling := range spellings(name) {
+		message = redactToken(message, spelling, wholeToken)
 	}
 	return message
+}
+
+// spellings is name as written, then every other way an error may quote it, longest first: URL
+// path- and query-escaped (a request URL); as Go quotes it, %q and %+q; and as JSON encoders write
+// it inside a string - Go's, with and without HTML escaping, '/' escaped as "\/", and every
+// non-alphanumeric or non-ASCII character as a \uXXXX escape. Each is the text between the quotes.
+func spellings(name string) []string {
+	var forms []string
+	add := func(form string) {
+		if form != "" && !slices.Contains(forms, form) {
+			forms = append(forms, form)
+		}
+	}
+	add(name)
+	add(url.PathEscape(name))
+	add(url.QueryEscape(name))
+	add(unquoted(strconv.Quote(name)))
+	add(unquoted(strconv.QuoteToASCII(name)))
+	for _, html := range []bool{true, false} {
+		var b bytes.Buffer
+		encoder := json.NewEncoder(&b)
+		encoder.SetEscapeHTML(html)
+		if encoder.Encode(name) == nil {
+			form := unquoted(strings.TrimSuffix(b.String(), "\n"))
+			add(form)
+			add(strings.ReplaceAll(form, "/", `\/`))
+		}
+	}
+	for _, all := range []bool{false, true} {
+		form := jsonUnicodeEscaped(name, all)
+		add(form)
+		add(strings.ReplaceAll(form, "/", `\/`))
+	}
+	slices.SortStableFunc(forms[1:], func(a, b string) int { return len(b) - len(a) })
+	return forms
+}
+
+func unquoted(quoted string) string {
+	if len(quoted) >= 2 {
+		return quoted[1 : len(quoted)-1]
+	}
+	return quoted
+}
+
+// jsonUnicodeEscaped is name as a JSON string's content as encoders that keep to ASCII write it
+// (Python's, .NET's): every character outside printable ASCII as \uXXXX (UTF-16, so a pair for one
+// beyond the BMP) but the five with a short escape (\t, \n, ...), and '"' and '\\' escaped. When
+// all is set, every character but an ASCII letter or digit is a \uXXXX escape.
+func jsonUnicodeEscaped(name string, all bool) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r < utf8.RuneSelf && ('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9'):
+			b.WriteRune(r)
+		case !all && r > 0x1f && r < 0x7f && r != '"' && r != '\\':
+			b.WriteRune(r)
+		case !all && (r == '"' || r == '\\'):
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case !all && strings.ContainsRune("\b\f\n\r\t", r):
+			b.WriteByte('\\')
+			b.WriteByte("bfnrt"[strings.IndexRune("\b\f\n\r\t", r)])
+		default:
+			for _, unit := range utf16.Encode([]rune{r}) {
+				fmt.Fprintf(&b, `\u%04x`, unit)
+			}
+		}
+	}
+	return b.String()
 }
 
 // redactToken replaces each occurrence of token in message, ignoring ASCII case, with
