@@ -8,6 +8,7 @@ package native
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 // The native functions are reached through dlsym'd pointers, so cgo needs these trampolines to
 // call them. hkdfguard_encrypt and hkdfguard_decrypt share one shape (char* and uint8_t* are the
@@ -47,6 +48,21 @@ static int hg_call_harden(void* fn, unsigned int flags) {
 	return ((hg_harden_fn)fn)(flags);
 }
 
+// dlopen, and on failure dlerror's message copied into message (NUL-terminated, cut to fit), in one
+// call: dlerror reports the calling thread's last failure, and between two cgo calls the goroutine
+// may move to another thread, or this one may run another dl call.
+static void* hg_dlopen(const char* path, int flags, char* message, size_t message_len) {
+	void* handle = dlopen(path, flags);
+	if (handle == NULL && message_len > 0) {
+		const char* error = dlerror();
+		if (error == NULL)
+			error = "unknown error";
+		strncpy(message, error, message_len - 1);
+		message[message_len - 1] = 0;
+	}
+	return handle;
+}
+
 // The file the dynamic linker mapped the code at addr from, or NULL if it doesn't know the address.
 static const char* hg_image_path(void* addr) {
 	Dl_info info;
@@ -84,9 +100,10 @@ func dlOpen(path string) (unsafe.Pointer, error) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 
-	handle := C.dlopen(cpath, C.RTLD_NOW|C.RTLD_LOCAL)
+	var message [512]C.char
+	handle := C.hg_dlopen(cpath, C.RTLD_NOW|C.RTLD_LOCAL, &message[0], C.size_t(len(message)))
 	if handle == nil {
-		return nil, fmt.Errorf("dlopen('%s') failed: %s", path, dlError())
+		return nil, fmt.Errorf("dlopen('%s') failed: %s", path, C.GoString(&message[0]))
 	}
 	return handle, nil
 }
@@ -98,13 +115,6 @@ func dlSym(handle unsafe.Pointer, name string) unsafe.Pointer {
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
 	return C.dlsym(handle, cname)
-}
-
-func dlError() string {
-	if message := C.dlerror(); message != nil {
-		return C.GoString(message)
-	}
-	return "unknown error"
 }
 
 // dlImagePath is dladdr: the path of the file the dynamic linker mapped address from, or "" if it

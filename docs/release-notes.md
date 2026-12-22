@@ -206,6 +206,20 @@ ring, err := dek.Build(ctx, dek.Config{
   native ephemeral key included - kept encrypting, and its native session was never released nor
   its payload zeroed. Every call that starts after `Close` now fails with `hkdfguard.ErrClosed`;
   calls already in flight finish, and the key is released when the last of them returns.
+- **A native `Decrypt` that fails before the library is called zeroes its result too.** A closed
+  key, an ended context, an impossible value or a result buffer too small now zero `result`, as a
+  native failure already did, so a reused buffer never keeps an earlier plaintext.
+- **macOS: `DYLD_FALLBACK_LIBRARY_PATH` and `DYLD_FALLBACK_FRAMEWORK_PATH` refuse the load**, as
+  `DYLD_INSERT_LIBRARIES` and the other substituting variables already did (`native.ErrUntrusted`).
+  dyld finds a library missing from its install path by name in those directories, and the loader
+  checked only `DYLD_LIBRARY_PATH`.
+- **Protected-secret names ignore ASCII case only.** A name holding anything but ASCII is missing:
+  Unicode case folding made the Kelvin sign (U+212A) match `k` in a configured name.
+- **Windows: native buffers are passed as `SyscallN` requires.** Each buffer's address is now
+  converted inside the call's argument list, so the runtime keeps it valid for the call whatever
+  the caller passes.
+- **A failed `dlopen` reports its own error.** The dynamic linker's message is read in the same C
+  call as the failed load, so it can't be another thread's.
 - **A failed native call leaves nothing in its output.** Whatever the native library wrote into
   the value or result buffer is zeroed when `Encrypt` or `Decrypt` fails - a decrypt whose
   authentication fails, say - instead of relying on the library to have left it clean.

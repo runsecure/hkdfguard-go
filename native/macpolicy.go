@@ -36,7 +36,9 @@ import (
 //  4. What dyld loaded. dlopen of an absolute path first looks for its leaf name in every
 //     DYLD_LIBRARY_PATH directory - and does the same for every library that one loads - so the
 //     loader refuses before dlopen if one holds a macFileName or the leaf name of a library the
-//     verified file names (its load commands, which the signature covers). After dlopen it asks
+//     verified file names (its load commands, which the signature covers). The other variables
+//     that make dyld inject or substitute code (macRefusedDyldVariables), the DYLD_FALLBACK_*
+//     search paths among them, refuse the load if set at all. After dlopen it asks
 //     dyld (dladdr) which path it mapped, and the kernel which file: that must be the file that
 //     was opened before verification, unmodified since, and still the one at the path. Anything
 //     dyld loaded during the call from a DYLD_LIBRARY_PATH directory is refused too. A failure
@@ -185,6 +187,9 @@ func macIsPresent(path string, probe func(string) int, kind string) (bool, error
 // production host.
 var macRefusedDyldVariables = []string{
 	"DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX",
+	// dyld looks a library up by its leaf name in these when it isn't at its install path, and
+	// macVerifyNewImages checks only DYLD_LIBRARY_PATH directories.
+	"DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH",
 }
 
 // macRefuseShadowing refuses, before anything is loaded, if one of macRefusedDyldVariables is set,

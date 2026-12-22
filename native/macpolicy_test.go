@@ -444,7 +444,8 @@ func dyldLibraryPath(searchPath string) func(string) string {
 }
 
 func TestMacRefuseShadowing_Refuses_WhenADyldVariableThatInjectsOrSubstitutesCodeIsSet(t *testing.T) {
-	for _, variable := range []string{"DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX"} {
+	for _, variable := range []string{"DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX",
+		"DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH"} {
 		err := macRefuseShadowing(func(name string) string {
 			if name == variable {
 				return "/tmp/inject.dylib"

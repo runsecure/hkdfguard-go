@@ -111,11 +111,18 @@ func noSecretsMessage(isLinux bool) string {
 	return "protected-secret files are Linux only. On macOS, load the certificate from the keychain; on Windows, from the certificate store. Neither needs a password"
 }
 
-// lookup is the protected secret name names, ignoring ASCII case.
+// lookup is the protected secret name names, ignoring ASCII case only. A name with anything but
+// ASCII in it is none: strings.ToLower and strings.EqualFold fold Unicode, under which the Kelvin
+// sign (U+212A) is a 'k'.
 func (s *SecretSource) lookup(name string) (protectedSecret, bool) {
+	for i := 0; i < len(name); i++ {
+		if name[i] >= utf8.RuneSelf {
+			return protectedSecret{}, false
+		}
+	}
 	secret, ok := s.files[strings.ToLower(name)]
 	if ok && !strings.EqualFold(secret.name, name) {
-		return protectedSecret{}, false // strings.ToLower folds non-ASCII too; names are ASCII
+		return protectedSecret{}, false
 	}
 	return secret, ok
 }

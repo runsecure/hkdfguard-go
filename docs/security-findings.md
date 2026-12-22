@@ -47,7 +47,7 @@ Each batch is about one pull request. The batch is noted against each finding in
 
 | Batch | Findings | Change |
 | --- | --- | --- |
-| A, native | L18, L14, L17, I2, I4, I5 | Wipe `result` on every failure path; inline the `SyscallN` pointer conversions; refuse the `DYLD_FALLBACK_*` variables; ASCII-only folding for secret names; document post-`dlopen` checks on Linux; call `dlopen` and `dlerror` in one helper. |
+| A, native | L18, L14, L17, I2, I4, I5 | Wipe `result` on every failure path; inline the `SyscallN` pointer conversions; refuse the `DYLD_FALLBACK_*` variables; ASCII-only folding for secret names; document post-`dlopen` checks on Linux; call `dlopen` and `dlerror` in one helper. **Done.** |
 | B, remote stores and logging | L1, L3, L4, L8, I6, I7, I8, I10, I20 | A Vault 404 is missing only with Vault's body shape; the Key Vault check compares host and scheme; the answered name is logged only with sensitive logging on; redaction covers JSON-escaped and quoted names; refuse duplicated path steps and lone surrogates; cap error bodies; redact the Azure URL; log only a panic's type. |
 | C, certificate | L19, L20, L21, I21, I22, I23 | A zero-byte password is not found; cap private-key DER at 16 KiB before parsing; charge the iteration budget per PRF chain; ASCII-only DN folding; wipe the stray key copies; validate the hash before the salt length. |
 | D, other small fixes | L2, I11, I13, I14, I15, I16, I18 | An added cache entry never falls back to the source; clamp a replaced file's mode; canonical `enc::v<n>::` versions; refuse exact duplicate JSON keys; cap and bound the read loops; `EINVAL` on the first ACL entry is an error; refuse trailing separators on a file path. |
@@ -109,17 +109,17 @@ Low:
 - [ ] L11 securefile, Unix: opened descriptor is re-checked only for type (batch E)
 - [ ] L12 securefile, Linux: unlisted filesystem types are treated as local (batch K)
 - [ ] L13 securefile, macOS: generic-right ACL entries are not seen (batch E)
-- [ ] L14 Native, Windows: buffer addresses computed outside `SyscallN` (batch A)
+- [x] L14 Native, Windows: buffer addresses computed outside `SyscallN` (batch A)
 - [ ] L15 Linux provisioning script follows symlinks as root (batch J)
 - [ ] L16 Windows provisioning script: junction race in recursive delete (batch J)
-- [ ] L17 Native, macOS: `DYLD_FALLBACK_*` variables not refused (batch A)
-- [ ] L18 Native `Decrypt` does not zero `result` on early failures (batch A)
+- [x] L17 Native, macOS: `DYLD_FALLBACK_*` variables not refused (batch A)
+- [x] L18 Native `Decrypt` does not zero `result` on early failures (batch A)
 - [ ] L19 Certificate: zero-byte password secret is used as the empty password (batch C)
 - [ ] L20 Certificate: oversized RSA key burns minutes of CPU (batch C)
 - [ ] L21 Certificate: iteration budget counts iterations, not PRF work (batch C)
 - [ ] L22 Certificate, Windows: PKCS#1 v1.5 session-key decryption is not constant-time (batch K)
 
-Informational: I1 to I24, listed at the end; their batches are in the remediation plan.
+Informational: I1 to I24, listed at the end; their batches are in the remediation plan. Done: I2, I4, I5 (batch A).
 
 ---
 

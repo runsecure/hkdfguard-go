@@ -58,6 +58,21 @@ func TestSecretSource_AnUnknownName_IsMissing(t *testing.T) {
 	}
 }
 
+// Names fold ASCII case only: under Unicode folding the Kelvin sign (U+212A) is a 'k', so
+// "tls-\u212aey" would otherwise find tls-key.
+func TestSecretSource_ANameWithNonASCII_IsMissing_EvenWhenUnicodeFoldsItOntoAKnownName(t *testing.T) {
+	source := secretSourceOver(t, secretsLibrary(), map[string]string{"tls-key": secretPath})
+
+	for _, name := range []string{"tls-\u212aey", "TLS-\u212aEY"} {
+		if _, ok, err := source.MaxDecryptedLength(context.Background(), name); ok || err != nil {
+			t.Errorf("%q: MaxDecryptedLength = %v, %v", name, ok, err)
+		}
+		if n, err := source.Decrypt(context.Background(), name, make([]byte, 256)); n != 0 || err != nil {
+			t.Errorf("%q: Decrypt = %d, %v", name, n, err)
+		}
+	}
+}
+
 func TestSecretSource_BindsTheServiceAndName(t *testing.T) {
 	library := secretsLibrary()
 	// The file holds tls-pfx-password's payload, configured under another name: it doesn't unwrap.

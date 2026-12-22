@@ -42,6 +42,13 @@ import (
 // the package is installed, so path integrity is what the loader enforces. The version in rule 6
 // is therefore the package's, on root's word - the same word the file's location rests on.
 //
+// What rule 5 can't do. dlopen runs the library's and its dependencies' initializers (ELF
+// constructors, DT_INIT and DT_INIT_ARRAY) before it returns, so the checks after it find a
+// substitution only once the substituted code has run; unloading it then doesn't undo what it did.
+// Rules 1-4 and 6 are what keep foreign code from running: they hold before dlopen, on files only
+// root can change. Rule 5 catches what got past them - an object bound some other way - not code
+// already running as root, who needs no race to control this process.
+//
 // Out of reach here: the tpm2-tss TCTI module is loaded later, by name (the environment check
 // covers it), and Go-level injection (a replaced binary, a debugger) is the host's to prevent.
 

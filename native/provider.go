@@ -145,7 +145,7 @@ func (p *Provider) Encrypt(ctx context.Context, plaintext, aad, value []byte) (i
 
 // Decrypt decrypts value (the value form, as ASCII bytes) bound to aad into result and returns the
 // number of bytes written; result must hold MaxPlaintextLength(len(value)) bytes. value is never
-// modified, and result is zeroed on failure.
+// modified, and result is zeroed on every failure, including the ones that never reach the library.
 //
 // It fails with an error wrapping hkdfguard.ErrClosed once the provider is closed; ErrInvalidValue
 // for a value of an impossible length; ErrBufferTooSmall for a result too small; and an *Error for a
@@ -153,18 +153,22 @@ func (p *Provider) Encrypt(ctx context.Context, plaintext, aad, value []byte) (i
 // encrypted under another algorithm or DEK, and the rest (see Error).
 func (p *Provider) Decrypt(ctx context.Context, value, aad, result []byte) (int, error) {
 	if !p.enter() {
+		hkdfguard.Wipe(result)
 		return 0, fmt.Errorf("%w: %s", hkdfguard.ErrClosed, p.identity)
 	}
 	defer p.exit()
 	if err := ctx.Err(); err != nil {
+		hkdfguard.Wipe(result)
 		return 0, err
 	}
 
 	if len(value)%4 != 0 || len(value) < hkdfguard.AeadMinValueLength {
+		hkdfguard.Wipe(result)
 		return 0, fmt.Errorf("%w: a value is a multiple of 4 characters, and at least %d; got %d", ErrInvalidValue, hkdfguard.AeadMinValueLength, len(value))
 	}
 	maximum := p.MaxPlaintextLength(len(value))
 	if len(result) < maximum {
+		hkdfguard.Wipe(result)
 		return 0, fmt.Errorf("%w: a %d-character value needs a result buffer of %d bytes, got %d", ErrBufferTooSmall, len(value), maximum, len(result))
 	}
 

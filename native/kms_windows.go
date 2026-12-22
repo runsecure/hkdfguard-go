@@ -437,13 +437,16 @@ type winLibrary struct {
 
 func (l *winLibrary) capabilities() Capabilities { return l.caps }
 
-// winBytes is a pointer to b's first byte, or 0 for an empty slice: the header takes a NULL pointer
-// with a zero length for an empty input.
-func winBytes(b []byte) uintptr {
+// winBytes is b's first byte, or nil for an empty slice: the header takes a NULL pointer with a
+// zero length for an empty input. It returns a pointer, not a uintptr, so that every call site
+// converts it to a uintptr inside SyscallN's argument list (unsafe.Pointer rule 4). Only there does
+// the compiler hold it as a pointer - kept alive, and updated if the stack moves - until the moment
+// of the call; a uintptr made earlier, in a helper, would be neither.
+func winBytes(b []byte) *byte {
 	if len(b) == 0 {
-		return 0
+		return nil
 	}
-	return uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	return unsafe.SliceData(b)
 }
 
 // winString is text as a NUL-terminated C string; guarded has already refused one holding a NUL.
@@ -469,8 +472,8 @@ func winCallAEAD(proc uintptr, service, path string, algorithm int32, aad, in, o
 	outLen := int32(len(out))
 	status, _, _ := syscall.SyscallN(proc,
 		uintptr(unsafe.Pointer(cservice)), uintptr(unsafe.Pointer(cpath)), uintptr(algorithm),
-		winBytes(aad), uintptr(len(aad)), winBytes(in), uintptr(len(in)),
-		winBytes(out), uintptr(unsafe.Pointer(&outLen)))
+		uintptr(unsafe.Pointer(winBytes(aad))), uintptr(len(aad)), uintptr(unsafe.Pointer(winBytes(in))), uintptr(len(in)),
+		uintptr(unsafe.Pointer(winBytes(out))), uintptr(unsafe.Pointer(&outLen)))
 	runtime.KeepAlive(cservice)
 	runtime.KeepAlive(cpath)
 	runtime.KeepAlive(aad)
@@ -494,9 +497,9 @@ func winCallAEADWrapped(proc uintptr, service string, payload []byte, algorithm 
 	}
 	outLen := int32(len(out))
 	status, _, _ := syscall.SyscallN(proc,
-		uintptr(unsafe.Pointer(cservice)), winBytes(payload), uintptr(len(payload)), uintptr(algorithm),
-		winBytes(aad), uintptr(len(aad)), winBytes(in), uintptr(len(in)),
-		winBytes(out), uintptr(unsafe.Pointer(&outLen)))
+		uintptr(unsafe.Pointer(cservice)), uintptr(unsafe.Pointer(winBytes(payload))), uintptr(len(payload)), uintptr(algorithm),
+		uintptr(unsafe.Pointer(winBytes(aad))), uintptr(len(aad)), uintptr(unsafe.Pointer(winBytes(in))), uintptr(len(in)),
+		uintptr(unsafe.Pointer(winBytes(out))), uintptr(unsafe.Pointer(&outLen)))
 	runtime.KeepAlive(cservice)
 	runtime.KeepAlive(payload)
 	runtime.KeepAlive(aad)
@@ -520,7 +523,7 @@ func winCallStringOut(proc uintptr, text string, out []byte) (int32, int32) {
 	}
 	outLen := int32(len(out))
 	status, _, _ := syscall.SyscallN(proc,
-		uintptr(unsafe.Pointer(ctext)), winBytes(out), uintptr(unsafe.Pointer(&outLen)))
+		uintptr(unsafe.Pointer(ctext)), uintptr(unsafe.Pointer(winBytes(out))), uintptr(unsafe.Pointer(&outLen)))
 	runtime.KeepAlive(ctext)
 	runtime.KeepAlive(out)
 	return int32(status), outLen
@@ -532,7 +535,7 @@ func (l *winLibrary) releaseWrappedKey(service string, payload []byte) int32 {
 		return errInvalidArgument
 	}
 	status, _, _ := syscall.SyscallN(l.releaseProc,
-		uintptr(unsafe.Pointer(cservice)), winBytes(payload), uintptr(len(payload)))
+		uintptr(unsafe.Pointer(cservice)), uintptr(unsafe.Pointer(winBytes(payload))), uintptr(len(payload)))
 	runtime.KeepAlive(cservice)
 	runtime.KeepAlive(payload)
 	return int32(status)
@@ -546,8 +549,8 @@ func (l *winLibrary) unwrapSecret(service, secretName string, wrapped, secret []
 	}
 	outLen := int32(len(secret))
 	status, _, _ := syscall.SyscallN(l.unwrapSecretProc,
-		uintptr(unsafe.Pointer(cservice)), uintptr(unsafe.Pointer(cname)), winBytes(wrapped), uintptr(len(wrapped)),
-		winBytes(secret), uintptr(unsafe.Pointer(&outLen)))
+		uintptr(unsafe.Pointer(cservice)), uintptr(unsafe.Pointer(cname)), uintptr(unsafe.Pointer(winBytes(wrapped))), uintptr(len(wrapped)),
+		uintptr(unsafe.Pointer(winBytes(secret))), uintptr(unsafe.Pointer(&outLen)))
 	runtime.KeepAlive(cservice)
 	runtime.KeepAlive(cname)
 	runtime.KeepAlive(wrapped)

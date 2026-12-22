@@ -215,6 +215,50 @@ func TestProvider_Decrypt_RefusesAnImpossibleValue_OrABufferTooSmall_WithoutANat
 	}
 }
 
+// result is zeroed on a failure that never reaches the library too, not only on a native one: a
+// caller reusing a buffer must not find an earlier plaintext in it.
+func TestProvider_Decrypt_ZeroesTheResult_OnFailuresBeforeTheNativeCall(t *testing.T) {
+	library := &fakeLibrary{}
+	p := openFake(t, library, hkdfguard.AES256GCM)
+	closed := openFake(t, &fakeLibrary{}, hkdfguard.AES256GCM)
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	value := []byte(strings.Repeat("A", 44))
+
+	for name, decrypt := range map[string]func(result []byte) error{
+		"closed": func(result []byte) error {
+			_, err := closed.Decrypt(context.Background(), value, nil, result)
+			return err
+		},
+		"cancelled": func(result []byte) error { _, err := p.Decrypt(cancelled, value, nil, result); return err },
+		"impossible value": func(result []byte) error {
+			_, err := p.Decrypt(context.Background(), []byte("AAAA"), nil, result)
+			return err
+		},
+		"buffer too small": func(result []byte) error {
+			_, err := p.Decrypt(context.Background(), value, nil, result)
+			return err
+		},
+	} {
+		result := bytes.Repeat([]byte{0xAA}, 64)
+		if name == "buffer too small" {
+			result = result[:2]
+		}
+		if err := decrypt(result); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if !hkdfguard.IsZero(result) {
+			t.Errorf("%s: the result was not zeroed: %x", name, result)
+		}
+	}
+	if library.decryptCalls != 0 {
+		t.Errorf("%d native calls", library.decryptCalls)
+	}
+}
+
 func TestProvider_Decrypt_UnderAnotherAAD_IsAnAuthenticationFailure(t *testing.T) {
 	p := openFake(t, &fakeLibrary{}, hkdfguard.AES256GCM)
 	value := make([]byte, p.ValueBufferLength(5))
