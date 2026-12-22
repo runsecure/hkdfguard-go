@@ -11,7 +11,7 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 )
 
-const secretPath = "/etc/hkdfguard/keys/test.service/tls-pfx-password.secret"
+var secretPath = fakeAbsolutePath("/etc/hkdfguard/keys/test.service/tls-pfx-password.secret")
 
 func secretSourceOver(t *testing.T, library *fakeLibrary, files map[string]string) *SecretSource {
 	t.Helper()
@@ -72,7 +72,7 @@ func TestSecretSource_BindsTheServiceAndName(t *testing.T) {
 }
 
 func TestSecretSource_AMissingFile_IsNotExist(t *testing.T) {
-	source := secretSourceOver(t, secretsLibrary(), map[string]string{"pw": "/etc/hkdfguard/keys/test.service/missing.secret"})
+	source := secretSourceOver(t, secretsLibrary(), map[string]string{"pw": fakeAbsolutePath("/etc/hkdfguard/keys/test.service/missing.secret")})
 
 	_, err := source.Decrypt(context.Background(), "pw", make([]byte, 256))
 

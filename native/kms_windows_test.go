@@ -68,7 +68,7 @@ func winKEKExists(service string) (status int32, exists bool, err error) {
 	if err != nil {
 		return 0, false, err
 	}
-	win, ok := library.(*winLibrary)
+	win, ok := hostWinBinding(library)
 	if !ok {
 		return 0, false, errors.New("the loaded library is not the Windows binding")
 	}
@@ -85,6 +85,15 @@ func winKEKExists(service string) (status int32, exists bool, err error) {
 	r, _, _ := syscall.SyscallN(proc, uintptr(unsafe.Pointer(cservice)), uintptr(unsafe.Pointer(&outExists)))
 	status = int32(r)
 	return status, status == statusOK && outExists != 0, nil
+}
+
+// hostWinBinding unwraps the guarded binding hostLibrary returns to the Windows binding beneath it.
+func hostWinBinding(library kmsLibrary) (*winLibrary, bool) {
+	if g, ok := library.(guarded); ok {
+		library = g.kmsLibrary
+	}
+	win, ok := library.(*winLibrary)
+	return win, ok
 }
 
 func writeTempFile(t *testing.T, name string, contents []byte) string {
@@ -262,7 +271,7 @@ func TestWindows_LoadingTheInstalledLibraryAgain_ReturnsTheSameHandle(t *testing
 		t.Errorf("handles = %#x, %#x; want the same module", firstHandle, secondHandle)
 	}
 	// And the same module the process-wide binding uses.
-	if host, ok := installedLibrary(t).(*winLibrary); !ok || host.handle != firstHandle {
+	if host, ok := hostWinBinding(installedLibrary(t)); !ok || host.handle != firstHandle {
 		t.Errorf("the host library is not the module winLoad returned")
 	}
 }

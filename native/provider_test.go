@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -55,7 +57,17 @@ func newCapturingLogger() (*slog.Logger, *capturingHandler) {
 // testKeyFile is an absolute key file path unique to the test, so the process-wide algorithm guard
 // never sees it from another test.
 func testKeyFile(t *testing.T) string {
-	return "/etc/hkdfguard/keys/test.service/" + strings.ReplaceAll(t.Name(), "/", "_") + ".bin"
+	return fakeAbsolutePath("/etc/hkdfguard/keys/test.service/" + strings.ReplaceAll(t.Name(), "/", "_") + ".bin")
+}
+
+// fakeAbsolutePath makes a slash-separated, rooted path absolute on this platform: as it is on
+// Unix, and under C:\ on Windows, where a path without a drive is not absolute. The fake library
+// never opens it.
+func fakeAbsolutePath(path string) string {
+	if runtime.GOOS == "windows" {
+		return `C:` + filepath.FromSlash(path)
+	}
+	return path
 }
 
 func openFake(t *testing.T, library *fakeLibrary, algorithm hkdfguard.AeadAlgorithm, opts ...Option) *Provider {
