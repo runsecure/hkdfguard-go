@@ -246,13 +246,24 @@ func quietly(f func()) {
 	f()
 }
 
+// enter takes a reference for one call, and reports false once the provider is closed - even while
+// calls already in flight hold the count above zero, so that steady overlapping traffic can never
+// keep a closed key working (or its native session and payload from being released).
 func (p *Provider) enter() bool {
 	for {
+		if p.closed.Load() {
+			return false
+		}
 		current := p.references.Load()
 		if current <= 0 {
 			return false
 		}
 		if p.references.CompareAndSwap(current, current+1) {
+			// Close may have run between the check and the swap: give the reference back.
+			if p.closed.Load() {
+				p.exit()
+				return false
+			}
 			return true
 		}
 	}

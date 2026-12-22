@@ -183,6 +183,11 @@ ring, err := dek.Build(ctx, dek.Config{
   scheme, host and path only, never quoting user information, a query or a fragment it may hold;
   one that can't be parsed isn't quoted at all.
 - **A certificate thumbprint over 256 characters is refused before it is read.**
+- **A closed native key refuses new calls at once.** `native.Provider.Close` stopped new calls only
+  once no call was in flight, so under steady concurrent traffic a closed key - a rotated or retired
+  native ephemeral key included - kept encrypting, and its native session was never released nor
+  its payload zeroed. Every call that starts after `Close` now fails with `hkdfguard.ErrClosed`;
+  calls already in flight finish, and the key is released when the last of them returns.
 - **A failed native call leaves nothing in its output.** Whatever the native library wrote into
   the value or result buffer is zeroed when `Encrypt` or `Decrypt` fails - a decrypt whose
   authentication fails, say - instead of relying on the library to have left it clean.

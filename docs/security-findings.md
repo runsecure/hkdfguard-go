@@ -26,44 +26,100 @@ The **Evidence** line says how far each finding was verified:
 - **Plausible** means the code side is established but exploitability depends on something that was
   not checked, which the finding names.
 
-Suggested order: the three medium findings first, then L1, L3, L5, L9 and L19, which are small,
-self-contained changes. Tick a finding off in the list below when its fix and regression test are
-merged, and delete this file once everything is resolved or deliberately accepted.
+Work through the findings in the order of the [remediation plan](#remediation-plan): the three
+medium findings first, then batches grouped by module so that each batch is one reviewable change.
+Tick a finding off in the checklist below when its fix and regression test are merged, and delete
+this file once everything is resolved or deliberately accepted.
+
+## Remediation plan
+
+Each batch is about one pull request. The batch is noted against each finding in the checklist.
+
+### Phase 1: medium findings (one change each)
+
+| Batch | Findings | Change |
+| --- | --- | --- |
+| 1 | M3 | `enter()` refuses once `closed` is set, and re-checks after its compare-and-swap. **Done.** |
+| 2 | M1 | For an `http` address, `vaultcheck.Check` asks the transport's `Proxy` function and refuses any proxy. |
+| 3 | M2 | Refuse `GOOGLE_SDK_GO_LOGGING_LEVEL=debug` in both Google Secret Manager `New` functions, and correct the spec. See decision D1. |
+
+### Phase 2: small, self-contained fixes, by module
+
+| Batch | Findings | Change |
+| --- | --- | --- |
+| A, native | L18, L14, L17, I2, I4, I5 | Wipe `result` on every failure path; inline the `SyscallN` pointer conversions; refuse the `DYLD_FALLBACK_*` variables; ASCII-only folding for secret names; document post-`dlopen` checks on Linux; call `dlopen` and `dlerror` in one helper. |
+| B, remote stores and logging | L1, L3, L4, L8, I6, I7, I8, I10, I20 | A Vault 404 is missing only with Vault's body shape; the Key Vault check compares host and scheme; the answered name is logged only with sensitive logging on; redaction covers JSON-escaped and quoted names; refuse duplicated path steps and lone surrogates; cap error bodies; redact the Azure URL; log only a panic's type. |
+| C, certificate | L19, L20, L21, I21, I22, I23 | A zero-byte password is not found; cap private-key DER at 16 KiB before parsing; charge the iteration budget per PRF chain; ASCII-only DN folding; wipe the stray key copies; validate the hash before the salt length. |
+| D, other small fixes | L2, I11, I13, I14, I15, I16, I18 | An added cache entry never falls back to the source; clamp a replaced file's mode; canonical `enc::v<n>::` versions; refuse exact duplicate JSON keys; cap and bound the read loops; `EINVAL` on the first ACL entry is an error; refuse trailing separators on a file path. |
+
+### Phase 3: hardening that needs design
+
+| Batch | Findings | Change |
+| --- | --- | --- |
+| E, securefile | L9, L11, L13, I17 | A "private" read option refusing files others can read, used for the PEM key, the PKCS#12 file and the Vault client key (decision D3); compare the opened descriptor with the checked path, at minimum by `fstat` against `lstat`, and open with `O_NONBLOCK`; count macOS generic-right ACL bits as write; extend the Windows never-trusted SIDs and guarded rights. |
+| F, securefile on Windows | L10 | Retry sharing violations briefly; request `FILE_COMPLETE_IF_OPLOCKED` or cancel the open on context expiry. Test on a Windows host. |
+| G, resolver trust | L5, L6 | Decide whether an empty value is present (decision D2); add a values-only marker per provider for depths above 1; document both rules. |
+| H, Vault TLS | I9 | Enforce a TLS 1.2 floor in `vaulttls.Install`; settle `VAULT_CACERT_BYTES` (decision D5). |
+
+### Phase 4: process, scripts and documentation
+
+| Batch | Findings | Change |
+| --- | --- | --- |
+| I, release pipeline | L7 | Check that a tagged commit is on `main` and passed CI; sign tags; attest the module zip the proxy serves; add a tag ruleset in the repository settings, which needs an administrator. |
+| J, test-host scripts | L15, L16 | The Linux script refuses symlinks and uses `chgrp -h`; the Windows `-Remove` takes ownership before recursing. |
+| K, documentation | L12, I1, I3, I12, I19, L22, I24 | Trusted-file paths must be chosen by an administrator; the RPM version source, or drop the lib64 candidate; the ELF walk's limits; multi-file writes aren't atomic as a set; keep the test helper out of production; the RSA key-exchange and legacy-algorithm guidance (decision D4). Then one more fuzz pass on the ELF, Mach-O and dpkg parsers. |
+
+### Decisions needed
+
+- **D1 (M2):** refusing the debug variable is a heuristic; a debug logger built into the client is
+  invisible to `New`. Should the Google Secret Manager modules build their own client, as the Azure
+  writer does, which closes it fully but breaks the API?
+- **D2 (L5):** should an empty value count as present? Empty means missing throughout
+  `ProtectedReadOnlyCache`, so the change reaches beyond the resolver.
+- **D3 (L9):** should the read-permission check be on by default for private keys? Safer, but it
+  breaks deployments that leave keys readable by others.
+- **D4 (L22, I24):** make the Windows store's PKCS#1 v1.5 decryption constant-time, or document that
+  RSA key exchange must not be enabled with store keys? Refuse MD5 and SHA-1 for signing?
+- **D5 (I9):** refuse `VAULT_CACERT_BYTES`, or document it as trusted because it never touches a
+  file?
+
+Several findings probably exist in the .NET port too, among them L1, L3, L5, L19 and the M3
+reference-count pattern: check each there when fixing it here.
 
 ## Resolution checklist
 
 Medium:
 
-- [ ] M1 Vault: proxy sends the token off-host in cleartext
-- [ ] M2 Google Secret Manager: SDK debug logging writes secret payloads
-- [ ] M3 Native provider: `Close` does not stop new calls
+- [ ] M1 Vault: proxy sends the token off-host in cleartext (batch 2)
+- [ ] M2 Google Secret Manager: SDK debug logging writes secret payloads (batch 3)
+- [x] M3 Native provider: `Close` does not stop new calls (batch 1)
 
 Low:
 
-- [ ] L1 Vault: any 404 with a JSON-object body reads as "secret missing"
-- [ ] L2 Cache with `WithSource` drops an added value whose key retired
-- [ ] L3 Azure: response check ignores the vault host
-- [ ] L4 `ErrInvalidResponse` messages log another secret's name
-- [ ] L5 Resolver: empty value falls through to a lower-priority provider
-- [ ] L6 Resolver: depth 2 or more re-scans values from every provider
-- [ ] L7 Release process: tag is live before any check
-- [ ] L8 `LoggedError` redaction misses escaped names
-- [ ] L9 securefile: read permission is never checked
-- [ ] L10 securefile, Windows: a reader can block or hang the read
-- [ ] L11 securefile, Unix: opened descriptor is re-checked only for type
-- [ ] L12 securefile, Linux: unlisted filesystem types are treated as local
-- [ ] L13 securefile, macOS: generic-right ACL entries are not seen
-- [ ] L14 Native, Windows: buffer addresses computed outside `SyscallN`
-- [ ] L15 Linux provisioning script follows symlinks as root
-- [ ] L16 Windows provisioning script: junction race in recursive delete
-- [ ] L17 Native, macOS: `DYLD_FALLBACK_*` variables not refused
-- [ ] L18 Native `Decrypt` does not zero `result` on early failures
-- [ ] L19 Certificate: zero-byte password secret is used as the empty password
-- [ ] L20 Certificate: oversized RSA key burns minutes of CPU
-- [ ] L21 Certificate: iteration budget counts iterations, not PRF work
-- [ ] L22 Certificate, Windows: PKCS#1 v1.5 session-key decryption is not constant-time
+- [ ] L1 Vault: any 404 with a JSON-object body reads as "secret missing" (batch B)
+- [ ] L2 Cache with `WithSource` drops an added value whose key retired (batch D)
+- [ ] L3 Azure: response check ignores the vault host (batch B)
+- [ ] L4 `ErrInvalidResponse` messages log another secret's name (batch B)
+- [ ] L5 Resolver: empty value falls through to a lower-priority provider (batch G)
+- [ ] L6 Resolver: depth 2 or more re-scans values from every provider (batch G)
+- [ ] L7 Release process: tag is live before any check (batch I)
+- [ ] L8 `LoggedError` redaction misses escaped names (batch B)
+- [ ] L9 securefile: read permission is never checked (batch E)
+- [ ] L10 securefile, Windows: a reader can block or hang the read (batch F)
+- [ ] L11 securefile, Unix: opened descriptor is re-checked only for type (batch E)
+- [ ] L12 securefile, Linux: unlisted filesystem types are treated as local (batch K)
+- [ ] L13 securefile, macOS: generic-right ACL entries are not seen (batch E)
+- [ ] L14 Native, Windows: buffer addresses computed outside `SyscallN` (batch A)
+- [ ] L15 Linux provisioning script follows symlinks as root (batch J)
+- [ ] L16 Windows provisioning script: junction race in recursive delete (batch J)
+- [ ] L17 Native, macOS: `DYLD_FALLBACK_*` variables not refused (batch A)
+- [ ] L18 Native `Decrypt` does not zero `result` on early failures (batch A)
+- [ ] L19 Certificate: zero-byte password secret is used as the empty password (batch C)
+- [ ] L20 Certificate: oversized RSA key burns minutes of CPU (batch C)
+- [ ] L21 Certificate: iteration budget counts iterations, not PRF work (batch C)
+- [ ] L22 Certificate, Windows: PKCS#1 v1.5 session-key decryption is not constant-time (batch K)
 
-Informational: I1 to I24, listed at the end.
+Informational: I1 to I24, listed at the end; their batches are in the remediation plan.
 
 ---
 

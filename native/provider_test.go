@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -658,5 +659,99 @@ func TestProvider_AFailedCall_LeavesItsOutputZeroed(t *testing.T) {
 				t.Errorf("decrypt left %x", result)
 			}
 		})
+	}
+}
+
+// Close stops new calls at once, even while a call is in flight (review finding M3): the in-flight
+// call completes, every later one fails with ErrClosed, and the ephemeral key is released when the
+// in-flight call returns - not kept alive by overlapping traffic.
+func TestProvider_Close_RefusesNewCalls_WhileACallIsInFlight(t *testing.T) {
+	library := &fakeLibrary{}
+	p := ephemeralFake(t, library)
+
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	library.encryptHook = func(_ string, aad []byte) int32 {
+		if string(aad) == "block" {
+			close(entered)
+			<-unblock
+		}
+		return statusOK
+	}
+	inFlight := make(chan error, 1)
+	go func() {
+		_, err := p.Encrypt(context.Background(), []byte("first"), []byte("block"), make([]byte, p.ValueBufferLength(5)))
+		inFlight <- err
+	}()
+	<-entered
+
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	value := make([]byte, p.ValueBufferLength(6))
+	if n, err := p.Encrypt(context.Background(), []byte("second"), []byte("a"), value); !errors.Is(err, hkdfguard.ErrClosed) || n != 0 {
+		t.Fatalf("Encrypt after Close, with a call in flight = %d, %v; want hkdfguard.ErrClosed", n, err)
+	}
+	if _, err := p.Decrypt(context.Background(), make([]byte, hkdfguard.AeadMinValueLength), []byte("a"), make([]byte, 64)); !errors.Is(err, hkdfguard.ErrClosed) {
+		t.Fatalf("Decrypt after Close, with a call in flight = %v; want hkdfguard.ErrClosed", err)
+	}
+	library.mu.Lock()
+	releasedEarly := len(library.released)
+	library.mu.Unlock()
+	if releasedEarly != 0 {
+		t.Fatal("the key was released while a call was in flight")
+	}
+
+	close(unblock)
+	if err := <-inFlight; err != nil {
+		t.Fatalf("the call in flight = %v; want it to complete", err)
+	}
+	library.mu.Lock()
+	defer library.mu.Unlock()
+	if len(library.released) != 1 {
+		t.Fatalf("released %d times once the call in flight returned; want 1", len(library.released))
+	}
+}
+
+// Close racing many concurrent callers: nothing enters once Close has returned, and the key is
+// released exactly once.
+func TestProvider_Close_UnderSteadyTraffic_ReleasesOnce(t *testing.T) {
+	library := &fakeLibrary{}
+	p := ephemeralFake(t, library)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var afterClose atomic.Int64
+	var closed atomic.Bool
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			value := make([]byte, p.ValueBufferLength(5))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				wasClosed := closed.Load()
+				if _, err := p.Encrypt(context.Background(), []byte("hello"), []byte("a"), value); err == nil && wasClosed {
+					afterClose.Add(1)
+				}
+			}
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	_ = p.Close()
+	closed.Store(true)
+	time.Sleep(20 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	if n := afterClose.Load(); n != 0 {
+		t.Errorf("%d calls that began after Close returned succeeded", n)
+	}
+	library.mu.Lock()
+	defer library.mu.Unlock()
+	if len(library.released) != 1 {
+		t.Errorf("released %d times; want 1", len(library.released))
 	}
 }
