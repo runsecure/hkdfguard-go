@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -117,4 +118,51 @@ func TestAddress_TakesLocalhostOverHTTP_OnlyWhenItResolvesToLoopbackAlone(t *tes
 	if Address("http://loopback:8200") == "" || Address("http://localhost.example.com:8200") == "" {
 		t.Error("another name was taken as loopback")
 	}
+}
+
+type fakeAddressConfig struct{ Address string }
+
+type fakeAddressClient struct{ config *fakeAddressConfig }
+
+// A plain-http client is refused when its transport would send requests through a proxy, which
+// carries the token off the host (review finding M1); https, a Unix socket, and no proxy are not.
+func TestProxy_RefusesAPlainHTTPClientThatWouldUseAProxy(t *testing.T) {
+	proxyURL, _ := url.Parse("http://user:pass@proxy.corp.example:3128")
+	via := func(p func(*http.Request) (*url.URL, error)) *http.Client {
+		return &http.Client{Transport: &http.Transport{Proxy: p}}
+	}
+	tcp := &fakeAddressClient{&fakeAddressConfig{"http://127.0.0.1:8200"}}
+	unix := &fakeAddressClient{&fakeAddressConfig{"unix:///run/vault/agent.sock"}}
+	for name, tc := range map[string]struct {
+		address    string
+		client     any
+		httpClient *http.Client
+		refused    string
+	}{
+		"a proxy for loopback http":    {"http://127.0.0.1:8200", tcp, via(http.ProxyURL(proxyURL)), "proxy.corp.example:3128"},
+		"a Proxy function that fails":  {"http://127.0.0.1:8200", tcp, via(func(*http.Request) (*url.URL, error) { return nil, errors.New("no") }), "failed"},
+		"a Proxy function that panics": {"http://127.0.0.1:8200", tcp, via(func(*http.Request) (*url.URL, error) { panic("no") }), "panicked"},
+		"no proxy for this host":       {"http://127.0.0.1:8200", tcp, via(func(*http.Request) (*url.URL, error) { return nil, nil }), ""},
+		"no Proxy function":            {"http://127.0.0.1:8200", tcp, &http.Client{Transport: &http.Transport{}}, ""},
+		"https":                        {"https://vault.example.com:8200", tcp, via(http.ProxyURL(proxyURL)), ""},
+		"a Unix socket":                {"http://localhost", unix, via(http.ProxyURL(proxyURL)), ""},
+		"another RoundTripper":         {"http://127.0.0.1:8200", tcp, &http.Client{Transport: roundTripper{}}, ""},
+	} {
+		reason := Proxy(tc.address, tc.client, tc.httpClient)
+		if tc.refused == "" && reason != "" {
+			t.Errorf("%s: refused: %s", name, reason)
+		}
+		if tc.refused != "" && !strings.Contains(reason, tc.refused) {
+			t.Errorf("%s: %q; want a refusal naming %q", name, reason, tc.refused)
+		}
+		if strings.Contains(reason, "pass") {
+			t.Errorf("%s: the proxy's credentials are quoted: %s", name, reason)
+		}
+	}
+}
+
+type roundTripper struct{}
+
+func (roundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unused")
 }

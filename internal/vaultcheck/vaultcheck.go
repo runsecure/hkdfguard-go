@@ -20,10 +20,13 @@ import (
 
 // Check returns why a module's New refuses the *api.Client client - whose address is address, and
 // whose configuration's HttpClient httpClient returns - and the KV engine's mountPath: the first of
-// Address, SRVLookup, TLSVerification, TLSFiles, Redirects (unless allowRedirects) and MountPath to
-// refuse; "" when none does.
+// Address, Proxy, SRVLookup, TLSVerification, TLSFiles, Redirects (unless allowRedirects) and
+// MountPath to refuse; "" when none does.
 func Check(address string, client any, httpClient func() *http.Client, allowRedirects bool, mountPath string) string {
 	reason := Address(address)
+	if reason == "" {
+		reason = Proxy(address, client, httpClient())
+	}
 	if reason == "" {
 		reason = SRVLookup(address, client)
 	}
@@ -71,6 +74,58 @@ func Address(address string) string {
 // Redact is u's scheme, host and path: never its user information, query or fragment.
 func Redact(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+}
+
+// Proxy returns why a Vault client is refused for sending its plain-http requests through a proxy.
+// Address allows http only on loopback, on the ground that the token never leaves the host; a proxy
+// breaks that: the request, X-Vault-Token included, goes to the proxy in the clear, and the proxy's
+// answer is taken as the secret. The client's transport sets one from VAULT_PROXY_ADDR or
+// VAULT_HTTP_PROXY with http.ProxyURL, which - unlike http.ProxyFromEnvironment - doesn't exempt
+// loopback. Its Proxy function is asked for a request to address, and any proxy, or a failure to
+// answer (an error or a panic), refuses.
+//
+// An https address is accepted: a proxy sees only a CONNECT tunnel, and TLS verification is checked
+// separately. So is a Unix-socket client (unix://, which the client reports as http://localhost):
+// its transport dials the socket whatever proxy is set. Only a *http.Transport can be read - nil
+// means http.DefaultTransport; a RoundTripper of another type can't be seen into, and is accepted:
+// make sure it sends a loopback address no proxy.
+func Proxy(address string, client any, httpClient *http.Client) (reason string) {
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "http" {
+		return ""
+	}
+	if field := configField(client, "Address"); field.Kind() == reflect.String && strings.HasPrefix(field.String(), "unix://") {
+		return ""
+	}
+	var transport http.RoundTripper = http.DefaultTransport
+	if httpClient != nil && httpClient.Transport != nil {
+		transport = httpClient.Transport
+	}
+	t, ok := transport.(*http.Transport)
+	if !ok || t.Proxy == nil {
+		return ""
+	}
+
+	refuse := func(proxy string) string {
+		return fmt.Sprintf("the Vault client's address '%s' is plain http, and its transport sends it through a proxy%s (as VAULT_PROXY_ADDR, VAULT_HTTP_PROXY or HTTP_PROXY sets), which would carry the Vault token off the host in the clear. Unset the proxy for this client (NO_PROXY, or api.Config.HttpClient's Transport.Proxy), or use https.", Redact(u), proxy)
+	}
+	defer func() {
+		if recover() != nil {
+			reason = refuse(" (its Proxy function panicked, so where requests go can't be known)")
+		}
+	}()
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/v1/sys/health"}).String(), nil)
+	if err != nil {
+		return ""
+	}
+	proxy, err := t.Proxy(request)
+	switch {
+	case err != nil:
+		return refuse(" (its Proxy function failed, so where requests go can't be known)")
+	case proxy != nil:
+		return refuse(fmt.Sprintf(" '%s'", Redact(proxy)))
+	}
+	return ""
 }
 
 // lookupHost resolves a host name; tests replace it.

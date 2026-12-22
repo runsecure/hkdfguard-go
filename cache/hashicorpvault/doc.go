@@ -64,7 +64,9 @@
 // The client's address must be https, except on a loopback address (a local Vault Agent or dev
 // server), and must not hold credentials, a query or a fragment. A Unix socket (unix://, a Vault
 // Agent listener) is accepted: the token never leaves the host there, and the socket's permissions
-// decide who listens on it.
+// decide who listens on it. A plain-http address is refused when the client's transport would send
+// its requests through a proxy - VAULT_PROXY_ADDR or VAULT_HTTP_PROXY set one that doesn't exempt
+// loopback - since the token would then cross the network in the clear.
 //
 // # What is zeroed, and what isn't
 //

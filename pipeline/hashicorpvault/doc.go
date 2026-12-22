@@ -48,7 +48,9 @@
 // CheckRedirect. The client has no getter for DisableRedirects, so New reads it by reflection,
 // refusing the client when it can't. The client's address must be https, except on a loopback
 // address (a local Vault Agent or dev server) or a Unix socket, and must not hold credentials, a
-// query or a fragment.
+// query or a fragment. A plain-http address is refused when the client's transport would send its
+// requests through a proxy (VAULT_PROXY_ADDR, VAULT_HTTP_PROXY), which would carry the token off the
+// host in the clear.
 //
 // # What is zeroed, and what isn't
 //

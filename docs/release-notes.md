@@ -183,6 +183,12 @@ ring, err := dek.Build(ctx, dek.Config{
   scheme, host and path only, never quoting user information, a query or a fragment it may hold;
   one that can't be parsed isn't quoted at all.
 - **A certificate thumbprint over 256 characters is refused before it is read.**
+- **Plain http to a loopback Vault address must not go through a proxy.** http is allowed only on
+  loopback, so the token never leaves the host. But `VAULT_PROXY_ADDR` and `VAULT_HTTP_PROXY` make
+  the Vault client send every request to the proxy, which doesn't exempt loopback, so the token
+  crossed the network in the clear and the proxy's answer was taken as the secret. The HashiCorp
+  Vault cache and pipeline writer now refuse a plain-http client whose transport would use a
+  proxy. https addresses and Unix-socket (`unix://`) addresses are unaffected.
 - **A closed native key refuses new calls at once.** `native.Provider.Close` stopped new calls only
   once no call was in flight, so under steady concurrent traffic a closed key - a rotated or retired
   native ephemeral key included - kept encrypting, and its native session was never released nor

@@ -95,7 +95,8 @@ type secretStore struct {
 //
 // New refuses, with ErrInvalidArgument, a nil client; a client whose address isn't https, or http
 // on a loopback address (or a Unix socket), or that holds credentials, a query or a fragment; a
-// client that doesn't verify Vault's certificate, or whose CA pool or client certificate
+// plain-http client whose transport would send its requests, token included, through a proxy
+// (VAULT_PROXY_ADDR, VAULT_HTTP_PROXY); a client that doesn't verify Vault's certificate, or whose CA pool or client certificate
 // ConfigureTLS didn't load; and,
 // unless Options.AllowRedirects is set, a client that would follow a redirect - one whose api.Config
 // left DisableRedirects false, or whose HttpClient's CheckRedirect is nil or lets a redirect through

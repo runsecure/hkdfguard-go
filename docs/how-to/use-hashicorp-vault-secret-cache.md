@@ -236,6 +236,7 @@ policy retries (by default 412, 429, 5xx other than 501, and lost connections).
 | `307 Temporary Redirect` | A standby or proxy redirected the read, which isn't followed | Point the address at the active node or a load balancer |
 | `follows a redirect itself` (`ErrInvalidArgument`) | `DisableRedirects` isn't set | Step 4 |
 | `must be https` (`ErrInvalidArgument`) | The address is http on a host that isn't loopback | Use https |
+| `sends it through a proxy` (`ErrInvalidArgument`) | The address is plain http, and `VAULT_PROXY_ADDR`, `VAULT_HTTP_PROXY` or the client's own `Transport.Proxy` would send its requests, token included, through a proxy | Unset the proxy for this client, or use https or a Unix socket |
 | `looks its host up in DNS SRV records` (`ErrInvalidArgument`) | `VAULT_SRV_LOOKUP` is set and the address has no port | Add the port to the address, or unset `VAULT_SRV_LOOKUP` |
 | `couldn't read ... from Vault` | Vault couldn't be reached, even after the client's retries | Check the network path, and `api.Config.Timeout` |
 | A value you expected returns 0 | The path or key differs in case, the key holds `null`, an object or an array, or the name isn't a Vault path | Step 1 |

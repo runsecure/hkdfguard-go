@@ -40,7 +40,7 @@ Each batch is about one pull request. The batch is noted against each finding in
 | Batch | Findings | Change |
 | --- | --- | --- |
 | 1 | M3 | `enter()` refuses once `closed` is set, and re-checks after its compare-and-swap. **Done.** |
-| 2 | M1 | For an `http` address, `vaultcheck.Check` asks the transport's `Proxy` function and refuses any proxy. |
+| 2 | M1 | For an `http` address, `vaultcheck.Check` asks the transport's `Proxy` function and refuses any proxy. **Done.** |
 | 3 | M2 | Refuse `GOOGLE_SDK_GO_LOGGING_LEVEL=debug` in both Google Secret Manager `New` functions, and correct the spec. See decision D1. |
 
 ### Phase 2: small, self-contained fixes, by module
@@ -90,7 +90,7 @@ reference-count pattern: check each there when fixing it here.
 
 Medium:
 
-- [ ] M1 Vault: proxy sends the token off-host in cleartext (batch 2)
+- [x] M1 Vault: proxy sends the token off-host in cleartext (batch 2)
 - [ ] M2 Google Secret Manager: SDK debug logging writes secret payloads (batch 3)
 - [x] M3 Native provider: `Close` does not stop new calls (batch 1)
 

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/vault/api"
@@ -140,3 +141,42 @@ func TestConfigureTLS_RefusesWhatCantMakeTLSSettings(t *testing.T) {
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A plain-http loopback address with VAULT_PROXY_ADDR (or VAULT_HTTP_PROXY) set is refused: the
+// client would send every request, X-Vault-Token included, to the proxy in the clear, and take its
+// answer as the secret (review finding M1). The proxy is never contacted.
+func TestNew_RefusesAPlainHTTPClient_ThatWouldSendTheTokenThroughAProxy(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	vault := newFakeVault(t)
+	var proxied atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		http.Error(w, "proxy", http.StatusBadGateway)
+	}))
+	t.Cleanup(proxy.Close)
+
+	for _, variable := range []string{"VAULT_PROXY_ADDR", "VAULT_HTTP_PROXY"} {
+		t.Run(variable, func(t *testing.T) {
+			t.Setenv("VAULT_PROXY_ADDR", "")
+			t.Setenv("VAULT_HTTP_PROXY", "")
+			t.Setenv(variable, proxy.URL)
+			client := newClient(t, vault.server.URL)
+
+			_, err := New(client, pipelinetest.NewProtector(t), []string{"myapp/db#password"}, Options{})
+			if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "proxy") {
+				t.Fatalf("got %v; want ErrInvalidArgument naming the proxy", err)
+			}
+		})
+	}
+	if n := proxied.Load(); n != 0 {
+		t.Errorf("the proxy received %d requests", n)
+	}
+
+	// Without the variable, the same loopback address is accepted.
+	t.Setenv("VAULT_PROXY_ADDR", "")
+	t.Setenv("VAULT_HTTP_PROXY", "")
+	client := newClient(t, vault.server.URL)
+	if _, err := New(client, pipelinetest.NewProtector(t), []string{"myapp/db#password"}, Options{}); err != nil {
+		t.Fatalf("no proxy: %v", err)
+	}
+}
