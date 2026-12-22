@@ -1,4 +1,4 @@
-package aesgcm256
+package managed
 
 import (
 	"context"
@@ -13,16 +13,22 @@ import (
 	"github.com/runsecure/hkdfguard-go/diagnostics"
 )
 
-// PipelineDataProtector is the AES-256-GCM hkdfguard.PipelineDataProtector: it generates a random
-// 32-byte key in memory and uses it for its whole life - no key wrapper, no KeyRing, no refresh.
-// Each Encrypt/Decrypt binds the secret identifier as Additional Authenticated Data (via
-// hkdfguard.ConfigurationAAD); output is formatted by the supplied hkdfguard.EncryptedFormatProvider
-// and stamped with the key version. Close zeroes the key and its base64 form; every later
+// PipelineDataProtector is the hkdfguard.PipelineDataProtector for a pipeline runner: it generates a
+// random 32-byte DEK in memory and uses it, with one hkdfguard.AeadAlgorithm, for its whole life -
+// no native library, no KeyRing, no refresh. Each Encrypt/Decrypt binds the secret identifier as
+// Additional Authenticated Data (via hkdfguard.ConfigurationAAD); output is the value form,
+// formatted by the supplied hkdfguard.EncryptedFormatProvider and stamped with the key version.
+//
+// The DEK leaves the process only through WriteDEK or KeyBase64, to the hkdfguard tool that wraps
+// it on the host or seals it for the host. No public API accepts a DEK. For ChaCha20-Poly1305 the
+// protector encrypts under K_chacha, derived from the DEK, but hands over the DEK itself: the host
+// derives K_chacha the same way. Close zeroes the DEK, K_chacha and the base64 form; every later
 // operation fails with hkdfguard.ErrClosed. Safe for concurrent use.
 type PipelineDataProtector struct {
 	formatProvider hkdfguard.EncryptedFormatProvider
 	keyVersion     int
-	key            []byte
+	algorithm      hkdfguard.AeadAlgorithm
+	key            []byte // the DEK, kept to hand over; the session holds its own key
 	budget         *encryptionBudget
 	session        *session
 
@@ -33,29 +39,43 @@ type PipelineDataProtector struct {
 
 var _ hkdfguard.PipelineDataProtector = (*PipelineDataProtector)(nil)
 
-// NewPipelineDataProtector returns a protector with a fresh random key that stamps every value
-// with keyVersion - the version this key will be registered under once wrapped.
-func NewPipelineDataProtector(formatProvider hkdfguard.EncryptedFormatProvider, keyVersion int) (*PipelineDataProtector, error) {
+// NewPipelineDataProtector returns a protector with a fresh random DEK, used with algorithm
+// (hkdfguard.AES256GCM unless the pipeline chose otherwise), that stamps every value with
+// keyVersion - the version the host registers this DEK's key file under, with the same algorithm.
+func NewPipelineDataProtector(formatProvider hkdfguard.EncryptedFormatProvider, keyVersion int, algorithm hkdfguard.AeadAlgorithm) (*PipelineDataProtector, error) {
+	if err := hkdfguard.CheckAeadAlgorithm(algorithm); err != nil {
+		return nil, err
+	}
 	key := make([]byte, KeySize)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	return newPipelineDataProtector(formatProvider, keyVersion, key, defaultBudget())
+	return newPipelineDataProtector(formatProvider, keyVersion, algorithm, key, defaultBudget())
 }
 
-// newPipelineDataProtector takes ownership of key, which it zeroes on Close.
-func newPipelineDataProtector(formatProvider hkdfguard.EncryptedFormatProvider, keyVersion int, key []byte, budget *encryptionBudget) (*PipelineDataProtector, error) {
+// newPipelineDataProtector takes ownership of key, which it zeroes on Close. Only tests pass a DEK
+// of their own; no exported API ever accepts one.
+func newPipelineDataProtector(formatProvider hkdfguard.EncryptedFormatProvider, keyVersion int, algorithm hkdfguard.AeadAlgorithm, key []byte, budget *encryptionBudget) (*PipelineDataProtector, error) {
 	if formatProvider == nil {
 		hkdfguard.Wipe(key)
-		return nil, errors.New("aesgcm256: a format provider is required")
+		return nil, errors.New("managed: a format provider is required")
 	}
-	s, err := newSession(key, budget, nil)
+	// The session takes ownership of what it is given (K_chacha replaces it for ChaCha20-Poly1305),
+	// so it gets a copy: the DEK itself is what the pipeline hands over.
+	sessionKey := make([]byte, len(key))
+	copy(sessionKey, key)
+	s, err := newSession(algorithm, sessionKey, budget, nil)
 	if err != nil {
+		hkdfguard.Wipe(sessionKey)
 		hkdfguard.Wipe(key)
 		return nil, err
 	}
-	return &PipelineDataProtector{formatProvider: formatProvider, keyVersion: keyVersion, key: key, budget: budget, session: s}, nil
+	return &PipelineDataProtector{formatProvider: formatProvider, keyVersion: keyVersion, algorithm: algorithm, key: key, budget: budget, session: s}, nil
 }
+
+// Algorithm is the one algorithm the DEK is used with - the one the host must configure for its
+// key file.
+func (p *PipelineDataProtector) Algorithm() hkdfguard.AeadAlgorithm { return p.algorithm }
 
 // KeyVersion is the version stamped on every value.
 func (p *PipelineDataProtector) KeyVersion() int { return p.keyVersion }
@@ -64,8 +84,8 @@ func (p *PipelineDataProtector) KeyVersion() int { return p.keyVersion }
 // MaxEncryptionsPerKey.
 func (p *PipelineDataProtector) EncryptionCount() int64 { return p.budget.count.Load() }
 
-// KeyBase64 returns the key, base64-encoded, for handing to the native platform's wrap process at
-// the end of the pipeline. It is encoded once, into a buffer this protector owns and zeroes on
+// KeyBase64 returns the DEK, base64-encoded, for handing to the hkdfguard tool at the end of the
+// pipeline. It is encoded once, into a buffer this protector owns and zeroes on
 // Close, and the same slice is returned on every call; nil after Close. Never convert it to a
 // string, and pass it to the wrap tool on standard input, never as an argument or environment
 // variable.
@@ -82,7 +102,8 @@ func (p *PipelineDataProtector) KeyBase64() []byte {
 	return p.base64
 }
 
-// WriteDEK writes the key to destination exactly as the wrap tool's --dek-stdin reads it - its
+// WriteDEK writes the DEK - never K_chacha - to destination exactly as the hkdfguard tool's
+// --dek-stdin reads it (seal-dek in the pipeline, or wrap on the host) - its
 // base64 form as ASCII (44 bytes), with no line ending - and then flushes destination if it has a
 // Flush() error method. The base64 is encoded straight from the key into a buffer of its own,
 // never through a string or the buffer KeyBase64 returns, and zeroed once the write and flush
@@ -94,7 +115,7 @@ func (p *PipelineDataProtector) KeyBase64() []byte {
 // hkdfguard.ErrClosed after Close, and with the error the write or flush returns.
 func (p *PipelineDataProtector) WriteDEK(ctx context.Context, destination io.Writer) error {
 	if destination == nil {
-		return errors.New("aesgcm256: a destination for the key is required")
+		return errors.New("managed: a destination for the key is required")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -146,15 +167,15 @@ func (p *PipelineDataProtector) encrypt(ctx context.Context, plaintext []byte, s
 	copy(scratch, plaintext)
 	defer hkdfguard.Wipe(scratch)
 
-	ciphertext := make([]byte, len(plaintext)+Overhead)
-	n, ok, err := p.session.tryEncrypt(ctx, scratch, aad, ciphertext)
+	value := make([]byte, hkdfguard.AeadValueLength(len(plaintext)))
+	n, ok, err := p.session.seal(ctx, scratch, aad, value)
 	if !ok {
 		return "", hkdfguard.ErrClosed
 	}
 	if err != nil {
 		return "", err
 	}
-	return p.formatProvider.Format(ctx, hkdfguard.KeyTrackingValue{KeyVersion: p.keyVersion, Value: ciphertext[:n]})
+	return p.formatProvider.Format(ctx, hkdfguard.KeyTrackingValue{KeyVersion: p.keyVersion, Value: value[:n]})
 }
 
 // Decrypt parses encrypted and decrypts it into result, verifying it was encrypted for
@@ -188,7 +209,7 @@ func (p *PipelineDataProtector) decrypt(ctx context.Context, encrypted, secretId
 		return 0, fmt.Errorf("%w: version %d", hkdfguard.ErrKeyNotFound, value.KeyVersion)
 	}
 
-	n, ok, err := p.session.tryDecrypt(ctx, value.Value, aad, result)
+	n, ok, err := p.session.open(ctx, value.Value, aad, result)
 	if !ok {
 		return 0, hkdfguard.ErrClosed
 	}
@@ -200,7 +221,7 @@ func (p *PipelineDataProtector) MaxDecryptedLength(ctx context.Context, encrypte
 	return p.formatProvider.MaxDecryptedLength(ctx, encrypted)
 }
 
-// Close zeroes the key and its base64 form. Safe to call more than once.
+// Close zeroes the DEK, the session's key and the base64 form. Safe to call more than once.
 func (p *PipelineDataProtector) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -208,7 +229,8 @@ func (p *PipelineDataProtector) Close() error {
 		return nil
 	}
 	p.isClosed = true
-	p.session.close() // zeroes p.key
+	p.session.close()
+	hkdfguard.Wipe(p.key)
 	hkdfguard.Wipe(p.base64)
 	return nil
 }

@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import (
 	"errors"
@@ -531,7 +531,7 @@ func TestMacVerifySignature_ChecksRevocationInASecondPass_AndRefusesOnlyADefinit
 		return err
 	}
 
-	for _, revoked := range []int32{-2147409652 /* CSSMERR_TP_CERT_REVOKED */, -67820 /* errSecCertificateRevoked */} {
+	for _, revoked := range []int32{-2147409652 /* CSSMERR_TP_CERT_REVOKED */, -67820 /* errSecCertificateRevoked */, -66992 /* errSecCSRevokedNotarization */} {
 		requireUntrusted(t, revocationPass(revoked), "revoked", "/x.dylib")
 	}
 	// Success, and every answer that isn't a definite revocation - a host that can't reach

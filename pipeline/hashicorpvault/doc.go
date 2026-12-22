@@ -6,7 +6,7 @@
 // them out as one file per secret - the folder layout cache/filepersecret reads at runtime. It is
 // independent of cache/hashicorpvault's runtime cache, and of any key ring:
 //
-//	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3)
+//	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3, hkdfguard.DefaultAeadAlgorithm)
 //	if err != nil { ... }
 //	defer protector.Close()
 //	config := api.DefaultConfig()  // VAULT_ADDR, VAULT_CACERT, VAULT_NAMESPACE, ... from the environment

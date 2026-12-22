@@ -12,6 +12,11 @@
 //   - File: a PKCS#12 file, or a PEM certificate with an encrypted PKCS#8 key, whose password is
 //     read from a protected secret source - never from configuration.
 //
+// Every file - PKCS#12, PEM certificate or key, the Linux certificate file - is read through
+// securefile.ReadTrustedFile, at most 1 MiB, and refused (securefile.ErrUntrusted, fs.ErrPermission)
+// unless only administrators, or the principals LoaderOptions.FileTrust adds, could have written or
+// replaced it.
+//
 // A store's certificate is found by its subject distinguished name, compared whole and decoded,
 // ignoring case: of the certificates with that subject, the one valid now - and with its private
 // key, when one is required - that expires last is opened, so a renewal under the same subject is

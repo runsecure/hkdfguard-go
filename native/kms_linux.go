@@ -1,6 +1,6 @@
 //go:build linux && cgo
 
-package nativev1
+package native
 
 /*
 #define _GNU_SOURCE

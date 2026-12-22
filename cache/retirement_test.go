@@ -111,13 +111,31 @@ func TestCache_MovingAValueToTheCurrentKey_LeavesTheCallersResult_AndAValueStore
 	}
 }
 
-func TestCache_WithNoSource_AValueWhoseKeyWasRetiredUnread_FailsUntilItIsAddedAgain(t *testing.T) {
+func TestCache_WithNoSource_AValueOutlivesTheRetirementOfItsKey(t *testing.T) {
 	ring, _ := newRetiringRing(t, 1)
 	c := New(ring)
 	mustAdd(t, c, "item", "value")
 	ring.rotate(t, 2)
 	ring.retire(1)
 
+	if got, _ := get(t, c, "item"); got != "value" {
+		t.Fatalf("item = %q", got)
+	}
+}
+
+func TestCache_WithNoSource_AValueWhoseReEncryptionFailed_FailsOnceItsKeyRetires_UntilAddedAgain(t *testing.T) {
+	ring, keys := newRetiringRing(t, 1)
+	logger, logs := newLogger()
+	c := New(ring, WithLogger(logger))
+	mustAdd(t, c, "item", "value")
+	keys[1].failDecrypt.Store(true)
+	ring.rotate(t, 2)
+
+	failed := logs.withEventID(2)
+	if len(failed) != 1 {
+		t.Fatalf("%d re-encryption failures logged", len(failed))
+	}
+	ring.retire(1)
 	if _, err := c.Decrypt(bg, "item", make([]byte, 64)); !errors.Is(err, hkdfguard.ErrKeyNotFound) {
 		t.Fatalf("got %v", err)
 	}

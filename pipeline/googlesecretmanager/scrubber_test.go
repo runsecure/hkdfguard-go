@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/runsecure/hkdfguard-go"
-	"github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256"
+	"github.com/runsecure/hkdfguard-go/cryptoprovider/managed"
 	"github.com/runsecure/hkdfguard-go/dek"
 	"github.com/runsecure/hkdfguard-go/pipeline/internal/pipelinetest"
 )
@@ -166,7 +166,7 @@ func TestOverGRPC_TheBuffersTheResponseWasReceivedInto_GoBackToThePoolZeroed(t *
 		if err != nil {
 			t.Fatal(err)
 		}
-		protector, err := aesgcm256.NewPipelineDataProtector(formatProvider, pipelinetest.KeyVersion)
+		protector, err := managed.NewPipelineDataProtector(formatProvider, pipelinetest.KeyVersion, hkdfguard.DefaultAeadAlgorithm)
 		if err != nil {
 			t.Fatal(err)
 		}

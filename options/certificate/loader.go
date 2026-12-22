@@ -11,20 +11,32 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
-// LoaderOptions are a Loader's settings; the zero value judges validity by the system clock.
+// LoaderOptions are a Loader's settings; the zero value judges validity by the system clock and
+// trusts only administrators to have written a certificate or key file.
 type LoaderOptions struct {
 	// Now is the clock a certificate's validity is judged by; nil for time.Now.
 	Now func() time.Time
+
+	// FileTrust is who, besides the operating system's administrators, may have written a
+	// certificate or key file the loader reads: every file - a PKCS#12 file, a PEM certificate or
+	// key, a Linux certificate file - is refused unless only they could have written or replaced it
+	// (securefile.ReadTrustedFile). The zero value is securefile.AdministratorsOnly(). Add the
+	// account or group your deployment writes these files as.
+	FileTrust securefile.KeyFileTrust
 }
+
+// maxFileBytes is far more than any certificate chain or key file holds; a wrong path can't make a
+// read run on.
+const maxFileBytes = 1 << 20
 
 // Loader opens the certificate a validated Options describes. The caller owns what it returns,
 // and closes it.
@@ -39,10 +51,14 @@ type LoaderOptions struct {
 //   - A file (Options.File) is read with its password, which is decrypted from the password source
 //     into a buffer only while the key is read, and wiped at once; it is never a string.
 //
+// Every file is read through securefile.ReadTrustedFile, at most 1 MiB, and refused unless only
+// administrators, or the principals LoaderOptions.FileTrust adds, could have written or replaced it.
+//
 // Whatever the source, a certificate that isn't valid now, or that has no private key when one is
 // required, is refused. Safe for concurrent use.
 type Loader struct {
 	passwords hkdfguard.ProtectedReadOnlyCache
+	trust     securefile.KeyFileTrust
 	now       func() time.Time
 	validator interface {
 		Validate(name string, options *Options) error
@@ -51,8 +67,9 @@ type Loader struct {
 }
 
 // NewLoader returns a Loader that reads a file's password from passwords, by
-// FileOptions.PasswordSecretName - a filepersecret.Cache, a remote secret cache, systemd
-// credentials. passwords may be nil when no file has a password.
+// FileOptions.PasswordSecretName - a native.SecretSource (protected-secret files written by
+// hkdfguard protect, on Linux), a filepersecret.Cache, a remote secret cache. passwords may be nil
+// when no file has a password.
 func NewLoader(passwords hkdfguard.ProtectedReadOnlyCache, options LoaderOptions) *Loader {
 	return newLoader(passwords, options, NewValidator(), readStore)
 }
@@ -65,7 +82,7 @@ func newLoader(passwords hkdfguard.ProtectedReadOnlyCache, options LoaderOptions
 	if now == nil {
 		now = time.Now
 	}
-	return &Loader{passwords: passwords, now: now, validator: validator, readStore: read}
+	return &Loader{passwords: passwords, trust: options.FileTrust, now: now, validator: validator, readStore: read}
 }
 
 // Load opens the certificate options describes, as LoadContext with context.Background().
@@ -92,7 +109,7 @@ func (l *Loader) LoadContext(ctx context.Context, options *Options, name string)
 		passwordName = passwordNameOf(file, options)
 	}
 	if passwordName == "" {
-		return l.open(options, nil, false)
+		return l.open(ctx, options, nil, false)
 	}
 
 	if l.passwords == nil {
@@ -112,7 +129,7 @@ func (l *Loader) LoadContext(ctx context.Context, options *Options, name string)
 	if err != nil {
 		return nil, err
 	}
-	return l.open(options, password[:n], true)
+	return l.open(ctx, options, password[:n], true)
 }
 
 // passwordNameOf is the secret a file's password is in; empty when it has none to read. A PKCS#12
@@ -128,7 +145,7 @@ func passwordNameOf(file *FileOptions, options *Options) string {
 
 // open opens the one source options sets, which validation has made sure of, and checks the
 // result.
-func (l *Loader) open(options *Options, password []byte, hasPassword bool) (*Certificate, error) {
+func (l *Loader) open(ctx context.Context, options *Options, password []byte, hasPassword bool) (*Certificate, error) {
 	requirePrivateKey := options.RequiresPrivateKey()
 	var (
 		certificate *Certificate
@@ -140,9 +157,9 @@ func (l *Loader) open(options *Options, password []byte, hasPassword bool) (*Cer
 	case options.MacOS != nil:
 		certificate, err = l.fromStore(options.MacOS, requirePrivateKey)
 	case options.Linux != nil:
-		certificate, err = fromProvider(options.Linux, requirePrivateKey)
+		certificate, err = l.fromProvider(ctx, options.Linux, requirePrivateKey)
 	default:
-		certificate, err = fromFile(options.File, requirePrivateKey, password, hasPassword)
+		certificate, err = l.fromFile(ctx, options.File, requirePrivateKey, password, hasPassword)
 	}
 	if err != nil {
 		return nil, err
@@ -290,17 +307,22 @@ func hasThumbprint(certificate *x509.Certificate, thumbprint string) bool {
 	return subtle.ConstantTimeCompare([]byte(actual), []byte(thumbprint)) == 1
 }
 
-func fromFile(file *FileOptions, requirePrivateKey bool, password []byte, hasPassword bool) (*Certificate, error) {
-	format, _ := file.format()
-	if format == FormatPKCS12 {
-		return fromPKCS12(file.Path, password, hasPassword)
-	}
-
-	data, err := os.ReadFile(file.Path)
+// readCertificates reads the PEM or DER certificates in a trusted file.
+func (l *Loader) readCertificates(ctx context.Context, path string) ([]*x509.Certificate, error) {
+	data, err := securefile.ReadTrustedFile(ctx, path, l.trust, maxFileBytes)
 	if err != nil {
 		return nil, err
 	}
-	certificates, err := parseCertificates(data)
+	return parseCertificates(data)
+}
+
+func (l *Loader) fromFile(ctx context.Context, file *FileOptions, requirePrivateKey bool, password []byte, hasPassword bool) (*Certificate, error) {
+	format, _ := file.format()
+	if format == FormatPKCS12 {
+		return l.fromPKCS12(ctx, file.Path, password, hasPassword)
+	}
+
+	certificates, err := l.readCertificates(ctx, file.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -308,12 +330,10 @@ func fromFile(file *FileOptions, requirePrivateKey bool, password []byte, hasPas
 		return newCertificate(certificates, nil), nil
 	}
 
-	keyData, err := os.ReadFile(file.KeyPath)
-	if err != nil {
-		return nil, err
-	}
-	defer hkdfguard.Wipe(keyData)
-	key, err := parsePEMKey(keyData, password, hasPassword)
+	// The key file's buffer is zeroed once parsed.
+	key, err := securefile.ParseTrustedFile(ctx, file.KeyPath, l.trust, maxFileBytes, func(keyData []byte) (crypto.Signer, error) {
+		return parsePEMKey(keyData, password, hasPassword)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -329,13 +349,15 @@ func fromFile(file *FileOptions, requirePrivateKey bool, password []byte, hasPas
 	return nil, fmt.Errorf("%w: no certificate in %s is the key's", ErrInvalidFile, file.Path)
 }
 
-func fromPKCS12(path string, password []byte, hasPassword bool) (*Certificate, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	// The file holds the key: encrypted in a shrouded key bag, or not at all in a plain one.
-	defer hkdfguard.Wipe(data)
+func (l *Loader) fromPKCS12(ctx context.Context, path string, password []byte, hasPassword bool) (*Certificate, error) {
+	// The file holds the key - encrypted in a shrouded key bag, or not at all in a plain one - so its
+	// buffer is zeroed once parsed.
+	return securefile.ParseTrustedFile(ctx, path, l.trust, maxFileBytes, func(data []byte) (*Certificate, error) {
+		return parsePKCS12(data, password, hasPassword)
+	})
+}
+
+func parsePKCS12(data, password []byte, hasPassword bool) (*Certificate, error) {
 	if !hasPassword {
 		password = nil
 	}
@@ -370,16 +392,12 @@ func fromPKCS12(path string, password []byte, hasPassword bool) (*Certificate, e
 	return newCertificate(contents.certificates, nil), nil
 }
 
-func fromProvider(linux *LinuxOpenSSLProviderOptions, requirePrivateKey bool) (*Certificate, error) {
+func (l *Loader) fromProvider(ctx context.Context, linux *LinuxOpenSSLProviderOptions, requirePrivateKey bool) (*Certificate, error) {
 	if requirePrivateKey {
 		return nil, fmt.Errorf("%w: an OpenSSL provider key (%s) can't be opened by the Go port, which has no OpenSSL binding",
 			ErrUnsupported, linux.provider())
 	}
-	data, err := os.ReadFile(linux.CertificateFile)
-	if err != nil {
-		return nil, err
-	}
-	certificates, err := parseCertificates(data)
+	certificates, err := l.readCertificates(ctx, linux.CertificateFile)
 	if err != nil {
 		return nil, err
 	}

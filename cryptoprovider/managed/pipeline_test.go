@@ -1,4 +1,4 @@
-package aesgcm256
+package managed
 
 import (
 	"bytes"
@@ -18,7 +18,7 @@ const (
 
 func newTestPipeline(t *testing.T) *PipelineDataProtector {
 	t.Helper()
-	p, err := NewPipelineDataProtector(testFormatProvider{}, pipelineVersion)
+	p, err := NewPipelineDataProtector(testFormatProvider{}, pipelineVersion, hkdfguard.AES256GCM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestPipeline_OtherVersionsInstancesAndMalformedInput_Fail(t *testing.T) {
 
 func TestPipeline_KeyBase64_IsTheKey_InOneReusedBuffer(t *testing.T) {
 	key := randomKey(t)
-	p, err := newPipelineDataProtector(testFormatProvider{}, pipelineVersion, bytes.Clone(key), defaultBudget())
+	p, err := newPipelineDataProtector(testFormatProvider{}, pipelineVersion, hkdfguard.AES256GCM, bytes.Clone(key), defaultBudget())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func (f *flushRecorder) Close() error { f.closed = true; return nil }
 
 func TestPipeline_WriteDEK_WritesTheBase64KeyAsASCII_WithoutALineEnding_AndLeavesTheDestinationOpen(t *testing.T) {
 	key := randomKey(t)
-	p, err := newPipelineDataProtector(testFormatProvider{}, pipelineVersion, bytes.Clone(key), defaultBudget())
+	p, err := newPipelineDataProtector(testFormatProvider{}, pipelineVersion, hkdfguard.AES256GCM, bytes.Clone(key), defaultBudget())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func TestPipeline_WriteDEK_ReturnsAFailedWriteOrFlush(t *testing.T) {
 
 func TestPipeline_CountsAgainstTheKeysBudget(t *testing.T) {
 	budget, _ := newEncryptionBudget(1, 2)
-	p, _ := newPipelineDataProtector(testFormatProvider{}, pipelineVersion, randomKey(t), budget)
+	p, _ := newPipelineDataProtector(testFormatProvider{}, pipelineVersion, hkdfguard.AES256GCM, randomKey(t), budget)
 	defer p.Close()
 
 	formatted := pipelineEncrypt(t, p, "one", pipelineID)
@@ -267,7 +267,7 @@ func TestPipeline_CountsAgainstTheKeysBudget(t *testing.T) {
 
 func TestPipeline_Close_ZeroesTheKeyAndBase64_AndFailsLaterUse(t *testing.T) {
 	key := randomKey(t)
-	p, _ := newPipelineDataProtector(testFormatProvider{}, pipelineVersion, key, defaultBudget())
+	p, _ := newPipelineDataProtector(testFormatProvider{}, pipelineVersion, hkdfguard.AES256GCM, key, defaultBudget())
 	formatted := pipelineEncrypt(t, p, "hello", pipelineID)
 	encoded := p.KeyBase64()
 
@@ -293,7 +293,7 @@ func TestPipeline_Close_ZeroesTheKeyAndBase64_AndFailsLaterUse(t *testing.T) {
 }
 
 func TestPipeline_RequiresAFormatProvider(t *testing.T) {
-	if _, err := NewPipelineDataProtector(nil, pipelineVersion); err == nil {
+	if _, err := NewPipelineDataProtector(nil, pipelineVersion, hkdfguard.AES256GCM); err == nil {
 		t.Error("a nil format provider was accepted")
 	}
 }

@@ -8,7 +8,7 @@ require (
 	cloud.google.com/go/secretmanager v1.25.0
 	github.com/googleapis/gax-go/v2 v2.27.1
 	github.com/runsecure/hkdfguard-go v0.9.2
-	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 v0.9.2
+	github.com/runsecure/hkdfguard-go/cryptoprovider/managed v0.9.2
 	github.com/runsecure/hkdfguard-go/pipeline v0.9.2
 	google.golang.org/api v0.317.0
 	google.golang.org/grpc v1.85.1
@@ -52,7 +52,7 @@ require (
 replace (
 	github.com/runsecure/hkdfguard-go => ../..
 	github.com/runsecure/hkdfguard-go/cache/filepersecret => ../../cache/filepersecret
-	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 => ../../cryptoprovider/aesgcm256
+	github.com/runsecure/hkdfguard-go/cryptoprovider/managed => ../../cryptoprovider/managed
 	github.com/runsecure/hkdfguard-go/pipeline => ..
 	github.com/runsecure/hkdfguard-go/securefile => ../../securefile
 )

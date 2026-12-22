@@ -47,7 +47,7 @@ func TestUnixTrustedFile_RefusesAFileUnderTheSharedTempDirectory(t *testing.T) {
 
 func TestUnixTrustedFile_ReadsAFileInAPrivateDirectory_WithTheUserTrusted(t *testing.T) {
 	directory := keyFileDirectory(t)
-	for name, contents := range map[string][]byte{"secret.enc": random(40), "empty.enc": {}, "raw-key.bin": random(PlaintextKeyLength)} {
+	for name, contents := range map[string][]byte{"secret.enc": random(40), "empty.enc": {}, "raw-key.bin": random(32)} {
 		path := filepath.Join(directory, name)
 		writeUnixKeyFile(t, path, contents, 0o600)
 		got, err := ReadTrustedFile(t.Context(), path, trustThisUser(), trustedFileLimit)

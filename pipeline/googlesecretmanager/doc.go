@@ -7,7 +7,7 @@
 // secret - the folder layout cache/filepersecret reads at runtime. It is independent of
 // cache/googlesecretmanager's runtime cache, and of any key ring:
 //
-//	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3)
+//	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3, hkdfguard.DefaultAeadAlgorithm)
 //	if err != nil { ... }
 //	defer protector.Close()
 //	client, err := secretmanager.NewClient(ctx) // Application Default Credentials: Workload Identity on GKE

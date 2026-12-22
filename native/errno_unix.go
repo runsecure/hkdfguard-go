@@ -1,6 +1,6 @@
 //go:build darwin || linux
 
-package nativev1
+package native
 
 import (
 	"errors"

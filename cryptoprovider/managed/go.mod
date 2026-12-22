@@ -1,4 +1,4 @@
-module github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256
+module github.com/runsecure/hkdfguard-go/cryptoprovider/managed
 
 go 1.27.1
 
@@ -9,6 +9,7 @@ require (
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
+	golang.org/x/crypto v0.61.0
 )
 
 require (

@@ -2,7 +2,6 @@ package dek
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"strconv"
@@ -27,7 +26,10 @@ const (
 	versionPrefix = "v"
 )
 
-// DefaultFormatProvider is the enc::v<version>::<base64> wire format, identical across ports.
+// DefaultFormatProvider is the enc::v<version>::<base64> wire format, identical across ports. A
+// KeyTrackingValue's Value is already the <base64> text (the value form), so formatting and parsing
+// only copy it. Parse accepts only canonical, padded, standard base64 (hkdfguard.IsCanonicalValue),
+// the form the native library accepts, so a value the library would call malformed fails here.
 // Formatted values are capped at MaxEncryptedLength characters: Parse rejects anything longer
 // before decoding it, so oversized input can't force a large allocation ahead of any
 // cryptographic check, and Format refuses to produce a value Parse would then reject.
@@ -62,14 +64,14 @@ func (f *DefaultFormatProvider) Format(ctx context.Context, value hkdfguard.KeyT
 	diagnostics.DataProtection.LogSensitiveOperation(span, diagnostics.SpanDataProtectionFormatProviderFormat,
 		diagnostics.AttrKeyVersion.Int(value.KeyVersion), diagnostics.AttrValueLength.Int(len(value.Value)))
 
-	formatted := encPrefix + delimiter + versionPrefix + strconv.Itoa(value.KeyVersion) + delimiter + base64.StdEncoding.EncodeToString(value.Value)
+	formatted := encPrefix + delimiter + versionPrefix + strconv.Itoa(value.KeyVersion) + delimiter + string(value.Value)
 	if len(formatted) > f.maxEncryptedLength {
 		return "", recordError(span, fmt.Errorf("%w: the formatted value would be %d characters, over the %d-character limit", ErrInvalidFormat, len(formatted), f.maxEncryptedLength))
 	}
 	return formatted, nil
 }
 
-// Parse reads a stored value back into the version and ciphertext it was formatted from.
+// Parse reads a stored value back into the version and value it was formatted from.
 func (f *DefaultFormatProvider) Parse(ctx context.Context, encrypted string) (hkdfguard.KeyTrackingValue, error) {
 	_, span := diagnostics.DataProtection.Start(ctx, diagnostics.SpanDataProtectionFormatProviderParse)
 	defer span.End()
@@ -80,15 +82,11 @@ func (f *DefaultFormatProvider) Parse(ctx context.Context, encrypted string) (hk
 	if err != nil {
 		return hkdfguard.KeyTrackingValue{}, recordError(span, err)
 	}
-	value, err := base64.StdEncoding.DecodeString(payload)
-	if err != nil {
-		return hkdfguard.KeyTrackingValue{}, recordError(span, fmt.Errorf("%w: the encrypted value is not valid base64", ErrInvalidFormat))
-	}
-	return hkdfguard.KeyTrackingValue{KeyVersion: version, Value: value}, nil
+	return hkdfguard.KeyTrackingValue{KeyVersion: version, Value: []byte(payload)}, nil
 }
 
-// MaxDecryptedLength returns the decoded payload's length - an upper bound on the plaintext, since
-// AEAD ciphertext is never shorter than what it encloses - without decoding it.
+// MaxDecryptedLength returns hkdfguard.MaxPlaintextLength of the value - an upper bound on the
+// plaintext - without decoding it.
 func (f *DefaultFormatProvider) MaxDecryptedLength(ctx context.Context, encrypted string) (int, error) {
 	_, span := diagnostics.DataProtection.Start(ctx, diagnostics.SpanDataProtectionFormatProviderGetMaxDecryptedLength)
 	defer span.End()
@@ -99,11 +97,7 @@ func (f *DefaultFormatProvider) MaxDecryptedLength(ctx context.Context, encrypte
 	if err != nil {
 		return 0, recordError(span, err)
 	}
-	length, ok := base64DecodedLength(payload)
-	if !ok {
-		return 0, recordError(span, fmt.Errorf("%w: the encrypted value is not valid base64", ErrInvalidFormat))
-	}
-	return length, nil
+	return hkdfguard.MaxPlaintextLength(len(payload)), nil
 }
 
 // parseSegments splits a value into its version and base64 payload, accepting only the canonical
@@ -134,9 +128,10 @@ func (f *DefaultFormatProvider) parseSegments(encrypted string) (int, string, er
 		return 0, "", malformed
 	}
 
-	// Go's decoder skips line breaks, so whitespace is refused here rather than silently dropped.
-	if strings.ContainsAny(payload, " \t\r\n") {
-		return 0, "", malformed
+	// Canonical base64 only: padding present, unused trailing bits zero, no whitespace or URL-safe
+	// alphabet - what the native library requires.
+	if !hkdfguard.IsCanonicalValue(payload) {
+		return 0, "", fmt.Errorf("%w: the encrypted value is not canonical, padded, standard base64", ErrInvalidFormat)
 	}
 	return int(version), payload, nil
 }
@@ -152,25 +147,6 @@ func isCanonicalInteger(s string) bool {
 		}
 	}
 	return true
-}
-
-// base64DecodedLength validates padded standard base64 by its characters alone, without decoding
-// it, and returns the length it decodes to.
-func base64DecodedLength(s string) (int, bool) {
-	if len(s)%4 != 0 {
-		return 0, false
-	}
-	padding := len(s) - len(strings.TrimRight(s, "="))
-	if padding > 2 {
-		return 0, false
-	}
-	for i := 0; i < len(s)-padding; i++ {
-		c := s[i]
-		if !('A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '+' || c == '/') {
-			return 0, false
-		}
-	}
-	return len(s)/4*3 - padding, true
 }
 
 func recordError(span trace.Span, err error) error {

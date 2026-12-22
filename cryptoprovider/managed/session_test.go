@@ -1,4 +1,4 @@
-package aesgcm256
+package managed
 
 import (
 	"bytes"
@@ -16,7 +16,7 @@ import (
 
 func newTestSession(t *testing.T, key []byte) *session {
 	t.Helper()
-	s, err := newSession(key, defaultBudget(), nil)
+	s, err := newSession(hkdfguard.AES256GCM, key, defaultBudget(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func newTestSession(t *testing.T, key []byte) *session {
 func encryptWith(t *testing.T, s *session, plaintext, aad []byte) []byte {
 	t.Helper()
 	result := make([]byte, len(plaintext)+Overhead)
-	n, ok, err := s.tryEncrypt(context.Background(), bytes.Clone(plaintext), aad, result)
+	n, ok, err := s.trySeal(context.Background(), bytes.Clone(plaintext), aad, result)
 	if !ok || err != nil || n != len(result) {
 		t.Fatalf("tryEncrypt = %d, %v, %v", n, ok, err)
 	}
@@ -35,7 +35,7 @@ func encryptWith(t *testing.T, s *session, plaintext, aad []byte) []byte {
 }
 
 func decryptWith(s *session, ciphertext, aad, result []byte) (int, error) {
-	n, ok, err := s.tryDecrypt(context.Background(), ciphertext, aad, result)
+	n, ok, err := s.tryOpen(context.Background(), ciphertext, aad, result)
 	if !ok {
 		return 0, hkdfguard.ErrClosed
 	}
@@ -94,11 +94,11 @@ func TestSession_BadLengths_AreRefused(t *testing.T) {
 	s := newTestSession(t, randomKey(t))
 	ciphertext := encryptWith(t, s, []byte("hello"), nil)
 
-	if _, ok, err := s.tryEncrypt(context.Background(), []byte("hello"), nil, make([]byte, 5+Overhead-1)); !ok || !errors.Is(err, ErrInvalidLength) {
+	if _, ok, err := s.trySeal(context.Background(), []byte("hello"), nil, make([]byte, 5+Overhead-1)); !ok || !errors.Is(err, ErrInvalidLength) {
 		t.Errorf("small encrypt result: %v", err)
 	}
 	for _, short := range [][]byte{nil, make([]byte, Overhead-1)} {
-		if _, err := decryptWith(s, short, nil, make([]byte, 4)); !errors.Is(err, ErrInvalidLength) {
+		if _, err := decryptWith(s, short, nil, make([]byte, 4)); !errors.Is(err, ErrMalformedValue) {
 			t.Errorf("short ciphertext (%d): %v", len(short), err)
 		}
 	}
@@ -109,7 +109,7 @@ func TestSession_BadLengths_AreRefused(t *testing.T) {
 
 func TestSession_RefusesABadKey(t *testing.T) {
 	for _, key := range [][]byte{make([]byte, 16), make([]byte, 33), make([]byte, KeySize) /* all zero */} {
-		if _, err := newSession(key, defaultBudget(), nil); err == nil {
+		if _, err := newSession(hkdfguard.AES256GCM, key, defaultBudget(), nil); err == nil {
 			t.Errorf("a %d-byte key (zero: %v) was accepted", len(key), hkdfguard.IsZero(key))
 		}
 	}
@@ -134,9 +134,9 @@ func TestSession_EncryptZeroesThePlaintext_EvenOnFailure(t *testing.T) {
 	s := newTestSession(t, randomKey(t))
 
 	ok := []byte("secret")
-	s.tryEncrypt(context.Background(), ok, nil, make([]byte, 64))
+	s.trySeal(context.Background(), ok, nil, make([]byte, 64))
 	failed := []byte("secret")
-	s.tryEncrypt(context.Background(), failed, nil, make([]byte, 1))
+	s.trySeal(context.Background(), failed, nil, make([]byte, 1))
 
 	if !hkdfguard.IsZero(ok) || !hkdfguard.IsZero(failed) {
 		t.Errorf("plaintext left as %q and %q", ok, failed)
@@ -146,7 +146,7 @@ func TestSession_EncryptZeroesThePlaintext_EvenOnFailure(t *testing.T) {
 func TestSession_Close_ZeroesTheKey_AndLaterOperationsTouchNothing(t *testing.T) {
 	key := randomKey(t)
 	budget := defaultBudget()
-	s, _ := newSession(key, budget, nil)
+	s, _ := newSession(hkdfguard.AES256GCM, key, budget, nil)
 	ciphertext := encryptWith(t, s, []byte("x"), nil)
 	countBefore := budget.count.Load()
 
@@ -157,13 +157,13 @@ func TestSession_Close_ZeroesTheKey_AndLaterOperationsTouchNothing(t *testing.T)
 		t.Error("the key was not zeroed")
 	}
 	plaintext := []byte("still here")
-	if _, ok, _ := s.tryEncrypt(context.Background(), plaintext, nil, make([]byte, 64)); ok {
+	if _, ok, _ := s.trySeal(context.Background(), plaintext, nil, make([]byte, 64)); ok {
 		t.Error("tryEncrypt ran on a closed session")
 	}
 	if string(plaintext) != "still here" || budget.count.Load() != countBefore {
 		t.Error("a refused tryEncrypt touched the plaintext or the count")
 	}
-	if _, ok, _ := s.tryDecrypt(context.Background(), ciphertext, nil, make([]byte, 4)); ok {
+	if _, ok, _ := s.tryOpen(context.Background(), ciphertext, nil, make([]byte, 4)); ok {
 		t.Error("tryDecrypt ran on a closed session")
 	}
 }
@@ -182,7 +182,7 @@ func TestSession_ConcurrentOperations_EachUseAFreshNonce_AndRoundTrip(t *testing
 				value := make([]byte, 4)
 				binary.LittleEndian.PutUint32(value, uint32(w*perWorker+i))
 				ciphertext := make([]byte, 4+Overhead)
-				if _, _, err := s.tryEncrypt(context.Background(), bytes.Clone(value), nil, ciphertext); err != nil {
+				if _, _, err := s.trySeal(context.Background(), bytes.Clone(value), nil, ciphertext); err != nil {
 					t.Error(err)
 					return
 				}
@@ -200,7 +200,7 @@ func TestSession_ConcurrentOperations_EachUseAFreshNonce_AndRoundTrip(t *testing
 }
 
 func TestSession_WithSensitiveLoggingEnabled_StillRoundTrips(t *testing.T) {
-	telemetry := diagnostics.CryptoProviderAESGCM256
+	telemetry := diagnostics.CryptoProviderManaged
 	original := telemetry.SensitiveLoggingEnabled()
 	telemetry.SetSensitiveLogging(true)
 	t.Cleanup(func() { telemetry.SetSensitiveLogging(original) })
@@ -296,15 +296,5 @@ func TestBudget_InvalidThresholdOrLimit_IsRefused(t *testing.T) {
 		if _, err := newEncryptionBudget(c[0], c[1]); err == nil {
 			t.Errorf("threshold %d, limit %d accepted", c[0], c[1])
 		}
-	}
-}
-
-func TestBudgetFor_IsSharedPerKey(t *testing.T) {
-	key := randomKey(t)
-	if budgetFor(key) != budgetFor(bytes.Clone(key)) {
-		t.Error("the same key got two budgets")
-	}
-	if budgetFor(key) == budgetFor(randomKey(t)) {
-		t.Error("two keys share a budget")
 	}
 }

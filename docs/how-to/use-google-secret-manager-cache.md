@@ -55,8 +55,7 @@ doesn't exist, so a missing secret the identity may not access is an error, not 
 
 The client signs in with Application Default Credentials (ADC): the attached service account
 deployed (Compute Engine, Cloud Run, GKE Workload Identity), Workload Identity Federation outside
-Google Cloud, `gcloud auth application-default login` on a developer machine. See
-[Wrap keys with Google Cloud KMS](use-google-kms.md#3-give-the-process-a-credential).
+Google Cloud, `gcloud auth application-default login` on a developer machine.
 
 ## 3. Create the cache
 
@@ -71,8 +70,7 @@ go get github.com/runsecure/hkdfguard-go github.com/runsecure/hkdfguard-go/cache
 > then, add `replace` directives pointing at a checkout of `hkdfguard-go` (the root and
 > `cache/googlesecretmanager`).
 
-Build the key ring as usual (see [Wrap keys with Google Cloud KMS](use-google-kms.md), or the
-native wrapper), then:
+Build the key ring as usual (`dek.Build`; see [Getting started](../getting-started.md)), then:
 
 ```go
 client, err := secretmanager.NewClient(ctx) // Application Default Credentials, over gRPC
@@ -180,7 +178,7 @@ one that drops them still works, but the receive buffer is left uncleared.
   decryption buffers, and - if a gRPC compressor such as `google.golang.org/grpc/encoding/gzip` is
   registered in the process, so that Google may compress responses - the compressed bytes gRPC
   frees itself. Over REST: the JSON response body the client reads into a buffer of its own, and the
-  base64 text it decodes from. Those live until garbage-collected. `nativev1.HardenProcess()` keeps
+  base64 text it decodes from. Those live until garbage-collected. `native.HardenProcess()` keeps
   a debugger or crash dump away from them; nothing keeps them out of the process's heap.
 - **No refresh.** A cached value is kept for the life of the cache, always the version that was
   `latest` when it was fetched. A new version is picked up by a new cache.

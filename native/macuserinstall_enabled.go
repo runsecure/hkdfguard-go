@@ -1,6 +1,6 @@
 //go:build hkdfguard_macos_user_install
 
-package nativev1
+package native
 
 // macUserInstallAllowed is true because this binary was built with the
 // hkdfguard_macos_user_install tag: on macOS it also loads the per-user install, which anything

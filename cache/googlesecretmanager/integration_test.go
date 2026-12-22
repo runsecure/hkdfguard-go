@@ -13,7 +13,7 @@ import (
 
 	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/internal/gsmcheck"
-	"github.com/runsecure/hkdfguard-go/internal/kmstest"
+	"github.com/runsecure/hkdfguard-go/internal/testsettings"
 )
 
 // Real calls against a secret the caller provides, named in google.test.properties at the
@@ -39,13 +39,13 @@ const (
 )
 
 // setting is name's value from the environment, else from the settings file at the repository root
-// (shared with keywrapping/googlekms's integration tests); "" if neither sets it.
+// (shared with the other Google integration tests); "" if neither sets it.
 func setting(t *testing.T, name string) string {
 	t.Helper()
 	if value := os.Getenv(name); value != "" {
 		return value
 	}
-	return kmstest.Settings(t, settingsFile)[name]
+	return testsettings.Settings(t, settingsFile)[name]
 }
 
 // configuredSecret is the real secret's project and ID, from its resource name,

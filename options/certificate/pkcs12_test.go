@@ -98,9 +98,9 @@ func TestOtherToolsPKCS12Files_AreRead(t *testing.T) {
 // Through the Loader, a fixture loads from a path, with the password from the source.
 func TestAnOpenSSLPfx_LoadsThroughTheLoader_AndServesTLS(t *testing.T) {
 	leaf := fixtureCertificate(t, "rsa.crt")
-	loader := newLoader(newFakePasswords(), LoaderOptions{Now: func() time.Time { return leaf.NotBefore.Add(time.Hour) }},
+	loader := newLoader(newFakePasswords(), LoaderOptions{Now: func() time.Time { return leaf.NotBefore.Add(time.Hour) }, FileTrust: testTrust},
 		newValidatorFor(platformWindows), nil)
-	path, _ := filepath.Abs(filepath.Join("testdata", "openssl-aes.pfx"))
+	path := writeFile(t, "openssl-aes.pfx", readFixture(t, "openssl-aes.pfx"))
 
 	c := mustLoad(t, loader, pfxOptions(path, "tls-password", false, true))
 

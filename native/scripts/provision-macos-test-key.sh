@@ -15,7 +15,7 @@
 # Run it as the account that runs the tests, never with sudo: in the native library's legacy
 # keychain mode the KEK lives in the login keychain of whoever provisions it.
 #
-# Then, from keywrapping/nativev1, the native tests find the service by themselves:
+# Then, from native/ and integration/, the native tests find the service by themselves:
 #
 #   CGO_ENABLED=1 go test ./...
 #
@@ -24,7 +24,7 @@
 # "Always Allow". From a session with no UI (ssh, a CI agent) the library reports
 # KEK_ACCESS_DENIED (-18) instead, so run the tests from a logged-in session.
 #
-# Usage (from keywrapping/nativev1):
+# Usage (from native/):
 #   scripts/provision-macos-test-key.sh            # provision
 #   scripts/provision-macos-test-key.sh --remove   # retire the test KEK, by the fingerprint status reports
 #
@@ -99,7 +99,7 @@ service_status
 
 cat <<EOT
 
-Done. Run the native integration tests from keywrapping/nativev1; they find ${SERVICE} by themselves:
+Done. Run the native integration tests from native/ and integration/; they find ${SERVICE} by themselves:
 
   CGO_ENABLED=1 go test ./...
 

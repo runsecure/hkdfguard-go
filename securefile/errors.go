@@ -7,41 +7,38 @@ import (
 )
 
 var (
-	// ErrUntrusted reports a key file (or a file ReadTrustedFile reads) whose location is not
+	// ErrUntrusted reports a file ReadTrustedFile or ParseTrustedFile reads whose location is not
 	// trusted: it, or a folder above it, is owned or modifiable by an account that is neither an
 	// administrator nor named by the KeyFileTrust, or its path runs through something that could
 	// redirect it. A *KeyFileError carrying it also matches fs.ErrPermission, as every port reports
 	// such a file.
-	ErrUntrusted = errors.New("securefile: key file is not trusted")
+	ErrUntrusted = errors.New("securefile: file is not trusted")
 
-	// ErrBusy reports a key file (or a file ReadTrustedFile reads) another process has open for
+	// ErrBusy reports a file ReadTrustedFile or ParseTrustedFile reads another process has open for
 	// writing (Windows).
-	ErrBusy = errors.New("securefile: key file is open for writing by another process")
+	ErrBusy = errors.New("securefile: file is open for writing by another process")
 
 	// ErrTooLarge reports a file ReadTrustedFile or ParseTrustedFile refused for being longer than
-	// the most its caller allows. A key file over hkdfguard.MaxWrappedKeyBytes is
-	// hkdfguard.ErrInvalidKeyFile instead, as in every port.
+	// the most its caller allows.
 	ErrTooLarge = errors.New("securefile: file is larger than its limit")
 
-	// ErrUnsupportedPlatform reports a platform key files (and trusted files) are not read on: anything but Windows,
+	// ErrUnsupportedPlatform reports a platform trusted files are not read on: anything but Windows,
 	// Linux and Apple silicon macOS.
 	ErrUnsupportedPlatform = errors.New("securefile: unsupported platform")
 
 	// ErrInvalidTrust reports a KeyFileTrust naming a Windows principal that is not a security
 	// identifier, or one every account (or every signed-in one) is in.
-	ErrInvalidTrust = errors.New("securefile: invalid key file trust")
+	ErrInvalidTrust = errors.New("securefile: invalid file trust")
 )
 
-// KeyFileError reports a key file ReadTrustedKeyFile - or a file ReadTrustedFile or
-// ParseTrustedFile - refused or could not read. It unwraps to the error a caller can act on, so
+// KeyFileError reports a file ReadTrustedFile or ParseTrustedFile refused or could not read. (The
+// name is kept from when this package read key files too.) It unwraps to the error a caller can act on, so
 // errors.Is works without parsing the message:
 //
 //   - fs.ErrNotExist: the file, or a folder on its path, does not exist.
 //   - fs.ErrPermission: this account may not read it - or, together with ErrUntrusted, its location
 //     is not trusted (the message says "is not trusted" and names what).
-//   - hkdfguard.ErrInvalidKeyFile: it is empty, larger than hkdfguard.MaxWrappedKeyBytes, or holds
-//     what looks like an unwrapped key (ReadTrustedKeyFile only).
-//   - ErrTooLarge: it is longer than the caller's limit (ReadTrustedFile and ParseTrustedFile only).
+//   - ErrTooLarge: it is longer than the caller's limit.
 //   - ErrBusy: another process has it open for writing (Windows).
 //   - anything else: the system's own error (a syscall.Errno).
 type KeyFileError struct {

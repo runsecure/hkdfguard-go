@@ -1,7 +1,10 @@
 package vaultcheck
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -63,5 +66,55 @@ func TestTLSVerification_RefusesOnlyATransportThatSkipsIt(t *testing.T) {
 		if tc.refused && !strings.Contains(reason, "VAULT_SKIP_VERIFY") {
 			t.Errorf("%s: the reason doesn't say how to fix it: %q", name, reason)
 		}
+	}
+}
+
+func TestAddress_NeverQuotesCredentials_QueriesOrFragments(t *testing.T) {
+	for _, address := range []string{
+		"https://user:hunter2@vault.example.com:8200",
+		"https://vault.example.com:8200/?token=hunter2",
+		"https://vault.example.com:8200/#hunter2",
+		"http://user:hunter2@vault.example.com:8200",
+		"::hunter2::not a url",
+		"vault.example.com/hunter2",
+	} {
+		reason := Address(address)
+		if reason == "" || strings.Contains(reason, "hunter2") {
+			t.Errorf("Address(%q) = %q", address, reason)
+		}
+	}
+	if reason := Address("http://vault.example.com:8200/v1"); !strings.Contains(reason, "'http://vault.example.com:8200/v1'") {
+		t.Errorf("an address with nothing to hide is named: %q", reason)
+	}
+}
+
+func TestAddress_TakesLocalhostOverHTTP_OnlyWhenItResolvesToLoopbackAlone(t *testing.T) {
+	answers := map[string][]net.IPAddr{
+		"loopback only": {{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("::1")}},
+		"one elsewhere": {{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("203.0.113.7")}},
+		"elsewhere":     {{IP: net.ParseIP("203.0.113.7")}},
+		"nothing":       nil,
+	}
+	previous := lookupHost
+	t.Cleanup(func() { lookupHost = previous })
+
+	for name, answer := range answers {
+		lookupHost = func(context.Context, string) ([]net.IPAddr, error) { return answer, nil }
+		accepted := Address("http://localhost:8200") == ""
+		if accepted != (name == "loopback only") {
+			t.Errorf("%s: accepted = %v", name, accepted)
+		}
+	}
+
+	lookupHost = func(context.Context, string) ([]net.IPAddr, error) { return nil, errors.New("no resolver") }
+	if Address("http://localhost:8200") == "" {
+		t.Error("a failed lookup was accepted")
+	}
+	// An IP address is never resolved, and https is never resolved at all.
+	if Address("http://127.0.0.1:8200") != "" || Address("http://[::1]:8200") != "" || Address("https://localhost:8200") != "" {
+		t.Error("a loopback IP or https was refused")
+	}
+	if Address("http://loopback:8200") == "" || Address("http://localhost.example.com:8200") == "" {
+		t.Error("another name was taken as loopback")
 	}
 }

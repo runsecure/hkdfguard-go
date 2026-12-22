@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import (
 	"strings"
@@ -35,14 +35,14 @@ func hkdfguardStanza(status, architecture, version string) string {
 		"\nMulti-Arch: same\nVersion: " + version + "\nDescription: HkdfGuard native KMS library"
 }
 
-func TestLinuxTheMinimumVersion_IsZeroNineTwo(t *testing.T) {
-	if linuxMinimumLibraryVersion != [3]uint16{0, 9, 2} {
-		t.Errorf("minimum is %v, want 0.9.2", linuxMinimumLibraryVersion)
+func TestLinuxTheMinimumVersion_IsZeroNineFour(t *testing.T) {
+	if linuxMinimumLibraryVersion != [3]uint16{0, 9, 4} {
+		t.Errorf("minimum is %v, want 0.9.4", linuxMinimumLibraryVersion)
 	}
 }
 
 func TestLinuxRequireMinimumVersion_AcceptsTheMinimumAndAbove(t *testing.T) {
-	for _, version := range []string{"0.9.2", "0.9.2-1", "0.9.2-1ubuntu1~24.04", "1:0.9.2-1", "0.9.2+build.7-1", "0.9.2.1", "0.9.3~rc1", "0.9.10", "0.10.0-1", "1.0.0"} {
+	for _, version := range []string{"0.9.4", "0.9.4-1", "0.9.4-1ubuntu1~24.04", "1:0.9.4-1", "0.9.4+build.7-1", "0.9.4.1", "0.9.5~rc1", "0.9.10", "0.10.0-1", "1.0.0"} {
 		status := dpkgStatus(hkdfguardStanza("install ok installed", "amd64", version))
 		if err := linuxRequireMinimumVersion(linuxTestLibrary, "amd64", status); err != nil {
 			t.Errorf("%s: %v", version, err)
@@ -53,19 +53,19 @@ func TestLinuxRequireMinimumVersion_AcceptsTheMinimumAndAbove(t *testing.T) {
 // apt-mark hold changes only the selection, the first word of Status: the package is still installed.
 func TestLinuxRequireMinimumVersion_AcceptsAnInstalledPackageWhateverItsSelection(t *testing.T) {
 	for _, status := range []string{"install ok installed", "hold ok installed", "deinstall ok installed", "purge ok installed", "unknown ok installed"} {
-		if err := linuxRequireMinimumVersion(linuxTestLibrary, "amd64", dpkgStatus(hkdfguardStanza(status, "amd64", "0.9.2-1"))); err != nil {
+		if err := linuxRequireMinimumVersion(linuxTestLibrary, "amd64", dpkgStatus(hkdfguardStanza(status, "amd64", "0.9.4-1"))); err != nil {
 			t.Errorf("%q: %v", status, err)
 		}
 	}
 	// ...but a held package older than the minimum is refused like any other.
-	requireUntrusted(t, linuxRequireMinimumVersion(linuxTestLibrary, "amd64", dpkgStatus(hkdfguardStanza("hold ok installed", "amd64", "0.9.1-1"))),
+	requireUntrusted(t, linuxRequireMinimumVersion(linuxTestLibrary, "amd64", dpkgStatus(hkdfguardStanza("hold ok installed", "amd64", "0.9.3-1"))),
 		"older than the minimum")
 }
 
 func TestLinuxRequireMinimumVersion_RefusesAnOlderPackage(t *testing.T) {
-	for _, version := range []string{"0.9.1", "0.9.1-9", "0.9.0", "0.8.65535", "0.0.0", "0.9.2~rc1", "0.9.2~rc1-1", "9:0.9.1-1"} {
+	for _, version := range []string{"0.9.3", "0.9.3-9", "0.9.2", "0.9.1", "0.9.0", "0.8.65535", "0.0.0", "0.9.4~rc1", "0.9.4~rc1-1", "9:0.9.3-1"} {
 		status := dpkgStatus(hkdfguardStanza("install ok installed", "amd64", version))
-		requireUntrusted(t, linuxRequireMinimumVersion(linuxTestLibrary, "amd64", status), "older than the minimum", "0.9.2", version, linuxTestLibrary)
+		requireUntrusted(t, linuxRequireMinimumVersion(linuxTestLibrary, "amd64", status), "older than the minimum", "0.9.4", version, linuxTestLibrary)
 	}
 }
 

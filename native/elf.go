@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import (
 	"bytes"

@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import (
 	"errors"
@@ -545,6 +545,26 @@ func TestLinuxParseListing_ReturnsEveryFile_SkippingTheVDSO(t *testing.T) {
 	want := []string{"/lib/x86_64-linux-gnu/libtss2-esys.so.0", "/usr/lib/libpreloaded.so", "/lib/x86_64-linux-gnu/libc.so.6", "/lib64/ld-linux-x86-64.so.2"}
 	if !slices.Equal(paths, want) {
 		t.Errorf("paths = %v, want %v", paths, want)
+	}
+}
+
+// The arm64 dynamic linker lists an entry with no name at all as a bare "(0x...)": not a file.
+func TestLinuxParseListing_SkipsANamelessEntry(t *testing.T) {
+	output := "\tlinux-vdso.so.1 (0x0000ffff8a5f2000)\n" +
+		"\t(0x0000FFFF8A5F0000)\n" +
+		"\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff8a200000)\n" +
+		"\t/lib/ld-linux-aarch64.so.1 (0x0000ffff8a600000)\n"
+	paths, err := linuxParseListing("lib", output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/lib/aarch64-linux-gnu/libc.so.6", "/lib/ld-linux-aarch64.so.1"}
+	if !slices.Equal(paths, want) {
+		t.Errorf("paths = %v, want %v", paths, want)
+	}
+	// Only hex digits between the parentheses: anything else is a line it can't read.
+	for _, line := range []string{"(0x)", "(0xzz)", "(0x1000", "(1000)", "(0x10 00)"} {
+		requireUntrusted(t, firstError(linuxParseListing("lib", "\t"+line+"\n")), "doesn't understand")
 	}
 }
 

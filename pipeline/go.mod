@@ -7,7 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/runsecure/hkdfguard-go v0.9.2
 	github.com/runsecure/hkdfguard-go/cache/filepersecret v0.9.2
-	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 v0.9.2
+	github.com/runsecure/hkdfguard-go/cryptoprovider/managed v0.9.2
 )
 
 require (
@@ -20,12 +20,13 @@ require (
 	go.opentelemetry.io/otel/log v1.48.0 // indirect
 	go.opentelemetry.io/otel/metric v1.48.0 // indirect
 	go.opentelemetry.io/otel/trace v1.48.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
 
 replace (
 	github.com/runsecure/hkdfguard-go => ..
 	github.com/runsecure/hkdfguard-go/cache/filepersecret => ../cache/filepersecret
-	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 => ../cryptoprovider/aesgcm256
+	github.com/runsecure/hkdfguard-go/cryptoprovider/managed => ../cryptoprovider/managed
 	github.com/runsecure/hkdfguard-go/securefile => ../securefile
 )

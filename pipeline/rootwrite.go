@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 )
 
 // openFolderRoot creates folder if it doesn't exist and opens it as an os.Root, so every file
@@ -18,8 +20,48 @@ func openFolderRoot(folder string) (*os.Root, error) {
 	return os.OpenRoot(folder)
 }
 
+// requireAbsent fails, naming them, when any of fileNames is already an entry of root's folder,
+// ignoring ASCII case.
+func requireAbsent(root *os.Root, folder string, fileNames []string) error {
+	directory, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	entries, err := directory.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	present := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		present[asciiLower(entry.Name())] = entry.Name()
+	}
+	var found []string
+	for _, name := range fileNames {
+		if existing, ok := present[asciiLower(name)]; ok {
+			found = append(found, existing)
+		}
+	}
+	if len(found) > 0 {
+		return &fs.PathError{Op: "write", Path: folder,
+			Err: fmt.Errorf("%w: nothing was written, since the folder already holds %s", fs.ErrExist, strings.Join(found, ", "))}
+	}
+	return nil
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
 // writeInRoot writes data as the file name in root, atomically: to a new temporary file beside it,
-// flushed to disk, then renamed over name.
+// flushed to disk, then renamed over name - or, when replace is false, linked to name, which fails
+// if anything is there (see placeNew).
 //
 // Going through root, neither file can be reached by a path leading outside root's folder, whatever
 // symbolic links, junctions or mount points have been planted in it; and the rename replaces the
@@ -30,9 +72,11 @@ func openFolderRoot(folder string) (*os.Root, error) {
 // The file is new, so it keeps none of a replaced file's owner or ACL: it is given the replaced
 // regular file's permission bits, or fileMode less the umask, and inherits the folder's ACL where
 // the platform has them.
-func writeInRoot(root *os.Root, name string, data []byte) (err error) {
+func writeInRoot(root *os.Root, name string, data []byte, replace bool) (err error) {
 	mode := os.FileMode(fileMode)
-	if existing, statErr := root.Lstat(name); statErr == nil && existing.Mode().IsRegular() {
+	if !replace {
+		// Nothing to keep the permissions of.
+	} else if existing, statErr := root.Lstat(name); statErr == nil && existing.Mode().IsRegular() {
 		mode = existing.Mode().Perm()
 	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 		return statErr
@@ -68,7 +112,46 @@ func writeInRoot(root *os.Root, name string, data []byte) (err error) {
 	if err = file.Close(); err != nil {
 		return err
 	}
-	return root.Rename(temporary, name)
+	if replace {
+		return root.Rename(temporary, name)
+	}
+	return placeNew(root, temporary, name, data, mode)
+}
+
+// placeNew puts the written temporary file at name without replacing anything there: a hard link,
+// which fails if name exists, then the temporary name removed. Where the filesystem has no hard
+// links, name is created exclusively and written instead. The temporary file is always removed.
+func placeNew(root *os.Root, temporary, name string, data []byte, mode os.FileMode) (err error) {
+	defer func() {
+		if removeErr := root.Remove(temporary); err == nil && removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			err = removeErr
+		}
+	}()
+	linkErr := root.Link(temporary, name)
+	switch {
+	case linkErr == nil:
+		return nil
+	case errors.Is(linkErr, fs.ErrExist):
+		return fmt.Errorf("%s was not replaced: %w", name, linkErr)
+	}
+	// No hard links here: an exclusive create refuses an existing name just the same.
+	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("%s was not replaced: %w", name, err)
+		}
+		return fmt.Errorf("%w (and linking it failed: %v)", err, linkErr)
+	}
+	if _, err = file.Write(data); err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = root.Remove(name)
+	}
+	return err
 }
 
 // temporaryName is a name, beside name, that no other writer and no secret's file has: '.', name,

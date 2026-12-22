@@ -4,19 +4,17 @@ package securefile
 
 import (
 	"bytes"
-	"encoding/base64"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/keyfiledir"
 )
 
-// ReadTrustedKeyFile against real files on Linux and macOS. A key file this user writes must be in
+// ReadTrustedFile against real files on Linux and macOS. A key file this user writes must be in
 // a directory whose whole chain is root's or this user's and writable by neither group nor others
 // - so never under /tmp, /var/tmp or /dev/shm, where t.TempDir() puts its directories on Linux.
 // keyFileDirectory finds one (see keyfiledir.New), or skips the test saying why.
@@ -44,7 +42,7 @@ func writeUnixKeyFile(t *testing.T, path string, contents []byte, mode os.FileMo
 
 func readUnix(t *testing.T, path string, trust KeyFileTrust) ([]byte, error) {
 	t.Helper()
-	return ReadTrustedKeyFile(t.Context(), path, trust)
+	return ReadTrustedFile(t.Context(), path, trust, 4096)
 }
 
 func TestUnixKeyFile_RefusesAFileUnderTheSharedTempDirectory(t *testing.T) {
@@ -182,13 +180,6 @@ func TestUnixKeyFile_RefusesAWorldWritableFile_WhateverIsTrusted(t *testing.T) {
 	requireKeyFileError(t, err, ErrUntrusted, "writable by every user")
 }
 
-func TestUnixKeyFile_RefusesAPlaintextKeyOnceItsLocationPasses(t *testing.T) {
-	path := filepath.Join(keyFileDirectory(t), "v1.key")
-	writeUnixKeyFile(t, path, []byte(base64.StdEncoding.EncodeToString(random(32))+"\n"), 0o600)
-	_, err := readUnix(t, path, trustThisUser())
-	requireKeyFileError(t, err, hkdfguard.ErrInvalidKeyFile, "unwrapped")
-}
-
 func TestUnixKeyFile_RefusesADirectoryAsNotARegularFile(t *testing.T) {
 	_, err := readUnix(t, keyFileDirectory(t), trustThisUser())
 	requireKeyFileError(t, err, ErrUntrusted, "not a regular file")
@@ -201,33 +192,5 @@ func TestUnixKeyFile_RefusesAFileThisAccountMayNotRead(t *testing.T) {
 	path := filepath.Join(keyFileDirectory(t), "v1.key")
 	writeUnixKeyFile(t, path, wrapped(), 0o200) // write-only
 	_, err := readUnix(t, path, trustThisUser())
-	requireKeyFileError(t, err, fs.ErrPermission, "Could not open key file", "EACCES")
-}
-
-func TestUnixKeyFile_ReportsTheModificationTimeOfTheFileItRead(t *testing.T) {
-	key := wrapped()
-	path := filepath.Join(keyFileDirectory(t), "v1.key")
-	writeUnixKeyFile(t, path, key, 0o600)
-	written := time.Now().Add(-400 * 24 * time.Hour).Truncate(time.Second)
-	if err := os.Chtimes(path, written, written); err != nil {
-		t.Fatal(err)
-	}
-
-	got, modified, err := ReadTrustedKeyFileWithModTime(t.Context(), path, trustThisUser())
-
-	if err != nil || !bytes.Equal(got, key) {
-		t.Fatalf("read %x, %v; want the key", got, err)
-	}
-	if !modified.Equal(written) {
-		t.Errorf("modified %v, want %v", modified, written)
-	}
-}
-
-func TestUnixKeyFile_ARefusedFile_ReportsNoModificationTime(t *testing.T) {
-	_, modified, err := ReadTrustedKeyFileWithModTime(t.Context(), "/hkdfguard-missing/v1.key", trustThisUser())
-
-	requireKeyFileError(t, err, fs.ErrNotExist)
-	if !modified.IsZero() {
-		t.Errorf("modified %v for a file that was not read", modified)
-	}
+	requireKeyFileError(t, err, fs.ErrPermission, "Could not open file", "EACCES")
 }

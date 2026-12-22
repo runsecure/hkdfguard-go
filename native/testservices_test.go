@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 // The services the native integration tests run against, and how they are chosen - shared by
 // every platform's test files and checked against the provisioning scripts in scripts_test.go.

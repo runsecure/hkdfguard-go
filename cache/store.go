@@ -21,11 +21,12 @@
 // Every value is encrypted under its KeyRing's current key when stored, and its entry records that
 // key's version, so a cache follows key rotation while earlier values stay readable. A ring that
 // rotates ephemeral keys also retires them (dek.Config.EphemeralKeyRetention), and a value under a
-// retired key can't be read again, so a cache keeps its values off retiring keys: reading a value
-// that is under an earlier key re-encrypts it under the current one, and a value whose key is
-// already gone is fetched again from the cache's Source or secret store. Only a Cache with no
-// Source can lose one - a value added by the application and then not read from one rotation
-// until its key is retired fails with hkdfguard.ErrKeyNotFound until it is added again. Every value
+// retired key can't be read again, so a cache keeps its values off retiring keys: a Cache
+// re-encrypts every value under the new key each time its ring rotates (hkdfguard.RotationNotifier),
+// while the old key still decrypts; reading a value that is under an earlier key re-encrypts it under
+// the current one; and a value whose key is already gone is fetched again from the cache's Source or
+// secret store. A Cache value whose re-encryption failed and that is not read before its key retires
+// fails with hkdfguard.ErrKeyNotFound until it is added again. Every value
 // is bound to its name (see hkdfguard.CacheAAD): a ciphertext that ends up under another name fails
 // authentication rather than decrypting as that name's value. Names match ignoring ASCII case
 // only. Nothing here holds plaintext beyond a single call; only ciphertext is retained.
@@ -199,6 +200,45 @@ func (s *store) moveToCurrentKey(ctx context.Context, name string, entry *hkdfgu
 	s.entries.CompareAndSwap(matchKey(name), entry, fresh)
 }
 
+type reEncryptFailure struct {
+	name string // the entry's match key
+	err  error
+}
+
+// reEncryptUnderCurrentKey re-encrypts, under the ring's current key, every entry whose version is
+// older than the current one but still registered, so it outlives that version's retirement. Each
+// entry is replaced only if it is still the one read, so a value stored meanwhile is kept. An entry
+// that fails is left as it was and its failure returned; the rest are still re-encrypted. Each
+// plaintext is zeroed once re-encrypted.
+func (s *store) reEncryptUnderCurrentKey(ctx context.Context) []reEncryptFailure {
+	current, err := s.ring.CurrentVersion()
+	if err != nil {
+		return nil
+	}
+	var failures []reEncryptFailure
+	s.entries.Range(func(k, e any) bool {
+		key, entry := k.(string), e.(*hkdfguard.KeyTrackingValue)
+		if entry.KeyVersion == current || s.retired(ctx, entry) {
+			return true
+		}
+		// The match key authenticates exactly as the name it was stored under (see entries).
+		plaintext := make([]byte, hkdfguard.MaxPlaintextLength(len(entry.Value)))
+		n, err := s.decryptStored(ctx, key, entry, plaintext)
+		var fresh *hkdfguard.KeyTrackingValue
+		if err == nil {
+			fresh, err = s.encrypt(ctx, key, plaintext[:n]) // zeroes plaintext[:n]
+		}
+		hkdfguard.Wipe(plaintext)
+		if err != nil {
+			failures = append(failures, reEncryptFailure{name: key, err: err})
+			return true
+		}
+		s.entries.CompareAndSwap(key, e, fresh)
+		return true
+	})
+	return failures
+}
+
 // populateMiss fills the entry for name - stored under key - from populate or the Source, and
 // reports whether anything was stored. Concurrent misses on one key share one Source fetch.
 func (s *store) populateMiss(ctx context.Context, key, name string) (bool, error) {
@@ -337,12 +377,12 @@ func (s *store) decryptStored(ctx context.Context, name string, entry *hkdfguard
 	return key.Decrypt(ctx, entry.Value, aad, result)
 }
 
-// maxDecryptedLength returns the stored ciphertext's length - an upper bound on the plaintext - and
-// false when no value is stored under name.
+// maxDecryptedLength returns an upper bound on the plaintext of the value stored under name, from
+// its value's length, and false when no value is stored under it.
 func (s *store) maxDecryptedLength(ctx context.Context, name string) (int, bool, error) {
 	entry, found, err := s.lookup(ctx, name)
 	if err != nil || !found {
 		return 0, false, err
 	}
-	return len(entry.Value), true, nil
+	return hkdfguard.MaxPlaintextLength(len(entry.Value)), true, nil
 }

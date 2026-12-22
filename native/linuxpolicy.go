@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import (
 	"bytes"
@@ -337,13 +337,14 @@ func linuxListingEnvironment(initialEnvironment []byte) []string {
 
 // linuxParseListing returns every file path in the output of the dynamic linker's list mode, in
 // order. Its lines are "\tname => /path (0xaddress)", "\t/path (0xaddress)" (the linker itself and
-// preloaded objects) and "\tname (0xaddress)" (the vDSO, which has no file). A name it couldn't
-// find ("=> not found"), or any line in another form, refuses: what can't be read can't be checked.
+// preloaded objects), "\tname (0xaddress)" (the vDSO, which has no file) and, on arm64, a bare
+// "\t(0xaddress)" (an entry with no name at all, also not a file). A name it couldn't find
+// ("=> not found"), or any line in another form, refuses: what can't be read can't be checked.
 func linuxParseListing(library, output string) ([]string, error) {
 	var paths []string
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" {
+		if line == "" || linuxIsNamelessEntry(line) {
 			continue
 		}
 		if name, ok := strings.CutSuffix(line, " => not found"); ok {
@@ -366,6 +367,26 @@ func linuxParseListing(library, output string) ([]string, error) {
 		paths = append(paths, entry)
 	}
 	return paths, nil
+}
+
+// linuxIsNamelessEntry reports whether line is only "(0x<hex digits>)": an entry with no name and
+// no file, which the arm64 dynamic linker lists.
+func linuxIsNamelessEntry(line string) bool {
+	digits, ok := strings.CutPrefix(line, "(0x")
+	if !ok {
+		return false
+	}
+	digits, ok = strings.CutSuffix(digits, ")")
+	if !ok || digits == "" {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // linuxVerifyListing requires every path the dynamic linker's list mode reported to pass the path

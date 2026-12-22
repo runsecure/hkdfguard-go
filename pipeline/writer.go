@@ -97,6 +97,13 @@ var _ hkdfguard.SecretPipelineWriter = (*Writer)(nil)
 // name the store can't hold, an empty key, a name whose file name (see FileName) isn't one
 // cache/filepersecret can read (see filepersecret.IsValidName), or two names with the same file name
 // ignoring case; or options.DefaultKey holds KeySeparator.
+//
+// So that no two names can make one file name, a name is also refused when it holds "__" anywhere
+// (N1); has '_' beside a '/' or KeySeparator - "_/", "/_", "_#" or "#_" (N2); has an empty part -
+// its store name starts or ends with '/', or holds "//" (N3); or has '/' or KeySeparator in its key
+// (N4). Then a run of one '_' in a file name is the name's own and a run of two is a separator, and
+// only "a/b" and "a#b" still share a file name: refused together in one list, and kept apart across
+// runs by WriteProtectedSecretFiles' ReplaceExisting(false).
 func New(protector hkdfguard.PipelineDataProtector, secretNames []string, store SecretStore, options Options) (*Writer, error) {
 	switch {
 	case protector == nil:
@@ -119,6 +126,9 @@ func New(protector hkdfguard.PipelineDataProtector, secretNames []string, store 
 		if name == "" || !store.IsValidName(name) || (hasKey && key == "") {
 			return nil, invalidArgument("'%s' isn't a secret name this store can hold, with a key after '%c' if any", secretName, KeySeparator)
 		}
+		if reason := ambiguousName(secretName, name, key, hasKey); reason != "" {
+			return nil, invalidArgument("'%s' %s, so its file name could be another secret name's", secretName, reason)
+		}
 		fileName := FileName(secretName)
 		if !filepersecret.IsValidName(fileName) {
 			return nil, invalidArgument("'%s' can't be written as a file: its file name '%s' must be 1-%d ASCII letters, digits, '-', '_' and '.', neither starting nor ending with '.', and not a name Windows reserves for a device (CON, PRN, AUX, NUL, COM0-9, LPT0-9)",
@@ -137,6 +147,24 @@ func New(protector hkdfguard.PipelineDataProtector, secretNames []string, store 
 		w.requests[name] = append(w.requests[name], SecretRequest{SecretName: secretName, Key: key, FileName: fileName})
 	}
 	return w, nil
+}
+
+// ambiguousName is why a secret name breaks one of the rules N1-N4 that keep file names apart (see
+// New), or "".
+func ambiguousName(secretName, name, key string, hasKey bool) string {
+	separator := string(KeySeparator)
+	switch {
+	case strings.Contains(secretName, FileNameSeparator):
+		return "holds \"" + FileNameSeparator + "\" (N1)"
+	case strings.Contains(secretName, "_/") || strings.Contains(secretName, "/_") ||
+		strings.Contains(secretName, "_"+separator) || strings.Contains(secretName, separator+"_"):
+		return "has '_' beside a '/' or '" + separator + "' (N2)"
+	case strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.Contains(name, "//"):
+		return "has an empty part: its store name starts or ends with '/', or holds \"//\" (N3)"
+	case hasKey && strings.ContainsAny(key, "/"+separator):
+		return "has '/' or '" + separator + "' in its key (N4)"
+	}
+	return ""
 }
 
 // FileName is the file a secret name is written as: the name with every '/' and KeySeparator
@@ -195,8 +223,15 @@ func (w *Writer) PullSecrets(ctx context.Context) error {
 
 // WriteProtectedSecretFiles writes every secret in ProtectedSecrets as a file in folderPath -
 // absolute or relative to the working directory - creating the folder if it doesn't exist: the file
-// named for it, holding its encrypted, formatted value as UTF-8, without a byte order mark. A file
-// already there by that name is replaced; any other file is left as it is.
+// named for it, holding its encrypted, formatted value as UTF-8, without a byte order mark. By
+// default a file already there by that name is replaced; any other file is left as it is.
+//
+// With hkdfguard.ReplaceExisting(false), nothing is written if any of the file names is already in
+// the folder - as a file, folder, link or anything else, ignoring ASCII case: it fails with an error
+// wrapping fs.ErrExist that names them. Each file is then put in place by a hard link that refuses
+// an existing name (or, where the filesystem has no hard links, an exclusive create), so a file that
+// appears after the check isn't replaced either. Use it when more than one run writes into one
+// folder: "a/b" and "a#b", say, from two runs both write a__b.
 //
 // Every file is written inside the folder through an os.Root, so a symbolic link, junction or mount
 // point planted in the folder can't redirect a write outside it, and atomically: to a temporary
@@ -212,7 +247,8 @@ func (w *Writer) PullSecrets(ctx context.Context) error {
 //
 // It fails with ErrInvalidArgument when folderPath is empty, and with ErrNotPulled when no pull has
 // completed; and as the filesystem does.
-func (w *Writer) WriteProtectedSecretFiles(folderPath string) error {
+func (w *Writer) WriteProtectedSecretFiles(folderPath string, options ...hkdfguard.WriteFilesOption) error {
+	settings := hkdfguard.NewWriteFilesSettings(options...)
 	if folderPath == "" {
 		return invalidArgument("a folder path is required")
 	}
@@ -228,8 +264,14 @@ func (w *Writer) WriteProtectedSecretFiles(folderPath string) error {
 		return err
 	}
 	defer root.Close()
-	for _, fileName := range slices.Sorted(maps.Keys(w.protected)) {
-		if err := writeInRoot(root, fileName, []byte(w.protected[fileName])); err != nil {
+	fileNames := slices.Sorted(maps.Keys(w.protected))
+	if !settings.ReplaceExisting {
+		if err := requireAbsent(root, folder, fileNames); err != nil {
+			return err
+		}
+	}
+	for _, fileName := range fileNames {
+		if err := writeInRoot(root, fileName, []byte(w.protected[fileName]), settings.ReplaceExisting); err != nil {
 			return err
 		}
 	}
@@ -270,7 +312,7 @@ func (w *Writer) WriteJSONSecrets(filePath string) error {
 		return err
 	}
 	defer root.Close()
-	return writeInRoot(root, filepath.Base(path), w.jsonSecrets())
+	return writeInRoot(root, filepath.Base(path), w.jsonSecrets(), true)
 }
 
 // WriteJSONSecretsTo writes every secret in ProtectedSecrets to destination as the JSON object
@@ -300,6 +342,10 @@ func (w *Writer) WriteJSONSecretsTo(ctx context.Context, destination io.Writer) 
 // write them matters to cache/filepersecret; with --no-same-owner they belong to whoever unpacks
 // them. destination is flushed, when it has a Flush() error method, and left open: close it
 // afterwards, so tar sees the end of its input.
+//
+// The remote tar replaces files itself: ReplaceExisting(false) has no stream form. To keep one run
+// from replacing another's files, unpack into a folder just emptied, or use GNU tar's
+// --keep-old-files.
 //
 // It fails with ErrInvalidArgument when destination is nil, with ErrNotPulled when no pull has
 // completed, with ctx's error when ctx ends before the archive is written (every write checks it,

@@ -29,12 +29,8 @@ VERSION="v0.9.2"
 MODULES=(
     .
     securefile
-    cryptoprovider/aesgcm256
-    keywrapping/nativev1
-    keywrapping/awskms
-    keywrapping/azurekeyvault
-    keywrapping/googlekms
-    keywrapping/hashicorpvault
+    cryptoprovider/managed
+    native
     cache/awssecretsmanager
     cache/azurekeyvault
     cache/googlesecretmanager
@@ -48,7 +44,6 @@ MODULES=(
     pipeline/hashicorpvault
     integration/configurationresolver
     options/certificate
-    systemdcredentials
 )
 
 REQUIRES_BRANCH="release/${VERSION}-requires"

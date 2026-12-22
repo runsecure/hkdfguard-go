@@ -6,7 +6,8 @@ import (
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 
-	"github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256"
+	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/cryptoprovider/managed"
 	"github.com/runsecure/hkdfguard-go/dek"
 	"github.com/runsecure/hkdfguard-go/pipeline/googlesecretmanager"
 )
@@ -14,7 +15,7 @@ import (
 // A pipeline pulling three secrets and writing them as files for cache/filepersecret.
 func ExampleNew() {
 	ctx := context.Background()
-	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3)
+	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3, hkdfguard.DefaultAeadAlgorithm)
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import "fmt"
 
@@ -83,7 +83,7 @@ func HardenProcessWithOptions(options HardenProcessOptions) error {
 
 func checkHardenProcessOptions(options HardenProcessOptions) error {
 	if unknown := options &^ knownHardenProcessOptions; unknown != 0 {
-		return fmt.Errorf("nativev1: unknown process hardening option 0x%x", uint32(unknown))
+		return fmt.Errorf("native: unknown process hardening option 0x%x", uint32(unknown))
 	}
 	return nil
 }

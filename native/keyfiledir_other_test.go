@@ -1,6 +1,6 @@
 //go:build !windows && !linux
 
-package nativev1
+package native
 
 import "testing"
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"weak"
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
@@ -32,7 +34,10 @@ func WithSource(source Source) Option {
 
 // Cache is the read/write hkdfguard.ProtectedCache. Add uses an atomic insert, so a duplicate name
 // is rejected even under concurrent callers; AddOrUpdate and Decrypt are lock-free. The KeyRing
-// is the caller's: the cache never closes keys. Safe for concurrent use.
+// is the caller's: the cache never closes keys. When the ring is a hkdfguard.RotationNotifier (a
+// dek.KeyRing is), every value is re-encrypted under the new key each time the ring rotates, while
+// the old key still decrypts, so values outlive the retirement of the key they were stored under.
+// Safe for concurrent use.
 type Cache struct {
 	store  store
 	logger *slog.Logger
@@ -40,13 +45,49 @@ type Cache struct {
 
 var _ hkdfguard.ProtectedCache = (*Cache)(nil)
 
-// New returns an empty Cache that encrypts through ring.
+// New returns an empty Cache that encrypts through ring. If ring is a hkdfguard.RotationNotifier,
+// the cache registers for its rotations; the registration holds the cache only weakly and is
+// removed once the cache is garbage collected.
 func New(ring hkdfguard.KeyRing, opts ...Option) *Cache {
 	var o options
 	for _, opt := range opts {
 		opt(&o)
 	}
-	return &Cache{store: store{ring: ring, source: o.source, logger: o.logger}, logger: o.logger}
+	c := &Cache{store: store{ring: ring, source: o.source, logger: o.logger}, logger: o.logger}
+	if notifier, ok := ring.(hkdfguard.RotationNotifier); ok {
+		cache := weak.Make(c)
+		remove := notifier.AddRotationCallback(func(int) {
+			if c := cache.Value(); c != nil {
+				c.reEncryptAfterRotation(context.Background())
+			}
+		})
+		runtime.AddCleanup(c, func(remove func()) { remove() }, remove)
+	}
+	return c
+}
+
+// reEncryptAfterRotation re-encrypts every value under an earlier, still registered key under the
+// ring's current one: a diagnostics.SpanCacheReEncrypt span, counted in
+// diagnostics.CacheOperations. A value that fails keeps its old key - and fails with
+// hkdfguard.ErrKeyNotFound once that key retires; each failure is recorded and logged, never
+// quoting a name.
+func (c *Cache) reEncryptAfterRotation(ctx context.Context) {
+	telemetry := diagnostics.Cache
+	ctx, span := telemetry.Start(ctx, diagnostics.SpanCacheReEncrypt)
+	defer span.End()
+
+	failures := c.store.reEncryptUnderCurrentKey(ctx)
+	for _, failure := range failures {
+		logged := telemetry.LoggedError(failure.err, failure.name)
+		diagnostics.RecordError(span, logged)
+		diagnostics.OperationFailed(ctx, c.logger, diagnostics.SpanCacheReEncrypt, logged)
+	}
+	result := diagnostics.ResultSuccess
+	if len(failures) > 0 {
+		result = diagnostics.ResultError
+	}
+	diagnostics.CacheOperations().Add(ctx, 1, metric.WithAttributes(
+		diagnostics.AttrOperationName.String(diagnostics.SpanCacheReEncrypt), diagnostics.AttrResult.String(result)))
 }
 
 // Add encrypts plaintext and stores it under name. plaintext is zeroed, whether or not it

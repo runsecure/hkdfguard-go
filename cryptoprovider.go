@@ -4,113 +4,157 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"time"
+	"strings"
 )
 
-// CryptoProvider owns one revealed DEK - how it is revealed, refreshed and eventually zeroed - and
-// performs the AEAD encrypt/decrypt with it. Close zeroes the key and stops any background
-// refresh.
+// AeadAlgorithm is the AEAD a data encryption key is used with. Each DEK has exactly one, for its
+// whole life and everywhere it is used: a key ring version, the key file a pipeline delivered with
+// it, and the host that reads its values. The value format doesn't record it, so a key configured
+// with the wrong one fails authentication on every value and never yields wrong plaintext.
+//
+// The numbers are the native library's HKDFGUARD_AEAD_* constants, passed through unchanged.
+type AeadAlgorithm int
+
+const (
+	// AES256GCM is AES-256-GCM keyed by the DEK itself - the format every earlier release wrote.
+	AES256GCM AeadAlgorithm = 1
+
+	// ChaCha20Poly1305 is ChaCha20-Poly1305 keyed by K_chacha, a subkey every implementation
+	// derives from the DEK the same way (SP 800-108 HMAC-SHA256 counter mode, label
+	// "hkdfguard-aead-v1", context 0x02). The DEK, never K_chacha, is what a pipeline delivers.
+	ChaCha20Poly1305 AeadAlgorithm = 2
+)
+
+// DefaultAeadAlgorithm is the algorithm a key ring uses for a key that names none.
+const DefaultAeadAlgorithm = AES256GCM
+
+// Valid reports whether a is one of the defined algorithms.
+func (a AeadAlgorithm) Valid() bool { return a == AES256GCM || a == ChaCha20Poly1305 }
+
+// String is the algorithm's configuration name - "Aes256Gcm" or "ChaCha20Poly1305", as the .NET
+// port's AeadAlgorithm names it - or "AeadAlgorithm(n)" for an undefined value.
+func (a AeadAlgorithm) String() string {
+	switch a {
+	case AES256GCM:
+		return "Aes256Gcm"
+	case ChaCha20Poly1305:
+		return "ChaCha20Poly1305"
+	default:
+		return fmt.Sprintf("AeadAlgorithm(%d)", int(a))
+	}
+}
+
+// ParseAeadAlgorithm reads an algorithm's configuration name, ignoring ASCII case: "Aes256Gcm" or
+// "ChaCha20Poly1305", the names the .NET port's options bind. Anything else fails with
+// ErrInvalidAlgorithm.
+func ParseAeadAlgorithm(name string) (AeadAlgorithm, error) {
+	for _, a := range []AeadAlgorithm{AES256GCM, ChaCha20Poly1305} {
+		if strings.EqualFold(name, a.String()) {
+			return a, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: '%s' is not Aes256Gcm or ChaCha20Poly1305", ErrInvalidAlgorithm, name)
+}
+
+// CheckAeadAlgorithm returns nil for a defined algorithm and an error wrapping ErrInvalidAlgorithm
+// otherwise.
+func CheckAeadAlgorithm(a AeadAlgorithm) error {
+	if a.Valid() {
+		return nil
+	}
+	return fmt.Errorf("%w: %d is not an AeadAlgorithm", ErrInvalidAlgorithm, int(a))
+}
+
+// EphemeralKeyStorage says where a key ring's ephemeral keys live.
+type EphemeralKeyStorage int
+
+const (
+	// EphemeralKeysManaged keeps each ephemeral DEK in this process's memory: a random key with no
+	// KEK and no refresh, protected only by the process's memory. It works with or without a
+	// native library. The default.
+	EphemeralKeysManaged EphemeralKeyStorage = iota
+
+	// EphemeralKeysNative has the native library generate, wrap and keep each ephemeral DEK. The
+	// ring holds only the wrapped payload, in memory; the DEK never reaches this process. Needs a
+	// service name and that service's KEK on the host.
+	EphemeralKeysNative
+)
+
+// String is the storage's configuration name: "Managed" or "Native".
+func (s EphemeralKeyStorage) String() string {
+	switch s {
+	case EphemeralKeysManaged:
+		return "Managed"
+	case EphemeralKeysNative:
+		return "Native"
+	default:
+		return fmt.Sprintf("EphemeralKeyStorage(%d)", int(s))
+	}
+}
+
+// ParseEphemeralKeyStorage reads "Managed" or "Native", ignoring ASCII case.
+func ParseEphemeralKeyStorage(name string) (EphemeralKeyStorage, error) {
+	for _, s := range []EphemeralKeyStorage{EphemeralKeysManaged, EphemeralKeysNative} {
+		if strings.EqualFold(name, s.String()) {
+			return s, nil
+		}
+	}
+	return 0, fmt.Errorf("hkdfguard: '%s' is not an ephemeral key storage: use Managed or Native", name)
+}
+
+// CryptoProvider performs the AEAD with one data encryption key and one AeadAlgorithm. A key
+// file's provider (the native factory's) does the AEAD inside the native library, where the DEK
+// stays; a managed ephemeral provider holds its DEK in this process.
+//
+// Every provider speaks the value form: a ciphertext's value is the canonical, padded, standard
+// base64 of nonce(12) ‖ ciphertext ‖ tag(16), as ASCII bytes, exactly the text a stored value holds
+// after enc::v<n>::. See AeadValueLength.
 //
 // Implementations must zero plaintext in every Encrypt, before returning and on every failure path
-// - including when the key is unavailable (suspended or closed) and the call fails before any
-// encryption happens. DataEncryptionKey promises its callers exactly this and relies on the
-// provider to keep it. Decrypt never modifies its ciphertext.
-//
-// A nil aad means no Additional Authenticated Data; for AEAD ciphers that is identical to an
-// empty one.
+// - including when the provider is closed and the call fails before any encryption happens.
+// DataEncryptionKey promises its callers exactly this and relies on the provider to keep it.
+// Decrypt never modifies its value. A nil aad means no Additional Authenticated Data; for AEAD
+// ciphers that is identical to an empty one.
 type CryptoProvider interface {
 	io.Closer
 
-	// Encrypt encrypts plaintext under this provider's key, bound to aad, writing the ciphertext
-	// into result and returning the number of bytes written. plaintext is zeroed before this
-	// returns, whether or not it succeeds.
-	Encrypt(ctx context.Context, plaintext, aad, result []byte) (int, error)
+	// Algorithm is the one algorithm this provider's key is used with; fixed when it is created.
+	Algorithm() AeadAlgorithm
 
-	// Decrypt decrypts and authenticates ciphertext encrypted with the same aad, writing the
-	// plaintext into result and returning the number of bytes written.
-	Decrypt(ctx context.Context, ciphertext, aad, result []byte) (int, error)
+	// Encrypt encrypts plaintext, bound to aad, and writes its value into value, returning the
+	// value's length, AeadValueLength(len(plaintext)). value must hold at least
+	// ValueBufferLength(len(plaintext)) bytes. plaintext is zeroed before this returns, whether or
+	// not it succeeds.
+	Encrypt(ctx context.Context, plaintext, aad, value []byte) (int, error)
 
-	// EncryptedAllocationLength returns how many bytes result must hold to encrypt a plaintext of
-	// plaintextLength bytes.
-	EncryptedAllocationLength(plaintextLength int) int
+	// Decrypt authenticates and decrypts a value bound to aad, writing the plaintext into result
+	// and returning its length. result must hold at least MaxPlaintextLength(len(value)) bytes. On
+	// failure result is zeroed.
+	Decrypt(ctx context.Context, value, aad, result []byte) (int, error)
 
-	// DecryptedAllocationLength returns how many bytes result must hold to decrypt a ciphertext of
-	// ciphertextLength bytes; never negative.
-	DecryptedAllocationLength(ciphertextLength int) int
+	// ValueBufferLength is the buffer Encrypt needs for plaintextLength bytes of plaintext:
+	// AeadValueLength(plaintextLength), plus any working room the provider needs (one byte, for the
+	// native library's NUL).
+	ValueBufferLength(plaintextLength int) int
+
+	// MaxPlaintextLength is an upper bound on the plaintext in a value of valueLength bytes; see
+	// MaxPlaintextLength.
+	MaxPlaintextLength(valueLength int) int
 }
 
-// CryptoProviderFactory mints CryptoProviders for a KeyRing. Creating a provider reveals its first
-// key through the KeyWrapper, which for a network-backed key wrapper is a remote call, so ctx
-// cancels it. Every provider then refreshes its revealed key every expiry (1s to 300s), applying
-// policy when refreshes fail.
+// CryptoProviderFactory mints a key ring's CryptoProviders.
 type CryptoProviderFactory interface {
-	// Create builds a provider for an existing wrapped DEK (e.g. a key file's bytes), revealed
-	// through wrapper. The provider owns wrapped from here on and zeroes it when it's closed.
-	Create(ctx context.Context, wrapper KeyWrapper, wrapped []byte, expiry time.Duration, policy RefreshFailurePolicy) (CryptoProvider, error)
+	// OpenKeyFile opens the native session for the key file at keyFilePath, a fully qualified path,
+	// whose DEK was wrapped for serviceName, and returns a provider bound to it. Opening runs every
+	// check a first encryption would - the key file's trust, the KEK, the policy - so a bad key file
+	// fails here. Only the native library ever reads a key file.
+	OpenKeyFile(ctx context.Context, serviceName, keyFilePath string, algorithm AeadAlgorithm) (CryptoProvider, error)
 
-	// CreateEphemeral generates and wraps a fresh DEK through wrapper (KeyWrapper.GenerateAndWrap),
-	// then builds a provider that reveals it.
-	CreateEphemeral(ctx context.Context, wrapper KeyWrapper, expiry time.Duration, policy RefreshFailurePolicy) (CryptoProvider, error)
-}
+	// CreateNativeEphemeral has the native library generate and wrap a new DEK for serviceName and
+	// returns a provider holding only the wrapped payload, in memory. A factory with no native
+	// library fails with an error wrapping ErrUnsupported.
+	CreateNativeEphemeral(ctx context.Context, serviceName string, algorithm AeadAlgorithm) (CryptoProvider, error)
 
-// DefaultMaxRefreshFailures is the consecutive failed refreshes tolerated before a provider fails
-// closed, unless configured otherwise.
-const DefaultMaxRefreshFailures = 3
-
-// MaxAllowedRefreshFailures is the largest fail-closed limit accepted. 100 failures at the longest,
-// 300-second refresh interval is about 8 h 20 min before a revoked KEK suspends key access; a larger
-// value would quietly turn fail-closed into fail-open. To fail open, say so explicitly with FailOpen.
-const MaxAllowedRefreshFailures = 100
-
-// RefreshFailurePolicy says what a CryptoProvider does when re-revealing its key through the KEK
-// keeps failing. Failing closed after n consecutive failures zeroes the key and refuses every
-// operation until a refresh succeeds, so revoking the KEK reaches a running process; failing open
-// keeps serving on the last good key no matter how many refreshes fail.
-//
-// The zero value fails closed after DefaultMaxRefreshFailures, so a policy left unset is the safe
-// one. Failing open must be chosen explicitly with FailOpen.
-type RefreshFailurePolicy struct {
-	maxFailures int
-	failOpen    bool
-	set         bool
-}
-
-// FailClosedAfter returns a policy that fails closed once maxFailures consecutive refreshes have
-// failed. maxFailures must be 1 to MaxAllowedRefreshFailures; Validate reports it otherwise.
-func FailClosedAfter(maxFailures int) RefreshFailurePolicy {
-	return RefreshFailurePolicy{maxFailures: maxFailures, set: true}
-}
-
-// FailOpen returns a policy that keeps serving on the last good key however many refreshes fail.
-func FailOpen() RefreshFailurePolicy {
-	return RefreshFailurePolicy{failOpen: true, set: true}
-}
-
-// MaxFailures returns the consecutive failed refreshes tolerated before failing closed, and false
-// when the policy fails open.
-func (p RefreshFailurePolicy) MaxFailures() (int, bool) {
-	switch {
-	case p.failOpen:
-		return 0, false
-	case !p.set:
-		return DefaultMaxRefreshFailures, true
-	default:
-		return p.maxFailures, true
-	}
-}
-
-// Validate reports a fail-closed policy whose limit is not 1 to MaxAllowedRefreshFailures.
-func (p RefreshFailurePolicy) Validate() error {
-	if limit, failsClosed := p.MaxFailures(); failsClosed && (limit < 1 || limit > MaxAllowedRefreshFailures) {
-		return fmt.Errorf("%w: MaxRefreshFailures must be between 1 and %d, got %d", ErrInvalidRefreshFailurePolicy, MaxAllowedRefreshFailures, limit)
-	}
-	return nil
-}
-
-// String describes the policy for logs - e.g. diagnostics.KeyRefreshFailed's policy argument.
-func (p RefreshFailurePolicy) String() string {
-	if limit, failsClosed := p.MaxFailures(); failsClosed {
-		return fmt.Sprintf("fail closed after %d consecutive failures", limit)
-	}
-	return "fail open (the last good key stays in use)"
+	// CreateEphemeral returns a provider over a new random DEK held in this process's memory.
+	CreateEphemeral(algorithm AeadAlgorithm) (CryptoProvider, error)
 }

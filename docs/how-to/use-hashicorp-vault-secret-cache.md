@@ -139,7 +139,11 @@ when a value may be long.
   names, and verifies the server's certificate against that name. Give the address its port, or
   turn SRV lookup off.
 - **An address that would expose the token.** It must be https, except on a loopback address (a
-  local Vault Agent or dev server), and must not hold credentials, a query or a fragment. A Unix
+  local Vault Agent or dev server), and must not hold credentials, a query or a fragment. A
+  loopback address is a loopback IP address, or `localhost` only when every address it resolves to
+  is loopback; prefer the IP address, since the name is resolved again when the client connects.
+  The refusal names the address by scheme, host and path only, never quoting credentials,
+  a query or a fragment it may hold. A Unix
   socket (`unix:///run/vault-agent.sock`, a Vault Agent listener) is accepted: the token never
   leaves the host, and the socket's file permissions decide who can listen on it.
 - A mount path that isn't a Vault path, a default key that isn't a key, or a KV version that
@@ -172,7 +176,7 @@ What can't be zeroed:
 - **The HTTP stack's own buffers.** TLS decryption and socket reads, below the client, as in every
   language.
 
-`nativev1.HardenProcess` keeps a debugger or crash dump away from such copies.
+`native.HardenProcess` keeps a debugger or crash dump away from such copies.
 
 ## Limitations
 

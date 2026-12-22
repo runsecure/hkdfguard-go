@@ -1,6 +1,6 @@
 //go:build darwin && cgo
 
-package nativev1
+package native
 
 import (
 	"bytes"

@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// ReadTrustedKeyFile against real macOS extended ACLs, set with chmod +a on a key file and its
+// ReadTrustedFile against real macOS extended ACLs, set with chmod +a on a key file and its
 // directory whose modes show no group or other write.
 
 // chmodACL runs chmod with args (+a "entry", -N, ...) on path, and removes every extended ACL

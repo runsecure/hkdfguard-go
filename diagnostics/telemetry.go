@@ -21,14 +21,13 @@ import (
 
 // One Component per component in the library. Root, Cache, DataProtection, and
 // EncryptedConfiguration all share one sensitive-logging flag (set any of them, all four read the
-// new value); CryptoProviderAESGCM256 and KeyWrapping each keep their own, independent flag.
+// new value); CryptoProviderManaged keeps its own, independent flag.
 var (
-	Root                    = newComponent("HkdfGuard", nil)
-	Cache                   = newComponent("HkdfGuard.Cache", Root)
-	DataProtection          = newComponent("HkdfGuard.DataEncryptionKey", Root)
-	EncryptedConfiguration  = newComponent("HkdfGuard.EncryptedConfiguration", Root)
-	CryptoProviderAESGCM256 = newComponent("HkdfGuard.CryptoProvider.AesGcm256", nil)
-	KeyWrapping             = newComponent("HkdfGuard.KeyWrapping.V1", nil)
+	Root                   = newComponent("HkdfGuard", nil)
+	Cache                  = newComponent("HkdfGuard.Cache", Root)
+	DataProtection         = newComponent("HkdfGuard.DataEncryptionKey", Root)
+	EncryptedConfiguration = newComponent("HkdfGuard.EncryptedConfiguration", Root)
+	CryptoProviderManaged  = newComponent("HkdfGuard.CryptoProvider.Managed", nil)
 )
 
 // Component is one component's telemetry surface: a Tracer and Meter sharing that component's

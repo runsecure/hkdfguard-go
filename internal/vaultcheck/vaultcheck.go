@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"time"
 )
 
 // Check returns why a module's New refuses the *api.Client client - whose address is address, and
@@ -41,19 +42,39 @@ func Check(address string, client any, httpClient func() *http.Client, allowRedi
 // a fragment. A client whose address is a Unix socket (unix://, a local Vault Agent's listener)
 // reports it as http://localhost, and is accepted: the token never leaves the host, and the socket's
 // file permissions decide who listens on it.
+//
+// Loopback is a loopback IP address, or localhost when every address it resolves to is loopback: a
+// hosts file or resolver that sends localhost elsewhere would otherwise carry the token off the
+// host in the clear. The name is resolved again when the client connects, so prefer the IP address.
+//
+// No message quotes the address whole: it can hold credentials (VAULT_ADDR is often set by hand).
+// One that can't be parsed isn't quoted at all; any other is named by scheme, host and path alone.
 func Address(address string) string {
 	u, err := url.Parse(address)
 	if err != nil || u.Host == "" {
-		return fmt.Sprintf("the Vault client's address '%s' isn't absolute, e.g. https://vault.example.com:8200.", address)
+		return "the Vault client's address isn't absolute, e.g. https://vault.example.com:8200 (it isn't quoted here, since it may hold credentials)."
 	}
 	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname())) {
-		return fmt.Sprintf("the Vault client's address '%s' must be https; http is allowed only on a loopback address (a local Vault Agent or dev server), since every request carries a token.", address)
+		return fmt.Sprintf("the Vault client's address '%s' must be https; http is allowed only on a loopback address (a local Vault Agent or dev server; localhost only when it resolves to loopback alone), since every request carries a token.", Redact(u))
 	}
 	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return fmt.Sprintf("the Vault client's address '%s' must not hold credentials, a query or a fragment.", address)
+		return fmt.Sprintf("the Vault client's address '%s' must not hold credentials, a query or a fragment.", Redact(u))
 	}
 	return ""
 }
+
+// Redact is u's scheme, host and path: never its user information, query or fragment.
+func Redact(u *url.URL) string {
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+}
+
+// lookupHost resolves a host name; tests replace it.
+var lookupHost = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+// resolveTimeout bounds resolving localhost.
+const resolveTimeout = 5 * time.Second
 
 // SRVLookup returns why the *api.Client client, whose address is address, is refused for choosing
 // the host its requests go to from DNS SRV records. With SRVLookup set (VAULT_SRV_LOOKUP) and no
@@ -71,7 +92,7 @@ func SRVLookup(address string, client any) string {
 	if field := configField(client, "SRVLookup"); field.Kind() != reflect.Bool || !field.Bool() {
 		return ""
 	}
-	return fmt.Sprintf("the Vault client looks its host up in DNS SRV records (SRVLookup, as VAULT_SRV_LOOKUP sets), which would send the Vault token to whatever host a DNS answer names for '%s'. Give the address its port, e.g. https://vault.example.com:8200, or turn SRV lookup off.", address)
+	return fmt.Sprintf("the Vault client looks its host up in DNS SRV records (SRVLookup, as VAULT_SRV_LOOKUP sets), which would send the Vault token to whatever host a DNS answer names for '%s'. Give the address its port, e.g. https://vault.example.com:8200, or turn SRV lookup off.", Redact(u))
 }
 
 // TLSVerification returns why a Vault client's HTTP client is refused for not verifying the server's
@@ -95,12 +116,27 @@ func TLSVerification(httpClient *http.Client) string {
 	return ""
 }
 
+// isLoopback reports whether host is a loopback IP address, or localhost resolving to loopback
+// addresses only.
 func isLoopback(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if !strings.EqualFold(host, "localhost") {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
+	defer cancel()
+	addresses, err := lookupHost(ctx, host)
+	if err != nil || len(addresses) == 0 {
+		return false
+	}
+	for _, address := range addresses {
+		if !address.IP.IsLoopback() {
+			return false
+		}
+	}
+	return true
 }
 
 // Redirects returns why a Vault client is refused for following a redirect, which would carry

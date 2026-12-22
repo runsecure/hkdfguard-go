@@ -1,6 +1,6 @@
 //go:build linux
 
-package nativev1
+package native
 
 import (
 	"bytes"

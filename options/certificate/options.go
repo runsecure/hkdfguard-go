@@ -124,9 +124,17 @@ type StoreOptions struct {
 	Thumbprint string `json:"Thumbprint,omitempty"`
 }
 
+// maxThumbprintLength is the longest Thumbprint read at all.
+const maxThumbprintLength = 256
+
 // thumbprint is Thumbprint as lower-case hex digits alone; ok is false when it is set but isn't a
 // SHA-1 or SHA-256 hash in hex. "" when unset.
 func (s *StoreOptions) thumbprint() (string, bool) {
+	// A SHA-256 thumbprint with a separator between every pair of digits is under 130 characters;
+	// anything much longer is refused unread.
+	if len(s.Thumbprint) > maxThumbprintLength {
+		return "", false
+	}
 	var digits []byte
 	for i := 0; i < len(s.Thumbprint); i++ {
 		switch c := s.Thumbprint[i]; {
@@ -225,8 +233,8 @@ type FileOptions struct {
 	KeyPath string `json:"KeyPath,omitempty"`
 
 	// PasswordSecretName is the name of the secret holding the key's password, as a protected
-	// secret source - a filepersecret.Cache, a remote secret cache, systemd credentials - is asked
-	// for it; empty for none. The password is decrypted only while the key is read, into memory
+	// secret source - a native.SecretSource (protected-secret files on Linux), a filepersecret.Cache,
+	// a remote secret cache - is asked for it; empty for none. The password is decrypted only while the key is read, into memory
 	// zeroed straight after.
 	PasswordSecretName string `json:"PasswordSecretName,omitempty"`
 

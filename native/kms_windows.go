@@ -1,6 +1,6 @@
 //go:build windows
 
-package nativev1
+package native
 
 import (
 	"crypto/sha256"
@@ -60,24 +60,29 @@ func winLoad(path, expectedPublisher string) (kmsLibrary, error) {
 		return nil, err
 	}
 
+	// No export is required: a call into a group the library lacks is refused without a native
+	// call (guarded), so only the features that need it fail.
 	library := &winLibrary{handle: handle}
-	for _, export := range []struct {
-		name   string
-		target *uintptr
-	}{
-		{"hkdfguard_wrap_dek", &library.wrap},
-		{"hkdfguard_unwrap_dek", &library.unwrap},
-		{"hkdfguard_generate_and_wrap_dek", &library.generateAndWrap},
-		{"hkdfguard_open_file", &library.openFileProc},
-		{"hkdfguard_harden_process_with_flags", &library.hardenProc},
-	} {
-		address, err := windows.GetProcAddress(handle, export.name)
-		if err != nil {
-			_ = windows.FreeLibrary(handle)
-			return nil, untrusted("'%s' has no '%s' export; it is not the HkdfGuard native library.", path, export.name)
-		}
-		*export.target = address
+	procs := map[string]*uintptr{
+		"hkdfguard_encrypt":                   &library.encryptProc,
+		"hkdfguard_decrypt":                   &library.decryptProc,
+		"hkdfguard_generate_and_wrap_dek":     &library.generateAndWrapProc,
+		"hkdfguard_encrypt_wrapped":           &library.encryptWrappedProc,
+		"hkdfguard_decrypt_wrapped":           &library.decryptWrappedProc,
+		"hkdfguard_wrapped_key_release":       &library.releaseProc,
+		"hkdfguard_open_secret_file":          &library.openSecretFileProc,
+		"hkdfguard_unwrap_secret":             &library.unwrapSecretProc,
+		"hkdfguard_harden_process_with_flags": &library.hardenProc,
 	}
+	for name, target := range procs {
+		if address, err := windows.GetProcAddress(handle, name); err == nil {
+			*target = address
+		}
+	}
+	library.caps = capabilitiesOf(func(export string) bool {
+		_, err := windows.GetProcAddress(handle, export)
+		return err == nil
+	})
 	return library, nil
 }
 
@@ -416,63 +421,138 @@ func winVerifyImageKindOf(path string) error {
 	return winVerifyImageKind(path, file.FileHeader.Characteristics, file.FileHeader.Machine, runtime.GOARCH)
 }
 
-// winLibrary is the loaded HkdfGuard.dll and its exports.
+// winLibrary is the loaded HkdfGuard.dll and its exports; an export the library lacks is 0, and its
+// group is missing from caps.
 type winLibrary struct {
-	handle                        windows.Handle
-	wrap, unwrap, generateAndWrap uintptr
-	openFileProc                  uintptr
-	hardenProc                    uintptr
+	handle windows.Handle
+	caps   Capabilities
+
+	encryptProc, decryptProc               uintptr
+	generateAndWrapProc                    uintptr
+	encryptWrappedProc, decryptWrappedProc uintptr
+	releaseProc                            uintptr
+	openSecretFileProc, unwrapSecretProc   uintptr
+	hardenProc                             uintptr
 }
 
-func (l *winLibrary) wrapDEK(service string, dek, out []byte) (int32, int32) {
-	return winCall(l.wrap, service, dek, out)
+func (l *winLibrary) capabilities() Capabilities { return l.caps }
+
+// winBytes is a pointer to b's first byte, or 0 for an empty slice: the header takes a NULL pointer
+// with a zero length for an empty input.
+func winBytes(b []byte) uintptr {
+	if len(b) == 0 {
+		return 0
+	}
+	return uintptr(unsafe.Pointer(unsafe.SliceData(b)))
 }
 
-func (l *winLibrary) unwrapDEK(service string, wrapped, out []byte) (int32, int32) {
-	return winCall(l.unwrap, service, wrapped, out)
+// winString is text as a NUL-terminated C string; guarded has already refused one holding a NUL.
+func winString(text string) (*byte, bool) {
+	c, err := windows.BytePtrFromString(text)
+	return c, err == nil
 }
 
-func winCall(proc uintptr, service string, in, out []byte) (int32, int32) {
-	cservice, err := windows.BytePtrFromString(service)
-	if err != nil {
+func (l *winLibrary) encrypt(service, keyFilePath string, algorithm int32, aad, plaintext, value []byte) (int32, int32) {
+	return winCallAEAD(l.encryptProc, service, keyFilePath, algorithm, aad, plaintext, value)
+}
+
+func (l *winLibrary) decrypt(service, keyFilePath string, algorithm int32, aad, value, plaintext []byte) (int32, int32) {
+	return winCallAEAD(l.decryptProc, service, keyFilePath, algorithm, aad, value, plaintext)
+}
+
+func winCallAEAD(proc uintptr, service, path string, algorithm int32, aad, in, out []byte) (int32, int32) {
+	cservice, ok := winString(service)
+	cpath, ok2 := winString(path)
+	if !ok || !ok2 {
 		return errInvalidArgument, 0
 	}
 	outLen := int32(len(out))
 	status, _, _ := syscall.SyscallN(proc,
-		uintptr(unsafe.Pointer(cservice)),
-		uintptr(unsafe.Pointer(unsafe.SliceData(in))), uintptr(len(in)),
-		uintptr(unsafe.Pointer(unsafe.SliceData(out))), uintptr(unsafe.Pointer(&outLen)))
+		uintptr(unsafe.Pointer(cservice)), uintptr(unsafe.Pointer(cpath)), uintptr(algorithm),
+		winBytes(aad), uintptr(len(aad)), winBytes(in), uintptr(len(in)),
+		winBytes(out), uintptr(unsafe.Pointer(&outLen)))
+	runtime.KeepAlive(cservice)
+	runtime.KeepAlive(cpath)
+	runtime.KeepAlive(aad)
 	runtime.KeepAlive(in)
 	runtime.KeepAlive(out)
 	return int32(status), outLen
 }
 
-func (l *winLibrary) generateAndWrapDEK(service string, out []byte) (int32, int32) {
-	cservice, err := windows.BytePtrFromString(service)
-	if err != nil {
+func (l *winLibrary) encryptWrapped(service string, payload []byte, algorithm int32, aad, plaintext, value []byte) (int32, int32) {
+	return winCallAEADWrapped(l.encryptWrappedProc, service, payload, algorithm, aad, plaintext, value)
+}
+
+func (l *winLibrary) decryptWrapped(service string, payload []byte, algorithm int32, aad, value, plaintext []byte) (int32, int32) {
+	return winCallAEADWrapped(l.decryptWrappedProc, service, payload, algorithm, aad, value, plaintext)
+}
+
+func winCallAEADWrapped(proc uintptr, service string, payload []byte, algorithm int32, aad, in, out []byte) (int32, int32) {
+	cservice, ok := winString(service)
+	if !ok {
 		return errInvalidArgument, 0
 	}
 	outLen := int32(len(out))
-	status, _, _ := syscall.SyscallN(l.generateAndWrap,
-		uintptr(unsafe.Pointer(cservice)),
-		uintptr(unsafe.Pointer(unsafe.SliceData(out))), uintptr(unsafe.Pointer(&outLen)))
+	status, _, _ := syscall.SyscallN(proc,
+		uintptr(unsafe.Pointer(cservice)), winBytes(payload), uintptr(len(payload)), uintptr(algorithm),
+		winBytes(aad), uintptr(len(aad)), winBytes(in), uintptr(len(in)),
+		winBytes(out), uintptr(unsafe.Pointer(&outLen)))
+	runtime.KeepAlive(cservice)
+	runtime.KeepAlive(payload)
+	runtime.KeepAlive(aad)
+	runtime.KeepAlive(in)
 	runtime.KeepAlive(out)
 	return int32(status), outLen
 }
 
-// openFile is hkdfguard_open_file(const char* path, uint8_t* out, int* out_len).
-func (l *winLibrary) openFile(path string, out []byte) (int32, int32, error) {
-	cpath, err := windows.BytePtrFromString(path)
-	if err != nil {
-		return errInvalidArgument, 0, nil
+func (l *winLibrary) generateAndWrapDEK(service string, payload []byte) (int32, int32) {
+	return winCallStringOut(l.generateAndWrapProc, service, payload)
+}
+
+func (l *winLibrary) openSecretFile(path string, wrapped []byte) (int32, int32) {
+	return winCallStringOut(l.openSecretFileProc, path, wrapped)
+}
+
+func winCallStringOut(proc uintptr, text string, out []byte) (int32, int32) {
+	ctext, ok := winString(text)
+	if !ok {
+		return errInvalidArgument, 0
 	}
 	outLen := int32(len(out))
-	status, _, _ := syscall.SyscallN(l.openFileProc,
-		uintptr(unsafe.Pointer(cpath)),
-		uintptr(unsafe.Pointer(unsafe.SliceData(out))), uintptr(unsafe.Pointer(&outLen)))
-	runtime.KeepAlive(cpath)
+	status, _, _ := syscall.SyscallN(proc,
+		uintptr(unsafe.Pointer(ctext)), winBytes(out), uintptr(unsafe.Pointer(&outLen)))
+	runtime.KeepAlive(ctext)
 	runtime.KeepAlive(out)
-	return int32(status), outLen, nil
+	return int32(status), outLen
+}
+
+func (l *winLibrary) releaseWrappedKey(service string, payload []byte) int32 {
+	cservice, ok := winString(service)
+	if !ok {
+		return errInvalidArgument
+	}
+	status, _, _ := syscall.SyscallN(l.releaseProc,
+		uintptr(unsafe.Pointer(cservice)), winBytes(payload), uintptr(len(payload)))
+	runtime.KeepAlive(cservice)
+	runtime.KeepAlive(payload)
+	return int32(status)
+}
+
+func (l *winLibrary) unwrapSecret(service, secretName string, wrapped, secret []byte) (int32, int32) {
+	cservice, ok := winString(service)
+	cname, ok2 := winString(secretName)
+	if !ok || !ok2 {
+		return errInvalidArgument, 0
+	}
+	outLen := int32(len(secret))
+	status, _, _ := syscall.SyscallN(l.unwrapSecretProc,
+		uintptr(unsafe.Pointer(cservice)), uintptr(unsafe.Pointer(cname)), winBytes(wrapped), uintptr(len(wrapped)),
+		winBytes(secret), uintptr(unsafe.Pointer(&outLen)))
+	runtime.KeepAlive(cservice)
+	runtime.KeepAlive(cname)
+	runtime.KeepAlive(wrapped)
+	runtime.KeepAlive(secret)
+	return int32(status), outLen
 }
 
 func (l *winLibrary) describeStatus(status int32) string { return describeWindowsStatus(status) }

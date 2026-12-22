@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 // What lstat/statx report about one path, shared by the macOS and Linux loader policies. Plain
 // data, so the policies can be checked against simulated filesystems on any platform.

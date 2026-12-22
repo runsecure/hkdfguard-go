@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import (
 	"bytes"
@@ -30,9 +30,11 @@ const (
 )
 
 // linuxMinimumLibraryVersion is the oldest Linux native library release this package loads
-// (major, minor, patch): 0.9.2. A release that fixes a security issue raises it, so a host still
-// carrying an older package is refused rather than used.
-var linuxMinimumLibraryVersion = [3]uint16{0, 9, 2}
+// (major, minor, patch): 0.9.4, the first with native encrypt and decrypt, wrapped-key sessions and
+// the current wrapped-payload format. A release that fixes a security issue raises it, so a host
+// still carrying an older package is refused rather than used. A development build that reports
+// 0.9.4 but lacks wrapped keys is told apart by its exports (Capabilities).
+var linuxMinimumLibraryVersion = [3]uint16{0, 9, 4}
 
 // linuxPackageArchitecture is dpkg's name for the architecture of a goarch process, which is the
 // architecture of the library it can load.

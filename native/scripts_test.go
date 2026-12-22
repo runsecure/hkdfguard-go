@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import (
 	"fmt"
@@ -54,7 +54,7 @@ func TestTheMacOSProvisioningScript_PinsWhatTheLoaderPins(t *testing.T) {
 func TestTheProvisioningScripts_UseTheServicesTheTestsDocument(t *testing.T) {
 	// Every platform's script provisions the one default test service, the same in every port.
 	scripts := map[string]string{
-		"scripts/provision-linux-test-key.sh":    `(?m)^readonly SERVICE="%s"$`,
+		"scripts/provision-linux-test-key.sh":    `(?m)^SERVICE="%s"$`,
 		"scripts/provision-macos-test-key.sh":    `(?m)^readonly SERVICE="%s"$`,
 		"scripts/provision-windows-test-key.ps1": `(?m)^    \[string\] \$ServiceName = '%s',?$`,
 	}
@@ -69,10 +69,14 @@ func TestTheProvisioningScripts_UseTheServicesTheTestsDocument(t *testing.T) {
 	}
 
 	linux, _ := os.ReadFile("scripts/provision-linux-test-key.sh")
-	// One test service only: the isolation tests use a never-provisioned name unless
-	// HKDFGUARD_TEST_SERVICE_OTHER names a second real KEK.
-	if regexp.MustCompile(`(?m)^readonly OTHER_SERVICE=`).Match(linux) {
-		t.Error("the Linux script provisions a second test service again")
+	// The second service, for the cross-service checks, is the test service's ".other", which the
+	// script tells the tests about through testOtherServiceVariable.
+	if !regexp.MustCompile(`(?m)^readonly OTHER="\$\{SERVICE\}\.other"$`).Match(linux) || !strings.Contains(string(linux), testOtherServiceVariable+"=") {
+		t.Error("the Linux script no longer provisions <service>.other for the cross-service checks")
+	}
+	// The tests' key files go beneath a key file root, in a folder the script makes.
+	if !strings.Contains(string(linux), "-tests") || !strings.Contains(string(linux), "/var/lib/hkdfguard/keys") {
+		t.Error("the Linux script no longer makes the tests' key file folder")
 	}
 
 	for _, name := range []string{defaultTestService, unprovisionedServiceName} {

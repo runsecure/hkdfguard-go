@@ -1,0 +1,203 @@
+# Release notes
+
+## Unreleased
+
+The native HkdfGuard libraries now do the encryption and decryption, as in the .NET port's 0.9.4
+(the Go port of its `native-integration-v1` specification). On a host, every data encryption key
+(DEK) stays inside the native library, in protected memory, and Go never sees it or reads a key
+file. Every DEK, from any pipeline, reaches the host through the `hkdfguard` tool, and certificate
+passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-Poly1305.
+
+### Host requirements
+
+- **The native library 0.9.4 or later** on every host: Linux, macOS and Windows. The loader refuses
+  anything older (`native.ErrUntrusted`): its signed version on Windows and macOS, and the
+  installed `libhkdfguard1` package's version, as dpkg records it, on Linux. A library that passes
+  the version check but lacks a function group fails the call that needs it with
+  `hkdfguard.ErrUnsupported`.
+- **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file
+  or protected-secret file written by an earlier build fails with `hkdfguard.ErrInvalidKeyFile`
+  (status -35). Deliver the DEK to `hkdfguard wrap` again, or redeploy.
+- **Key files beneath a key file root.** The library opens a key file or protected-secret file
+  only beneath a folder its policy allows. On Linux the defaults are `/etc/hkdfguard/keys` and
+  `/var/lib/hkdfguard/keys`; on macOS `/Library/Application Support/HkdfGuard/keys` (and
+  `~/.hkdfguard` while no policy is installed); on Windows `%SystemDrive%\HkdfGuardKeys`. Any other
+  path fails with an error matching `fs.ErrPermission` (status -40). Give each service its own
+  folder there, such as `/etc/hkdfguard/keys/com.company.orders/`, or add its folder to the policy.
+- **cgo on macOS and Linux**, as before: the `native` module loads the library through `dlopen`.
+
+### Breaking changes
+
+**Removed.** Key wrapping in Go is gone, with everything built on it:
+
+| Removed | Instead |
+|---|---|
+| `hkdfguard.KeyWrapper`, `hkdfguard.KeyFileModTimeReader`, `hkdfguard.MaxWrappedKeyBytes` | The native library reads and unwraps key files itself |
+| `dek.Config.KeyWrapper` | `dek.Config.CryptoProviderFactory: native.NewFactory()` and `dek.Config.ServiceName` |
+| `dek.Config.KeyRefreshInterval`, `RefreshFailurePolicy`; `hkdfguard.RefreshFailurePolicy`, `FailClosedAfter`, `FailOpen`, `ErrInvalidRefreshFailurePolicy`; `dek.MinKeyRefreshInterval`, `MaxKeyRefreshInterval` | The native policy's `[session]` table (`refresh_seconds`, `max_refresh_failures`, `allow_fail_open`, `idle_seconds`) |
+| `dek.Config.KeyFileMaxAgeDays`, `dek.DefaultKeyFileMaxAgeDays` and its limits, `dek.KeyFileAgeWarningFraction`, `dek.EncryptionDeadline`, `dek.NewKeyWithDeadline`, `Key.Deadline`, `Key.CheckDeadline` | The native policy's `[payloads]` limits (`encrypt_max_age_seconds`, `max_age_seconds`), measured from the DEK's own creation time |
+| The `KeyRefreshInterval`, `MaxRefreshFailures`, `FailOpenOnRefreshFailure` and `KeyFileMaxAgeDays` fields of `dek.Options` | The same native policy settings. `OptionsFromJSON` ignores them if an `appsettings.json` still has them |
+| The cloud KMS key wrappers: modules `keywrapping/awskms`, `keywrapping/azurekeyvault`, `keywrapping/googlekms` and `keywrapping/hashicorpvault`, and `internal/kmswrap` | Deliver each pipeline's DEK to the host and wrap it there under the native KEK: [Deliver a DEK](how-to/deliver-a-dek.md) |
+| `securefile.ReadTrustedKeyFile` and `ReadTrustedKeyFileWithModTime` | Nothing reads key files in Go. `securefile.ReadTrustedFile` and `ParseTrustedFile` remain, for secrets files and certificates |
+| The `systemdcredentials` module | `native.SecretSource` over files written by `hkdfguard protect`: [Protect a certificate's password](how-to/protect-a-certificate-password.md) |
+| `CryptoProviderFactory.Create` | `OpenKeyFile(ctx, serviceName, keyFilePath, algorithm)`, `CreateNativeEphemeral(ctx, serviceName, algorithm)` and `CreateEphemeral(algorithm)` |
+| The `docs/how-to/use-*-kms.md`, `use-azure-key-vault.md`, `use-hashicorp-vault-transit.md` and `run-*-integration-tests.md` pages | This page, and the two how-tos above |
+
+**Renamed.**
+
+| Before | Now |
+|---|---|
+| Module `keywrapping/nativev1`, package `nativev1` | Module `github.com/runsecure/hkdfguard-go/native`, package `native` |
+| `nativev1.New(serviceName)` (a key wrapper) | `native.NewFactory(native.WithLogger(logger))`, given to `dek.Config.CryptoProviderFactory` |
+| `*nativev1.StatusError`, `*nativev1.KeyFileError` for a key the library refused | `*native.Error`, unwrapping to a sentinel (below) |
+| Module `cryptoprovider/aesgcm256`, package `aesgcm256` | Module `github.com/runsecure/hkdfguard-go/cryptoprovider/managed`, package `managed` |
+| `aesgcm256.NewPipelineDataProtector(format, version)` | `managed.NewPipelineDataProtector(format, version, algorithm)` |
+| `aesgcm256.NewFactory()` | `managed.NewFactory(...)`, for rings of managed ephemeral keys alone; `native.NewFactory` mints those too |
+| Span names `hkdfguard.crypto_provider_aes_gcm256.*` | `hkdfguard.crypto_provider_managed.encrypt` and `.decrypt`; the background-refresh span is gone |
+
+**Changed.**
+
+- `dek.Config.KeyFiles` is a `[]dek.KeyFile{{Version, Path, Algorithm}}` (was `map[int]string`), and
+  `dek.Config.EphemeralKeys` a `[]dek.EphemeralKey{{Version, Algorithm}}` (was `[]int`).
+  `dek.Config.ServiceName` is required with any key file or native ephemeral key. `dek.Options`
+  keeps `EphemeralKeys` as a list of versions, and `KeyFileOptions` gains an optional `Algorithm`.
+- **The value form.** The stored format is still `enc::v<n>::<base64>`. Inside Go, a ciphertext is
+  now held as its value: the canonical, padded base64 of `nonce ‖ ciphertext ‖ tag` as ASCII bytes,
+  exactly the text after `enc::v<n>::`. `hkdfguard.CryptoProvider` and
+  `hkdfguard.DataEncryptionKey` take and return values (`ValueBufferLength`, `MaxPlaintextLength`,
+  `Key.EncryptTo`), and the native library reads and writes that form, so a host does no base64
+  work of its own. `hkdfguard.EncodeValue`, `DecodeValue`, `IsCanonicalValue` and
+  `AeadValueLength` are the helpers. `dek.DefaultFormatProvider` refuses base64 that isn't
+  canonical (missing padding, or non-zero unused bits), as the native library does. The stored
+  format itself is unchanged, so an AES-256-GCM value written before this release decrypts under
+  the same DEK.
+- `dek.Build` opens each key file in the native library straight away, with a probe that runs every
+  check a first call would. A missing, untrusted or unusable key file fails the build, not the
+  first `Encrypt`. It also refuses the same key file at two versions.
+- `pipeline.New` refuses secret names that could make the same file name (below), and
+  `SecretPipelineWriter.WriteProtectedSecretFiles` takes options:
+  `WriteProtectedSecretFiles(folder, hkdfguard.ReplaceExisting(false))`.
+- `cache/filepersecret` names may no longer end with `.` or be a Windows device name (`CON`, `NUL`,
+  `COM1`, ...).
+- `options/certificate` reads every certificate and key file through `securefile.ReadTrustedFile`
+  (at most 1 MiB), as `cache/filepersecret` reads secrets files. A file that anyone but
+  administrators could have written or replaced is refused with an error matching
+  `securefile.ErrUntrusted` and `fs.ErrPermission`; trust the account that deploys it with the new
+  `certificate.LoaderOptions.FileTrust`.
+
+### Building a ring
+
+```go
+ring, err := dek.Build(ctx, dek.Config{
+	CryptoProviderFactory: native.NewFactory(native.WithLogger(logger)),
+	ServiceName:           "com.company.orders",
+	KeyFiles: []dek.KeyFile{
+		{Version: 1, Path: "/etc/hkdfguard/keys/com.company.orders/v1.key"}, // AES-256-GCM by default
+	},
+	EphemeralKeys: []dek.EphemeralKey{{Version: 2}},
+})
+```
+
+- `dek.Config.Algorithm` sets the ring's default algorithm, `hkdfguard.AES256GCM` if not set.
+  `dek.KeyFile.Algorithm` and `dek.EphemeralKey.Algorithm` can each name their own.
+  `dek.Config.EphemeralKeyStorage` chooses managed (`hkdfguard.EphemeralKeysManaged`, the default)
+  or native (`hkdfguard.EphemeralKeysNative`) ephemeral keys. `dek.Options` has the same settings,
+  spelled as the .NET port's `HkdfGuardOptions` (`"Algorithm": "ChaCha20Poly1305"`,
+  `"EphemeralKeyStorage": "Native"`), and `Options.Config(factory)` turns them into a `dek.Config`.
+- Within a process, `native.Factory` remembers the algorithm each key file was opened with and
+  refuses to open it under the other (`hkdfguard.ErrInvalidAlgorithm`): one DEK, one algorithm.
+
+### Set in the native policy, not in Go
+
+- **Refresh and fail-open.** The library refreshes each key's session itself, under the
+  `[session]` table: `refresh_seconds` (60 by default), `max_refresh_failures` (3),
+  `allow_fail_open` and `idle_seconds` (900). While a key is suspended, every `Encrypt` and
+  `Decrypt` fails with an error matching `hkdfguard.ErrKeyAccessSuspended`, which says to see the
+  native audit log.
+- **Key age.** The `[payloads]` limits measure the DEK's own authenticated creation time:
+
+  ```toml
+  [payloads]
+  encrypt_max_age_seconds = 31536000   # stop encrypting with a DEK after a year
+  ```
+
+  Past it, `Encrypt` fails with `hkdfguard.ErrEncryptionLimitReached`, and values still decrypt.
+  `max_age_seconds` stops decryption too (`hkdfguard.ErrKeyExpired`). Neither limit is set by
+  default. When a limit is reached, the library writes audit event 2014.
+
+### Features
+
+- **ChaCha20-Poly1305** (`hkdfguard.ChaCha20Poly1305`) alongside AES-256-GCM
+  (`hkdfguard.AES256GCM`), chosen per key: native keys, managed keys and the pipeline. A
+  ChaCha20-Poly1305 value from the pipeline decrypts on the host, and in every port.
+- **Native ephemeral keys** (`hkdfguard.EphemeralKeysNative`): the library generates and wraps the
+  DEK, and the ring holds only the wrapped payload. They count against the policy's
+  `max_wrapped_sessions` (16 by default).
+- **Early rotation.** When the current ephemeral key can no longer encrypt (its encryption budget,
+  or the policy's `encrypt_max_age_seconds`), the ring rotates at once instead of waiting for its
+  schedule. The failing call still fails; a retry after a moment finds the new key current. A ring
+  with `DisableEphemeralKeyRotation` still rotates early.
+- **Rotation callbacks.** `dek.KeyRing.AddRotationCallback` (the new `hkdfguard.RotationNotifier`
+  interface) tells a registrant each time a new version becomes current, before any key retires.
+- **The cache follows rotation.** A `cache.Cache` over a ring that is a `RotationNotifier`
+  re-encrypts every value under the new key each time the ring rotates, while the old key still
+  decrypts, so values the application added no longer expire with their key. It is recorded as the
+  `hkdfguard.cache.re_encrypt` span and operation. A value that can't be re-encrypted is logged and
+  keeps its old key.
+- **Signed DEK delivery.** `managed.PipelineDataProtector.WriteDEK` feeds `hkdfguard seal-dek` as
+  well as `hkdfguard wrap --dek-stdin`. The host's `hkdfguard wrap --dek-envelope-file` accepts the
+  envelope only from a signer its policy pins. See
+  [Deliver a DEK from a pipeline to a host](how-to/deliver-a-dek.md).
+- **`native.SecretSource`** (`native.NewSecretSource(service, map[name]path)`), a
+  `hkdfguard.ProtectedReadOnlyCache` over passwords written by `hkdfguard protect` - for
+  `options/certificate`'s `certificate.NewLoader`. Linux only (macOS and Windows keep the
+  certificate in the keychain or certificate store, which needs no password). Secret names are 1-64
+  lowercase `[a-z0-9._-]` (`native.IsValidSecretName`).
+- **`native.Error`**, matchable with `errors.Is` against `fs.ErrNotExist`, `fs.ErrPermission`,
+  `hkdfguard.ErrInvalidKeyFile`, `hkdfguard.ErrKeyAccessSuspended`,
+  `hkdfguard.ErrEncryptionLimitReached`, `hkdfguard.ErrKeyExpired`,
+  `hkdfguard.ErrAuthenticationFailed` and `hkdfguard.ErrUnsupported`. Its message names the service
+  and the key file (or native ephemeral key, or protected-secret file) and what the status means on
+  this platform.
+- **`native.LibraryCapabilities()`**, which reports the function groups the installed library
+  exports (`CapabilityAead`, `CapabilitySecrets`, `CapabilityHardening`, `CapabilityWrapped`).
+- **`native.WithLogger`**: each native key logs, once per change, when its access is suspended or
+  resumed, when it reaches its encryption limit, and when its DEK passes the policy's age limits.
+
+### Fixes
+
+- **Plain http to `localhost` requires it to resolve to loopback.** The HashiCorp Vault cache and
+  pipeline writer allowed an `http` Vault address by the name `localhost` alone. It's now allowed
+  for a loopback IP address, or for `localhost` only when every address it resolves to is loopback.
+- **Vault errors keep the address's secrets out of logs.** A refused Vault address is named by its
+  scheme, host and path only, never quoting user information, a query or a fragment it may hold;
+  one that can't be parsed isn't quoted at all.
+- **A certificate thumbprint over 256 characters is refused before it is read.**
+  `certificate.StoreOptions.Thumbprint` is checked for length first, and the validation message
+  gives its length rather than quoting it.
+- **Pipeline secret names can no longer make the same file name.** A pipeline file name is the
+  secret name with each `/` and `#` replaced by `__`, so `a/b`, `a#b` and `a__b` all wrote `a__b`,
+  and runs sharing a folder could replace each other's values. `pipeline.New` now refuses a name
+  that holds `__` (N1), has `_` beside `/` or `#` (N2), has an empty part - a leading or trailing
+  `/`, or `//` (N3) - or has `/` or `#` in its key (N4). File names are unchanged for every other
+  name. The one pair left, `a/b` and `a#b`, is refused within one writer, and
+  `WriteProtectedSecretFiles(folder, hkdfguard.ReplaceExisting(false))` writes nothing if any of its
+  files is already in the folder, so runs sharing it can't replace each other's. See
+  [Name the secrets](how-to/deliver-a-dek.md#name-the-secrets).
+- **The macOS native loader refuses a library whose notarization Apple has revoked**, as well as
+  one whose signing certificate is revoked. A host that can't reach Apple's servers still loads it.
+- **The Linux native loader works on arm64.** On arm64, glibc's dependency listing starts with an
+  entry that has no name (the listed library itself). The loader refused it as a line it couldn't
+  read, so it refused the native library on every arm64 Linux host. That entry is now skipped.
+
+### Telemetry and logging
+
+- The managed provider's spans are `hkdfguard.crypto_provider_managed.encrypt` and `.decrypt`.
+- Each key's encrypt and decrypt carry an `hkdfguard.algorithm` attribute. Ephemeral rotation
+  carries `hkdfguard.trigger` (`schedule` or `limit`).
+- Log event 14 is `EphemeralKeyRotationStarted`. The native provider logs events 15-19: key access
+  suspended, key access resumed, encryption limit reached, DEK past `encrypt_max_age_seconds`, and
+  DEK past `max_age_seconds`. Give `native.NewFactory` a logger (`native.WithLogger`) to receive
+  them. Events 3-5 (the Go refresh loop) and 11-12 (key file age) are retired.
+- The native library writes session refreshes, suspensions and budget warnings to its own audit
+  log.

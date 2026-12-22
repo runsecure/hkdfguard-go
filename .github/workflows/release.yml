@@ -16,12 +16,8 @@
 # Triggered by pushing a version tag:
 #
 #   git tag v0.1.0 && git push origin v0.1.0                              the root module
-#   git tag cryptoprovider/aesgcm256/v0.1.0 && git push origin cryptoprovider/aesgcm256/v0.1.0
-#   git tag keywrapping/nativev1/v0.1.0 && git push origin keywrapping/nativev1/v0.1.0
-#   git tag keywrapping/awskms/v0.1.0 && git push origin keywrapping/awskms/v0.1.0
-#   git tag keywrapping/azurekeyvault/v0.1.0 && git push origin keywrapping/azurekeyvault/v0.1.0
-#   git tag keywrapping/googlekms/v0.1.0 && git push origin keywrapping/googlekms/v0.1.0
-#   git tag keywrapping/hashicorpvault/v0.1.0 && git push origin keywrapping/hashicorpvault/v0.1.0
+#   git tag cryptoprovider/managed/v0.1.0 && git push origin cryptoprovider/managed/v0.1.0
+#   git tag native/v0.1.0 && git push origin native/v0.1.0
 #   git tag cache/awssecretsmanager/v0.1.0 && git push origin cache/awssecretsmanager/v0.1.0
 #   git tag cache/azurekeyvault/v0.1.0 && git push origin cache/azurekeyvault/v0.1.0
 #   git tag cache/googlesecretmanager/v0.1.0 && git push origin cache/googlesecretmanager/v0.1.0
@@ -35,7 +31,6 @@
 #   git tag pipeline/hashicorpvault/v0.1.0 && git push origin pipeline/hashicorpvault/v0.1.0
 #   git tag integration/configurationresolver/v0.1.0 && git push origin integration/configurationresolver/v0.1.0
 #   git tag options/certificate/v0.1.0 && git push origin options/certificate/v0.1.0
-#   git tag systemdcredentials/v0.1.0 && git push origin systemdcredentials/v0.1.0
 #   git tag securefile/v0.1.0 && git push origin securefile/v0.1.0
 #
 # Any v0.x.y tag, and any tag with a pre-release suffix (v1.2.0-rc.1), is published as a GitHub
@@ -49,12 +44,8 @@ on:
   push:
     tags:
       - "v*.*.*"
-      - "cryptoprovider/aesgcm256/v*.*.*"
-      - "keywrapping/nativev1/v*.*.*"
-      - "keywrapping/awskms/v*.*.*"
-      - "keywrapping/azurekeyvault/v*.*.*"
-      - "keywrapping/googlekms/v*.*.*"
-      - "keywrapping/hashicorpvault/v*.*.*"
+      - "cryptoprovider/managed/v*.*.*"
+      - "native/v*.*.*"
       - "cache/awssecretsmanager/v*.*.*"
       - "cache/azurekeyvault/v*.*.*"
       - "cache/googlesecretmanager/v*.*.*"
@@ -68,7 +59,6 @@ on:
       - "pipeline/hashicorpvault/v*.*.*"
       - "integration/configurationresolver/v*.*.*"
       - "options/certificate/v*.*.*"
-      - "systemdcredentials/v*.*.*"
       - "securefile/v*.*.*"
 
 # Least privilege by default; each job asks for exactly what it needs below.

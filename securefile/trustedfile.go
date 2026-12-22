@@ -13,9 +13,9 @@ import (
 )
 
 // ReadTrustedFile reads the file at path, refusing it unless only the operating system's
-// administrators and trust could have written or replaced it - the same symbolic-link, ownership
-// and permission checks ReadTrustedKeyFile makes - or if it is longer than maxBytes, but with none
-// of a key file's rules about its contents: for secret files, certificates and anything else that
+// administrators and trust could have written or replaced it - the symbolic-link, ownership and
+// permission checks in the package documentation - or if it is longer than maxBytes: for secret
+// files, certificates and anything else that
 // must come from where only administrators and the trusted principals could have put it. What the
 // contents must look like is the caller's to check. It is the Go port of the .NET TrustedFile.
 //

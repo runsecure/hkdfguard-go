@@ -14,14 +14,17 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
 // The Loader against real certificates and key files the tests make, and stores they hand it -
@@ -176,7 +179,7 @@ func TestAStoreKeyThatWontOpen_IsReported(t *testing.T) {
 	store := &fakeStore{entries: []*fakeStoreCertificate{entry}}
 	failing := &failingKeyStore{fakeStore: store}
 
-	loader := newLoader(nil, LoaderOptions{Now: func() time.Time { return testNow }}, newValidatorFor(platformWindows), failing.read)
+	loader := newLoader(nil, testOptions(), newValidatorFor(platformWindows), failing.read)
 	_, err := loader.Load(storeOptions(testSubject, true), "")
 
 	if !errors.Is(err, ErrNoPrivateKey) || !entry.closed {
@@ -207,7 +210,7 @@ func TestAStoreKeyThatWontOpen_GivesWayToTheNextCertificateThatQualifies(t *test
 	read := func(StoreLocation, StoreName) ([]storeCertificate, error) {
 		return []storeCertificate{older, claimsKey{newest}, renewed}, nil
 	}
-	loader := newLoader(nil, LoaderOptions{Now: func() time.Time { return testNow }}, newValidatorFor(platformWindows), read)
+	loader := newLoader(nil, testOptions(), newValidatorFor(platformWindows), read)
 
 	c, err := loader.Load(storeOptions(testSubject, true), "")
 	if err != nil {
@@ -291,7 +294,7 @@ func TestAStoresThumbprint_PinsOneCertificate_BySHA256OrSHA1(t *testing.T) {
 
 func TestAStoreThatFailsToRead_IsReported(t *testing.T) {
 	failure := errors.New("access denied")
-	loader := newLoader(nil, LoaderOptions{Now: func() time.Time { return testNow }}, newValidatorFor(platformWindows),
+	loader := newLoader(nil, testOptions(), newValidatorFor(platformWindows),
 		func(StoreLocation, StoreName) ([]storeCertificate, error) { return nil, failure })
 
 	if _, err := loader.Load(storeOptions(testSubject, true), ""); !errors.Is(err, failure) {
@@ -355,7 +358,7 @@ func TestAMissingPassword_OrNoPasswordSource_IsRefused(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 
-	noSource := NewLoader(nil, LoaderOptions{Now: func() time.Time { return testNow }})
+	noSource := NewLoader(nil, testOptions())
 	if _, err := noSource.Load(pfxOptions(path, "tls-password", false, true), ""); !errors.Is(err, ErrNoPasswordSource) {
 		t.Fatalf("got %v", err)
 	}
@@ -366,7 +369,7 @@ func TestAPasswordSourceFailure_IsReported(t *testing.T) {
 	failure := errors.New("vault unreachable")
 
 	for _, source := range []*failingPasswords{{lengthErr: failure}, {decryptErr: failure}} {
-		loader := newLoader(source, LoaderOptions{Now: func() time.Time { return testNow }}, newValidatorFor(platformWindows), nil)
+		loader := newLoader(source, testOptions(), newValidatorFor(platformWindows), nil)
 		if _, err := loader.Load(pfxOptions(path, "tls-password", false, true), ""); !errors.Is(err, failure) {
 			t.Fatalf("got %v", err)
 		}
@@ -384,7 +387,7 @@ func (p *failingPasswords) MaxDecryptedLength(context.Context, string) (int, boo
 
 func TestAnUnprotectedPfx_IsOpened_WhenAllowed(t *testing.T) {
 	path := writeFile(t, "tls.pfx", encodePFX(t, testKey(), nil, selfSigned(t, testKey(), testSubject, -1, 100)))
-	loader := NewLoader(nil, LoaderOptions{Now: func() time.Time { return testNow }})
+	loader := NewLoader(nil, testOptions())
 
 	loaded := mustLoad(t, loader, pfxOptions(path, "", true, true))
 	loadedContext, err := loader.LoadContext(context.Background(), pfxOptions(path, "", true, true), "")
@@ -477,7 +480,7 @@ func TestAPemCertificate_WithAPlainKey_IsOpened_WhenAllowed(t *testing.T) {
 				AllowUnprotectedPrivateKey: true,
 			}}
 
-			loaded := mustLoad(t, NewLoader(nil, LoaderOptions{Now: func() time.Time { return testNow }}), options)
+			loaded := mustLoad(t, NewLoader(nil, testOptions()), options)
 
 			digest := sha256.Sum256([]byte("to sign"))
 			signature, err := loaded.PrivateKey().Sign(rand.Reader, digest[:], crypto.SHA256)
@@ -513,7 +516,7 @@ func TestAPemKey_ForNoCertificateInTheFile_IsRefused(t *testing.T) {
 		AllowUnprotectedPrivateKey: true,
 	}}
 
-	if _, err := NewLoader(nil, LoaderOptions{}).Load(options, ""); !errors.Is(err, ErrInvalidFile) {
+	if _, err := NewLoader(nil, LoaderOptions{FileTrust: testTrust}).Load(options, ""); !errors.Is(err, ErrInvalidFile) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -537,7 +540,7 @@ func TestADERCertificate_Alone_IsOpened(t *testing.T) {
 	original := selfSigned(t, testKey(), testSubject, -10, 300)
 	options := &Options{File: &FileOptions{Format: FormatPEM, Path: writeFile(t, "ca.cer", original.Raw)}, RequirePrivateKey: Bool(false)}
 
-	loaded := mustLoad(t, NewLoader(nil, LoaderOptions{Now: func() time.Time { return testNow }}), options)
+	loaded := mustLoad(t, NewLoader(nil, testOptions()), options)
 
 	if !bytes.Equal(loaded.Leaf().Raw, original.Raw) {
 		t.Fatal("loaded another certificate")
@@ -560,7 +563,7 @@ func TestAFileCertificate_NotValidNow_OrWithoutItsKey_IsRefused(t *testing.T) {
 }
 
 func TestAMissingOrBrokenFile_IsReported(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "absent.pfx")
+	missing := filepath.Join(trustedFolder(t), "absent.pfx")
 	loader := loaderFor(nil, platformWindows, nil)
 
 	if _, err := loader.Load(pfxOptions(missing, "", true, true), ""); !errors.Is(err, os.ErrNotExist) {
@@ -591,7 +594,7 @@ func TestALinuxCertificate_AloneIsReadFromItsFile_ItsProviderKeyRefused(t *testi
 		t.Fatalf("a provider key: %v", err)
 	}
 	// Past the validator, the loader refuses it too.
-	if _, err := fromProvider(&LinuxOpenSSLProviderOptions{CertificateFile: path, KeyURI: "k"}, true); !errors.Is(err, ErrUnsupported) {
+	if _, err := loader.fromProvider(context.Background(), &LinuxOpenSSLProviderOptions{CertificateFile: path, KeyURI: "k"}, true); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -691,5 +694,73 @@ func assertHandshake(t *testing.T, c *Certificate) {
 		// The pipe's own ends: a TLS close_notify would wait for a reader that isn't there.
 		_ = clientSide.Close()
 		_ = serverSide.Close()
+	}
+}
+
+// Every file is read through securefile: one this account wrote is refused unless the account is
+// trusted - the default trusts administrators only - and so is one a folder others may write in
+// holds, whoever is trusted.
+func TestAFileInAnUntrustedLocation_IsRefused(t *testing.T) {
+	original := selfSigned(t, testKey(), testSubject, -10, 300)
+	pfx := encodePFX(t, testKey(), nil, original)
+	crt := certificatePEM(original)
+	key := plainKeyPEM(t, testKey())
+
+	assertRefused := func(t *testing.T, loader *Loader, directory string) {
+		t.Helper()
+		path := writeFileIn(t, directory, "tls.pfx", pfx)
+		if _, err := loader.Load(pfxOptions(path, "", true, true), ""); !errors.Is(err, securefile.ErrUntrusted) || !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("PKCS#12: %v", err)
+		}
+		pem := &Options{File: &FileOptions{Format: FormatPEM, Path: writeFileIn(t, directory, "tls.crt", crt), KeyPath: writeFileIn(t, directory, "tls.key", key), AllowUnprotectedPrivateKey: true}}
+		if _, err := loader.Load(pem, ""); !errors.Is(err, securefile.ErrUntrusted) {
+			t.Fatalf("PEM: %v", err)
+		}
+	}
+
+	t.Run("default trust", func(t *testing.T) {
+		if runningAsRoot() {
+			t.Skip("Administrators-only trust accepts root's files.")
+		}
+		assertRefused(t, NewLoader(nil, LoaderOptions{Now: func() time.Time { return testNow }}), trustedFolder(t))
+	})
+	t.Run("a writable folder", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Shown on Windows by the default trust.")
+		}
+		directory := trustedFolder(t)
+		if err := os.Chmod(directory, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		assertRefused(t, loaderFor(nil, platformWindows, nil), directory)
+	})
+
+	// Only the PEM key is in a writable folder: the certificate alone loads, the key is refused.
+	t.Run("the key file alone", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Shown on Windows by the default trust.")
+		}
+		writable := trustedFolder(t)
+		if err := os.Chmod(writable, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		options := &Options{File: &FileOptions{Format: FormatPEM, Path: writeFile(t, "tls.crt", crt), KeyPath: writeFileIn(t, writable, "tls.key", key), AllowUnprotectedPrivateKey: true}}
+		if _, err := loaderFor(nil, platformWindows, nil).Load(options, ""); !errors.Is(err, securefile.ErrUntrusted) {
+			t.Fatalf("got %v", err)
+		}
+	})
+}
+
+// No file is read past 1 MiB, far more than any certificate chain or key holds.
+func TestAFileOverOneMiB_IsRefused(t *testing.T) {
+	loader := loaderFor(nil, platformWindows, nil)
+	large := writeFile(t, "large.pfx", make([]byte, maxFileBytes+1))
+	if _, err := loader.Load(pfxOptions(large, "", true, true), ""); !errors.Is(err, securefile.ErrTooLarge) {
+		t.Fatalf("got %v", err)
+	}
+	crt := append(certificatePEM(selfSigned(t, testKey(), testSubject, -10, 300)), make([]byte, maxFileBytes)...)
+	options := &Options{File: &FileOptions{Format: FormatPEM, Path: writeFile(t, "large.crt", crt)}, RequirePrivateKey: Bool(false)}
+	if _, err := loader.Load(options, ""); !errors.Is(err, securefile.ErrTooLarge) {
+		t.Fatalf("got %v", err)
 	}
 }

@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import (
 	"encoding/binary"
@@ -78,10 +78,11 @@ const (
 	macMinimumMajorVersion = 13
 
 	// macMinimumLibraryVersion is the oldest native library release this package loads, in
-	// Mach-O's packed form (major<<16 | minor<<8 | patch): 0.9.2. A release that fixes a security
-	// problem in the library raises it, so an older, genuinely signed copy can't be put back in
-	// its place.
-	macMinimumLibraryVersion uint32 = 0<<16 | 9<<8 | 2
+	// Mach-O's packed form (major<<16 | minor<<8 | patch): 0.9.4, the first with native encrypt and
+	// decrypt, wrapped-key sessions and the current wrapped-payload format. A release that fixes a
+	// security problem in the library raises it, so an older, genuinely signed copy can't be put
+	// back in its place.
+	macMinimumLibraryVersion uint32 = 0<<16 | 9<<8 | 4
 
 	// macVersionReadLimit bounds how much of the file is read to find its version.
 	macVersionReadLimit = 64 * 1024
@@ -357,11 +358,13 @@ func macVerifySignature(path string, checkSignature func(path, requirement strin
 	return macRevocationDecision(path, checkSignature(path, macCodeRequirement, true))
 }
 
-// What the Security framework answers when a certificate in the signer's chain has definitely been
-// revoked: CSSMERR_TP_CERT_REVOKED, and the same thing under its newer name.
+// What the Security framework answers when the code has definitely been revoked: a certificate in
+// the signer's chain revoked (CSSMERR_TP_CERT_REVOKED, and the same thing under its newer name), or
+// Apple's notarization service reporting the code revoked (errSecCSRevokedNotarization).
 const (
-	macCSSMCertRevoked   int32 = -2147409652 // 0x8001210C
-	macErrSecCertRevoked int32 = -67820
+	macCSSMCertRevoked             int32 = -2147409652 // 0x8001210C
+	macErrSecCertRevoked           int32 = -67820
+	macErrSecCSRevokedNotarization int32 = -66992
 )
 
 // macRevocationDecision is the rule for the revocation pass, the same as Windows' (see
@@ -370,8 +373,11 @@ const (
 // pass already validated the signature and its pins, and a host that can't reach a revocation
 // server must still start.
 func macRevocationDecision(path string, status int32) error {
-	if status == macCSSMCertRevoked || status == macErrSecCertRevoked {
+	switch status {
+	case macCSSMCertRevoked, macErrSecCertRevoked:
 		return untrusted("'%s' is signed with a certificate that has been revoked (OSStatus %d); refusing to load it. Install a current release.", path, status)
+	case macErrSecCSRevokedNotarization:
+		return untrusted("'%s' has had its notarization revoked by Apple (OSStatus %d); refusing to load it. Install a current release.", path, status)
 	}
 	return nil
 }

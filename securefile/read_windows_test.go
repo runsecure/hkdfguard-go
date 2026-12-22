@@ -4,20 +4,17 @@ package securefile
 
 import (
 	"bytes"
-	"encoding/hex"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/runsecure/hkdfguard-go"
 	"golang.org/x/sys/windows"
 )
 
-// ReadTrustedKeyFile against real files on Windows. Each test's key file is in a fresh folder under
+// ReadTrustedFile against real files on Windows. Each test's key file is in a fresh folder under
 // the temp folder, which inherits the user's own permissions: owned by, and modifiable by, the
 // account running the tests - so it is refused by default, and read once that account is trusted.
 
@@ -71,7 +68,7 @@ func writeKeyFile(t *testing.T, path string, contents []byte) {
 
 func readKeyFile(t *testing.T, path string, trust KeyFileTrust) ([]byte, error) {
 	t.Helper()
-	return ReadTrustedKeyFile(t.Context(), path, trust)
+	return ReadTrustedFile(t.Context(), path, trust, 4096)
 }
 
 func TestWindowsKeyFile_RefusesAFileInTheUsersOwnFolderByDefault(t *testing.T) {
@@ -232,13 +229,6 @@ func TestWindowsKeyFile_RefusesToTrustEveryone(t *testing.T) {
 	requireErrorContaining(t, err, ErrInvalidTrust, "every account")
 }
 
-func TestWindowsKeyFile_RefusesAPlaintextKeyOnceItsLocationPasses(t *testing.T) {
-	path := filepath.Join(windowsKeyDirectory(t), "v1.key")
-	writeKeyFile(t, path, []byte(hex.EncodeToString(random(32))))
-	_, err := readKeyFile(t, path, trustCurrentUser(t))
-	requireKeyFileError(t, err, hkdfguard.ErrInvalidKeyFile, "unwrapped")
-}
-
 // shortPath is the 8.3 short form of an existing path, or the path itself when the volume has
 // short names turned off.
 func shortPath(t *testing.T, path string) string {
@@ -253,29 +243,4 @@ func shortPath(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return windows.UTF16ToString(buffer[:length])
-}
-
-func TestWindowsKeyFile_ReportsTheModificationTimeOfTheFileItRead(t *testing.T) {
-	key := wrapped()
-	path := filepath.Join(windowsKeyDirectory(t), "v1.key")
-	writeKeyFile(t, path, key)
-	written := time.Now().Add(-400 * 24 * time.Hour).Truncate(time.Second)
-	if err := os.Chtimes(path, written, written); err != nil {
-		t.Fatal(err)
-	}
-
-	got, modified, err := ReadTrustedKeyFileWithModTime(t.Context(), path, trustCurrentUser(t))
-
-	if err != nil || !bytes.Equal(got, key) {
-		t.Fatalf("read %x, %v; want the key", got, err)
-	}
-	if !modified.Equal(written) {
-		t.Errorf("modified %v, want %v", modified, written)
-	}
-
-	_, modified, err = ReadTrustedKeyFileWithModTime(t.Context(), path, AdministratorsOnly())
-	requireKeyFileError(t, err, ErrUntrusted)
-	if !modified.IsZero() {
-		t.Errorf("modified %v for a file that was refused", modified)
-	}
 }

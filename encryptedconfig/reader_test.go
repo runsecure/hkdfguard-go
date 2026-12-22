@@ -22,22 +22,29 @@ var bg = context.Background()
 // gcmProvider is a minimal real AES-256-GCM hkdfguard.CryptoProvider.
 type gcmProvider struct{ aead cipher.AEAD }
 
-func (p gcmProvider) Encrypt(_ context.Context, plaintext, aad, result []byte) (int, error) {
+func (p gcmProvider) Algorithm() hkdfguard.AeadAlgorithm { return hkdfguard.AES256GCM }
+
+func (p gcmProvider) Encrypt(_ context.Context, plaintext, aad, value []byte) (int, error) {
 	defer hkdfguard.Wipe(plaintext)
-	return len(p.aead.Seal(result[:0], nil, plaintext, aad)), nil
+	return hkdfguard.EncodeValue(p.aead.Seal(nil, nil, plaintext, aad), value), nil
 }
 
-func (p gcmProvider) Decrypt(_ context.Context, ciphertext, aad, result []byte) (int, error) {
-	out, err := p.aead.Open(result[:0], nil, ciphertext, aad)
+func (p gcmProvider) Decrypt(_ context.Context, value, aad, result []byte) (int, error) {
+	sealed := make([]byte, len(value))
+	n, ok := hkdfguard.DecodeValue(value, sealed)
+	if !ok {
+		return 0, hkdfguard.ErrAuthenticationFailed
+	}
+	out, err := p.aead.Open(result[:0], nil, sealed[:n], aad)
 	if err != nil {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}
 	return len(out), nil
 }
 
-func (p gcmProvider) EncryptedAllocationLength(n int) int { return n + p.aead.Overhead() }
-func (p gcmProvider) DecryptedAllocationLength(n int) int { return max(0, n-p.aead.Overhead()) }
-func (p gcmProvider) Close() error                        { return nil }
+func (p gcmProvider) ValueBufferLength(n int) int  { return hkdfguard.AeadValueLength(n) }
+func (p gcmProvider) MaxPlaintextLength(m int) int { return hkdfguard.MaxPlaintextLength(m) }
+func (p gcmProvider) Close() error                 { return nil }
 
 func newRing(t *testing.T) *dek.KeyRing {
 	t.Helper()

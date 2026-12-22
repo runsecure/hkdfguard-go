@@ -1,6 +1,6 @@
 //go:build windows
 
-package nativev1
+package native
 
 import (
 	"errors"

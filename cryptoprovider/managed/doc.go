@@ -1,20 +1,23 @@
-// Package aesgcm256 is the AES-256-GCM implementation of hkdfguard.CryptoProviderFactory,
-// hkdfguard.CryptoProvider and hkdfguard.PipelineDataProtector - the Go port of the .NET
-// HkdfGuard.CryptoProvider.AesGcm256 library.
+// Package managed holds the AEADs that run in this process - the Go port of the .NET
+// HkdfGuard.CryptoProvider.Managed library: AES-256-GCM and ChaCha20-Poly1305 sessions, the
+// in-memory provider behind managed ephemeral keys (InMemoryProvider, minted by Factory), and the
+// pipeline's PipelineDataProtector. None of it touches native code: a key file's key is used only
+// inside the native library, through the native module.
 //
-// It is one interchangeable cipher: everything above it (key rings, protectors, caches) depends
-// only on the hkdfguard interfaces, so another AEAD's module can replace it by supplying its own
-// CryptoProviderFactory. Failures a caller may need to act on are reported with the cipher-neutral
-// sentinel errors in package hkdfguard (ErrAuthenticationFailed, ErrKeyAccessSuspended,
-// ErrEncryptionLimitReached, ErrClosed), so callers handle every cipher the same way.
+// Both algorithms write the value form: the canonical base64 of nonce(12) ‖ ciphertext ‖ tag(16),
+// byte-compatible with the native library and every port. AES-256-GCM is keyed by the DEK;
+// ChaCha20-Poly1305 by K_chacha, derived from the DEK by SP 800-108 HMAC-SHA256 in counter mode
+// (label "hkdfguard-aead-v1", context 0x02), exactly as the native library derives it, so a value
+// from a pipeline decrypts on the host. With random nonces a key is limited to
+// MaxEncryptionsPerKey encryptions.
 //
-// Ciphertext is [12-byte random nonce | ciphertext | 16-byte GCM tag], byte-compatible with the
-// .NET port. With random nonces a key is limited to MaxEncryptionsPerKey encryptions, counted per
-// key across every provider in the process.
+// Failures a caller may need to act on are reported with the cipher-neutral sentinel errors in
+// package hkdfguard (ErrAuthenticationFailed, ErrEncryptionLimitReached, ErrClosed).
 //
-// Memory: the revealed key is held in a []byte that is zeroed when its session is closed, but two
-// copies are outside this package's reach. Go's crypto/aes keeps an expanded key schedule inside the
-// cipher it builds, and the HMAC that names a key's encryption budget keeps the key bytes in its
-// hash state; neither can be zeroed, and both stay in the heap until the garbage collector reclaims
-// them. Process hardening, which blocks core dumps and debugger attachment, keeps them out of reach.
-package aesgcm256
+// Memory: a key is held in a []byte zeroed when its session is closed, but Go's AES and
+// ChaCha20-Poly1305 implementations keep their own key schedule or key copy inside the cipher they
+// build, which can't be zeroed and stays in the heap until the garbage collector reclaims it.
+// Process hardening, which blocks core dumps and debugger attachment, keeps it out of reach. A
+// managed ephemeral key is protected only by this process's memory; where that matters, use native
+// ephemeral keys.
+package managed

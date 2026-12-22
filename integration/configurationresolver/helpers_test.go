@@ -21,19 +21,28 @@ var bg = context.Background()
 // encrypted and authenticated against their names as in production.
 type gcmKey struct{ aead cipher.AEAD }
 
-func (k gcmKey) Encrypt(_ context.Context, plaintext, aad []byte) ([]byte, error) {
-	defer hkdfguard.Wipe(plaintext)
-	return k.aead.Seal(nil, nil, plaintext, aad), nil
+func (k gcmKey) Algorithm() hkdfguard.AeadAlgorithm { return hkdfguard.AES256GCM }
+
+func (k gcmKey) ValueBufferLength(n int) int { return hkdfguard.AeadValueLength(n) }
+
+func (k gcmKey) Encrypt(ctx context.Context, plaintext, aad []byte) ([]byte, error) {
+	value := make([]byte, k.ValueBufferLength(len(plaintext)))
+	n, err := k.EncryptTo(ctx, plaintext, aad, value)
+	return value[:n:n], err
 }
 
-func (k gcmKey) Decrypt(_ context.Context, ciphertext, aad, result []byte) (int, error) {
-	if len(ciphertext) < k.aead.Overhead() {
+func (k gcmKey) EncryptTo(_ context.Context, plaintext, aad, value []byte) (int, error) {
+	defer hkdfguard.Wipe(plaintext)
+	return hkdfguard.EncodeValue(k.aead.Seal(nil, nil, plaintext, aad), value), nil
+}
+
+func (k gcmKey) Decrypt(_ context.Context, value, aad, result []byte) (int, error) {
+	sealed := make([]byte, len(value))
+	n, ok := hkdfguard.DecodeValue(value, sealed)
+	if !ok || n < k.aead.Overhead() || len(result) < n-k.aead.Overhead() {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}
-	if len(result) < len(ciphertext)-k.aead.Overhead() {
-		return 0, errors.New("test key: the result is too small")
-	}
-	out, err := k.aead.Open(result[:0], nil, ciphertext, aad)
+	out, err := k.aead.Open(result[:0], nil, sealed[:n], aad)
 	if err != nil {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}

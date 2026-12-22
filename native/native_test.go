@@ -1,6 +1,6 @@
 //go:build (darwin && cgo) || (linux && cgo) || windows
 
-package nativev1
+package native
 
 import (
 	"bytes"
@@ -8,9 +8,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,9 +20,10 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 )
 
-// Real wrapping and unwrapping against this platform's installed native KMS library (Windows
-// Platform Crypto Provider / TPM, Linux TPM2, macOS Secure Enclave). No native library creates a
-// KEK during wrap/unwrap, so the round trips run against an operator-provisioned service:
+// Real encryption and decryption against this platform's installed native library (Windows
+// Platform Crypto Provider / TPM, Linux TPM2, macOS Secure Enclave), through native ephemeral keys:
+// a DEK the library generates and wraps under a service's KEK. No native library creates a KEK on
+// its own, so the round trips run against an operator-provisioned service:
 //
 //	hkdfguard provision --service-name hkdfguard.integrationtest   (elevated on Windows)
 //	HKDFGUARD_TEST_SERVICE=hkdfguard.integrationtest go test ./...
@@ -101,8 +104,7 @@ func resolveTestEnvironment() testEnvironment {
 }
 
 // otherServiceName is the second service for the isolation tests: testOtherServiceVariable, or a
-// name that is never provisioned. A named one is a real KEK, so a wrapper for it goes through
-// awaitNativeAccess like the test service's (otherServiceWrapper).
+// name that is never provisioned.
 func otherServiceName() string {
 	if other := os.Getenv(testOtherServiceVariable); other != "" {
 		return other
@@ -110,45 +112,43 @@ func otherServiceName() string {
 	return unprovisionedServiceName
 }
 
-// provisionedWrapper returns a KeyWrapper for the test service, skipping the test without one.
-func provisionedWrapper(t *testing.T) *KeyWrapper {
+// provisionedFactory returns a Factory over the installed library and the test service, skipping
+// the test without one; the service's first native call has been made (awaitNativeAccess).
+func provisionedFactory(t *testing.T) (*Factory, string) {
 	t.Helper()
 	service := testServiceName(t)
-	w, err := New(service)
-	if err != nil {
-		t.Fatal(err)
-	}
-	awaitNativeAccess(t, w)
-	return w
+	factory := NewFactory()
+	awaitNativeAccess(t, factory, service)
+	return factory, service
 }
 
-// otherServiceWrapper returns a KeyWrapper for otherServiceName, its first native call made through
-// awaitNativeAccess when it names a real (provisioned) service.
-func otherServiceWrapper(t *testing.T) *KeyWrapper {
+// nativeEphemeral creates a native ephemeral key under the test service, closed with the test.
+func nativeEphemeral(t *testing.T, algorithm hkdfguard.AeadAlgorithm) *Provider {
 	t.Helper()
-	w, err := New(otherServiceName())
+	factory, service := provisionedFactory(t)
+	provider, err := factory.CreateNativeEphemeral(context.Background(), service, algorithm)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("CreateNativeEphemeral(%s) = %v", algorithm, err)
 	}
-	if os.Getenv(testOtherServiceVariable) != "" {
-		awaitNativeAccess(t, w)
-	}
-	return w
+	t.Cleanup(func() { _ = provider.Close() })
+	return provider.(*Provider)
 }
 
-// awaitNativeAccess makes the first native call under w's service with a deadline, once per service
-// per process, so a keychain dialog nobody answers (see the file comment) fails the run with a
-// message that says what to do instead of hanging it. What the call answers is left to each test.
-func awaitNativeAccess(t *testing.T, w *KeyWrapper) {
+// awaitNativeAccess makes the first native call under service with a deadline, once per service per
+// process, so a keychain dialog nobody answers (see the file comment) fails the run with a message
+// that says what to do instead of hanging it. What the call answers is left to each test.
+func awaitNativeAccess(t *testing.T, factory *Factory, service string) {
 	t.Helper()
 	nativeAccessMu.Lock()
 	defer nativeAccessMu.Unlock()
-	err, done := nativeAccess[w.service]
+	err, done := nativeAccess[service]
 	if !done {
 		finished := make(chan struct{})
 		go func() {
 			defer close(finished)
-			_, _ = w.GenerateAndWrap(context.Background(), make([]byte, hkdfguard.MaxWrappedKeyBytes))
+			if provider, err := factory.CreateNativeEphemeral(context.Background(), service, hkdfguard.AES256GCM); err == nil {
+				_ = provider.Close()
+			}
 		}()
 		select {
 		case <-finished:
@@ -156,22 +156,43 @@ func awaitNativeAccess(t *testing.T, w *KeyWrapper) {
 			err = fmt.Errorf("the first native call under service '%s' has not returned after %v. "+
 				"On macOS the KEK's keychain item is asking for access in a dialog: click \"Always Allow\" "+
 				"(every freshly built test binary asks once). In a session with no UI the library reports "+
-				"KEK_ACCESS_DENIED (-18) instead; run the tests from a logged-in session", w.service, nativeCallTimeout)
+				"KEK_ACCESS_DENIED (-18) instead; run the tests from a logged-in session", service, nativeCallTimeout)
 		}
-		nativeAccess[w.service] = err
+		nativeAccess[service] = err
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
-func randomDEK(t *testing.T) []byte {
+func randomBytes(t *testing.T, n int) []byte {
 	t.Helper()
-	dek := make([]byte, DEKLength)
-	if _, err := rand.Read(dek); err != nil {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
 		t.Fatal(err)
 	}
-	return dek
+	return b
+}
+
+// roundTrip encrypts a copy of plaintext under p and decrypts it back.
+func roundTrip(t *testing.T, p *Provider, plaintext, aad []byte) (value []byte, recovered []byte) {
+	t.Helper()
+	ctx := context.Background()
+	value = make([]byte, p.ValueBufferLength(len(plaintext)))
+	n, err := p.Encrypt(ctx, bytes.Clone(plaintext), aad, value)
+	if err != nil {
+		t.Fatalf("Encrypt(%d bytes) = %v", len(plaintext), err)
+	}
+	value = value[:n]
+	if !hkdfguard.IsCanonicalValue(value) {
+		t.Fatalf("Encrypt wrote %q, not the value form", value)
+	}
+	result := make([]byte, p.MaxPlaintextLength(len(value)))
+	m, err := p.Decrypt(ctx, value, aad, result)
+	if err != nil {
+		t.Fatalf("Decrypt = %v", err)
+	}
+	return value, result[:m]
 }
 
 func TestTheInstalledLibrary_LoadsOnce_AndAnswersCalls(t *testing.T) {
@@ -183,213 +204,248 @@ func TestTheInstalledLibrary_LoadsOnce_AndAnswersCalls(t *testing.T) {
 
 	// No KEK is provisioned for this name, so the library answers with an error status - which
 	// proves it loaded and ran.
-	status, _ := first.wrapDEK(unprovisionedServiceName, make([]byte, DEKLength), make([]byte, hkdfguard.MaxWrappedKeyBytes))
+	status, _ := first.generateAndWrapDEK(unprovisionedServiceName, make([]byte, WrappedMaxLength))
 	if status >= 0 {
-		t.Errorf("wrap under an unprovisioned service returned status %d", status)
+		t.Errorf("generate under an unprovisioned service returned status %d", status)
 	}
 }
 
-func TestTheInstalledLibrary_AnswersOpenFile_WithADescribedRefusal(t *testing.T) {
-	// hkdfguard_open_file needs no KEK: a file that isn't there is refused with a status this
-	// platform describes - which proves the binding reached it.
+func TestTheInstalledLibrary_HasEveryGroup_AndSecretsOnLinuxOnly(t *testing.T) {
+	installedLibrary(t)
+	capabilities, err := LibraryCapabilities()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := CapabilityAead | CapabilityHardening | CapabilityWrapped; !capabilities.Has(want) {
+		t.Errorf("capabilities = %v, want at least %v", capabilities, want)
+	}
+	if capabilities.Has(CapabilitySecrets) != (runtime.GOOS == "linux") {
+		t.Errorf("capabilities = %v on %s", capabilities, runtime.GOOS)
+	}
+}
+
+func TestTheInstalledLibrary_RefusesAMissingKeyFile_WithADescribedError(t *testing.T) {
+	// Opening a key file reads it before anything needs a KEK: a file that isn't there is refused
+	// with a status this platform describes - which proves the binding reached the library.
 	library := installedLibrary(t)
 	path := filepath.Join(keyFileDirectory(t), "missing", "dek.bin")
 
-	read, err := openKeyFile(library, path)
+	provider, err := NewFactory().OpenKeyFile(context.Background(), unprovisionedServiceName, path, hkdfguard.AES256GCM)
 
-	var keyFileErr *KeyFileError
-	if read != nil || !errors.As(err, &keyFileErr) {
-		t.Fatalf("openKeyFile = %v, %v; want a *KeyFileError", read, err)
+	var nativeErr *Error
+	if provider != nil || !errors.As(err, &nativeErr) {
+		t.Fatalf("OpenKeyFile = %v, %v; want an *Error", provider, err)
 	}
-	if library.describeStatus(keyFileErr.Status) == "" {
-		t.Errorf("undescribed status %d", keyFileErr.Status)
+	if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("error = %v (status %d), want fs.ErrNotExist or fs.ErrPermission", err, nativeErr.Status)
+	}
+	if library.describeStatus(nativeErr.Status) == "" || !strings.Contains(err.Error(), path) {
+		t.Errorf("error = %v; want the path and a described status", err)
 	}
 }
 
 func TestTheInstalledLibrary_IsThisPlatformsBinding(t *testing.T) {
 	library := installedLibrary(t)
 
-	want := map[string]string{"windows": "*nativev1.winLibrary", "linux": "*nativev1.dlLibrary", "darwin": "*nativev1.dlLibrary"}[runtime.GOOS]
-	if got := fmt.Sprintf("%T", library); got != want {
+	want := map[string]string{"windows": "*native.winLibrary", "linux": "*native.dlLibrary", "darwin": "*native.dlLibrary"}[runtime.GOOS]
+	if got := fmt.Sprintf("%T", library.(guarded).kmsLibrary); got != want {
 		t.Errorf("the host library on %s is a %s, want %s", runtime.GOOS, got, want)
 	}
 }
 
-func TestNative_WrapAndUnwrap_RoundTripsA32ByteDEK(t *testing.T) {
-	w := provisionedWrapper(t)
-	ctx := context.Background()
+func TestNative_AnEphemeralKey_RoundTrips_UnderEitherAlgorithm(t *testing.T) {
+	for _, algorithm := range []hkdfguard.AeadAlgorithm{hkdfguard.AES256GCM, hkdfguard.ChaCha20Poly1305} {
+		t.Run(algorithm.String(), func(t *testing.T) {
+			p := nativeEphemeral(t, algorithm)
+			if !p.IsNativeEphemeral() || p.KeyFilePath() != "" || p.Algorithm() != algorithm {
+				t.Errorf("provider = %v, %q, %v", p.IsNativeEphemeral(), p.KeyFilePath(), p.Algorithm())
+			}
 
-	dek := randomDEK(t)
-	wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-	n, err := w.Wrap(ctx, dek, wrapped)
-	if err != nil || n == 0 || bytes.Equal(wrapped[:n], dek) {
-		t.Fatalf("Wrap = %d, %v", n, err)
-	}
-
-	unwrapped := make([]byte, DEKLength)
-	m, err := w.Unwrap(ctx, wrapped[:n], unwrapped)
-	if err != nil || m != DEKLength || !bytes.Equal(unwrapped, dek) {
-		t.Errorf("Unwrap = %d, %v; DEK recovered: %v", m, err, bytes.Equal(unwrapped, dek))
-	}
-}
-
-func TestNative_GenerateAndWrap_ProducesAStableNonZeroDEK(t *testing.T) {
-	w := provisionedWrapper(t)
-	ctx := context.Background()
-
-	wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-	n, err := w.GenerateAndWrap(ctx, wrapped)
-	if err != nil || n == 0 {
-		t.Fatalf("GenerateAndWrap = %d, %v", n, err)
-	}
-
-	first, second := make([]byte, DEKLength), make([]byte, DEKLength)
-	if _, err := w.Unwrap(ctx, wrapped[:n], first); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Unwrap(ctx, wrapped[:n], second); err != nil {
-		t.Fatal(err)
-	}
-	if hkdfguard.IsZero(first) || !bytes.Equal(first, second) {
-		t.Error("the generated DEK is zero, or differs between unwraps")
+			for _, length := range []int{0, 1, 31, 32, 33, 4096, 1 << 20} {
+				plaintext := randomBytes(t, length)
+				value, recovered := roundTrip(t, p, plaintext, []byte("purpose"))
+				if len(value) != AeadValueLength(length) || !bytes.Equal(recovered, plaintext) {
+					t.Errorf("%d bytes: value of %d characters; recovered: %v", length, len(value), bytes.Equal(recovered, plaintext))
+				}
+			}
+		})
 	}
 }
 
-func TestNative_MultipleKeysUnderOneService_WrapAndUnwrapIndependently(t *testing.T) {
-	w := provisionedWrapper(t)
-	ctx := context.Background()
+func TestNative_EncryptingTwice_GivesDifferentValues(t *testing.T) {
+	p := nativeEphemeral(t, hkdfguard.AES256GCM)
+	plaintext := []byte("the same plaintext")
 
-	deks := [][]byte{randomDEK(t), randomDEK(t)}
-	var payloads [][]byte
-	for _, dek := range deks {
-		wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-		n, err := w.Wrap(ctx, bytes.Clone(dek), wrapped)
-		if err != nil {
-			t.Fatal(err)
+	first, _ := roundTrip(t, p, plaintext, nil)
+	second, _ := roundTrip(t, p, plaintext, nil)
+
+	if bytes.Equal(first, second) {
+		t.Error("two encryptions gave the same value")
+	}
+}
+
+func TestNative_EncryptZeroesThePlaintext(t *testing.T) {
+	p := nativeEphemeral(t, hkdfguard.AES256GCM)
+	plaintext := []byte("secret plaintext")
+
+	if _, err := p.Encrypt(context.Background(), plaintext, nil, make([]byte, p.ValueBufferLength(len(plaintext)))); err != nil {
+		t.Fatal(err)
+	}
+	if !hkdfguard.IsZero(plaintext) {
+		t.Error("Encrypt left the plaintext in place")
+	}
+}
+
+func TestNative_AnotherAAD_AnotherKey_OrAnAlteredValue_FailsAuthentication_AndRevealsNothing(t *testing.T) {
+	a := nativeEphemeral(t, hkdfguard.AES256GCM)
+	b := nativeEphemeral(t, hkdfguard.AES256GCM)
+	value, _ := roundTrip(t, a, []byte("plaintext"), []byte("aad"))
+
+	altered := bytes.Clone(value)
+	altered[len(altered)/2] ^= 0x01
+	if !hkdfguard.IsCanonicalValue(altered) {
+		altered[len(altered)/2] ^= 0x03
+	}
+
+	for name, attempt := range map[string]struct {
+		provider *Provider
+		value    []byte
+		aad      []byte
+	}{
+		"another AAD":      {a, value, []byte("other")},
+		"another key":      {b, value, []byte("aad")},
+		"an altered value": {a, altered, []byte("aad")},
+	} {
+		result := bytes.Repeat([]byte{0xAA}, attempt.provider.MaxPlaintextLength(len(attempt.value)))
+		_, err := attempt.provider.Decrypt(context.Background(), attempt.value, attempt.aad, result)
+		var nativeErr *Error
+		if !errors.As(err, &nativeErr) || nativeErr.Status != errCiphertextAuthFailed && nativeErr.Status != errCiphertextMalformed {
+			t.Errorf("%s: error = %v, want an authentication failure", name, err)
 		}
-		payloads = append(payloads, wrapped[:n])
-	}
-	if bytes.Equal(payloads[0], payloads[1]) {
-		t.Fatal("two different DEKs wrapped to the same payload")
-	}
-
-	for i, payload := range payloads {
-		recovered := make([]byte, DEKLength)
-		n, err := w.Unwrap(ctx, payload, recovered)
-		if err != nil || n != DEKLength || !bytes.Equal(recovered, deks[i]) {
-			t.Errorf("key %d: Unwrap = %d, %v; recovered the DEK: %v", i, n, err, bytes.Equal(recovered, deks[i]))
+		if name != "an altered value" && !errors.Is(err, hkdfguard.ErrAuthenticationFailed) {
+			t.Errorf("%s: error = %v, want ErrAuthenticationFailed", name, err)
+		}
+		if !hkdfguard.IsZero(result) {
+			t.Errorf("%s: the failed decrypt left bytes in the result", name)
 		}
 	}
 }
 
-func TestNative_APayloadFromAnotherService_RevealsNothing(t *testing.T) {
-	// A second provisioned service exercises the "wrong KEK" path; without one, an unprovisioned
-	// name exercises "no KEK". Either way the unwrap must fail and reveal nothing.
-	a := provisionedWrapper(t)
-	b := otherServiceWrapper(t)
-
-	wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-	n, err := a.Wrap(context.Background(), randomDEK(t), wrapped)
-	if err != nil {
-		t.Fatal(err)
+func TestNative_TheOtherAlgorithmsKey_CantOpenAValue(t *testing.T) {
+	// One DEK, two algorithms: each algorithm's key is derived separately, so a value sealed under
+	// one never opens under the other. Two native ephemeral keys can't share a DEK, so this goes to
+	// the library directly with one payload.
+	_, service := provisionedFactory(t)
+	library := installedLibrary(t)
+	payload := make([]byte, WrappedMaxLength)
+	status, written := library.generateAndWrapDEK(service, payload)
+	if status != statusOK {
+		t.Fatalf("generateAndWrapDEK = %d", status)
 	}
+	payload = payload[:written]
+	defer library.releaseWrappedKey(service, payload)
 
-	destination := make([]byte, DEKLength)
-	var statusErr *StatusError
-	if _, err := b.Unwrap(context.Background(), wrapped[:n], destination); !errors.As(err, &statusErr) {
-		t.Errorf("Unwrap under another service: error = %v, want a *StatusError", err)
+	plaintext := []byte("plaintext")
+	value := make([]byte, AeadValueLength(len(plaintext))+1)
+	status, n := library.encryptWrapped(service, payload, int32(hkdfguard.AES256GCM), nil, bytes.Clone(plaintext), value)
+	if status != statusOK {
+		t.Fatalf("encryptWrapped = %d", status)
 	}
-	if !hkdfguard.IsZero(destination) {
-		t.Error("the failed unwrap left bytes in the destination")
+	result := make([]byte, len(plaintext))
+	if status, _ := library.decryptWrapped(service, payload, int32(hkdfguard.ChaCha20Poly1305), nil, value[:n], result); status != errCiphertextAuthFailed {
+		t.Errorf("decrypting under the other algorithm = %d, want %d", status, errCiphertextAuthFailed)
+	}
+	if status, m := library.decryptWrapped(service, payload, int32(hkdfguard.AES256GCM), nil, value[:n], result); status != statusOK || !bytes.Equal(result[:m], plaintext) {
+		t.Errorf("decrypting under its own algorithm = %d", status)
 	}
 }
 
-func TestNative_TheLibraryDirectly_WrapsUnwrapsAndGenerates_WithOKStatuses(t *testing.T) {
-	w := provisionedWrapper(t)
-	library := w.library
+func TestNative_AClosedKey_RefusesCalls(t *testing.T) {
+	p := nativeEphemeral(t, hkdfguard.AES256GCM)
+	released := make(chan struct{})
+	p.releaseFinished = func() { close(released) }
 
-	dek := randomDEK(t)
-	wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-	status, written := library.wrapDEK(w.service, dek, wrapped)
-	if status != statusOK || written <= 0 {
-		t.Fatalf("wrapDEK = %d, %d", status, written)
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
 	}
+	<-released
 
-	recovered := make([]byte, DEKLength)
-	status, n := library.unwrapDEK(w.service, wrapped[:written], recovered)
-	if status != statusOK || n != DEKLength || !bytes.Equal(recovered, dek) {
-		t.Errorf("unwrapDEK = %d, %d; recovered the DEK: %v", status, n, bytes.Equal(recovered, dek))
+	plaintext := []byte("plaintext")
+	_, err := p.Encrypt(context.Background(), plaintext, nil, make([]byte, p.ValueBufferLength(len(plaintext))))
+	if !errors.Is(err, hkdfguard.ErrClosed) || !hkdfguard.IsZero(plaintext) {
+		t.Errorf("Encrypt after Close = %v; plaintext zeroed: %v", err, hkdfguard.IsZero(plaintext))
 	}
-
-	generated := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-	status, written = library.generateAndWrapDEK(w.service, generated)
-	if status != statusOK || written <= 0 {
-		t.Fatalf("generateAndWrapDEK = %d, %d", status, written)
-	}
-	fresh := make([]byte, DEKLength)
-	if status, n := library.unwrapDEK(w.service, generated[:written], fresh); status != statusOK || n != DEKLength || hkdfguard.IsZero(fresh) {
-		t.Errorf("unwrapDEK of a generated key = %d, %d; zero: %v", status, n, hkdfguard.IsZero(fresh))
+	if !hkdfguard.IsZero(p.payload) {
+		t.Error("Close left the payload in memory")
 	}
 }
 
-func TestNative_TooSmallBuffersAndCorruptPayloads_Fail(t *testing.T) {
-	w := provisionedWrapper(t)
-	ctx := context.Background()
+func TestNative_ConcurrentCallers_EachGetTheirOwnPlaintextBack(t *testing.T) {
+	p := nativeEphemeral(t, hkdfguard.ChaCha20Poly1305)
 
-	if _, err := w.Wrap(ctx, make([]byte, DEKLength), make([]byte, 8)); err == nil {
-		t.Error("Wrap into 8 bytes succeeded")
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			plaintext := randomBytes(t, 64+i)
+			value := make([]byte, p.ValueBufferLength(len(plaintext)))
+			n, err := p.Encrypt(context.Background(), bytes.Clone(plaintext), nil, value)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			result := make([]byte, p.MaxPlaintextLength(n))
+			m, err := p.Decrypt(context.Background(), value[:n], nil, result)
+			if err != nil || !bytes.Equal(result[:m], plaintext) {
+				t.Errorf("Decrypt = %v; recovered: %v", err, bytes.Equal(result[:m], plaintext))
+			}
+		}()
 	}
-	if _, err := w.GenerateAndWrap(ctx, make([]byte, 8)); err == nil {
-		t.Error("GenerateAndWrap into 8 bytes succeeded")
-	}
+	wg.Wait()
+}
 
-	wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-	n, err := w.GenerateAndWrap(ctx, wrapped)
-	if err != nil {
-		t.Fatal(err)
+func TestNative_AnEphemeralKeyUnderAnotherService_FailsToCreate(t *testing.T) {
+	// A second provisioned service exercises a KEK this identity may use; without one, an
+	// unprovisioned name has no KEK, and creating a key under it must fail.
+	if os.Getenv(testOtherServiceVariable) != "" {
+		t.Skip("the other service is provisioned")
 	}
-	if _, err := w.Unwrap(ctx, wrapped[:n], make([]byte, 8)); err == nil {
-		t.Error("Unwrap into 8 bytes succeeded")
-	}
+	provisionedFactory(t)
 
-	wrapped[0] ^= 0xFF
-	wrapped[n/2] ^= 0xFF
-	destination := make([]byte, DEKLength)
-	if _, err := w.Unwrap(ctx, wrapped[:n], destination); err == nil || !hkdfguard.IsZero(destination) {
-		t.Errorf("Unwrap of a corrupted payload: error = %v, destination zeroed = %v", err, hkdfguard.IsZero(destination))
+	provider, err := NewFactory().CreateNativeEphemeral(context.Background(), unprovisionedServiceName, hkdfguard.AES256GCM)
+
+	var nativeErr *Error
+	if provider != nil || !errors.As(err, &nativeErr) || !strings.Contains(err.Error(), unprovisionedServiceName) {
+		t.Errorf("CreateNativeEphemeral = %v, %v; want an *Error naming the service", provider, err)
 	}
 }
 
 func TestNative_TheLibraryDirectly_RefusesTooSmallBuffersAndCorruptPayloads(t *testing.T) {
-	// The binding's own answers, without the KeyWrapper's checks and zeroing in between.
-	w := provisionedWrapper(t)
-	library := w.library
+	_, service := provisionedFactory(t)
+	library := installedLibrary(t)
 
-	status, required := library.wrapDEK(w.service, randomDEK(t), make([]byte, 1))
-	if status >= 0 || required <= 1 {
-		t.Errorf("wrapDEK into 1 byte = %d, %d; want an error status and the capacity it needs", status, required)
-	}
-	if status, _ := library.generateAndWrapDEK(w.service, make([]byte, 1)); status >= 0 {
+	if status, _ := library.generateAndWrapDEK(service, make([]byte, 1)); status >= 0 {
 		t.Errorf("generateAndWrapDEK into 1 byte = %d; want an error status", status)
 	}
 
-	wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-	status, written := library.wrapDEK(w.service, randomDEK(t), wrapped)
-	if status != statusOK || written <= 0 {
-		t.Fatalf("wrapDEK = %d, %d", status, written)
+	payload := make([]byte, WrappedMaxLength)
+	status, written := library.generateAndWrapDEK(service, payload)
+	if status != statusOK || written <= 0 || int(written) > WrappedMaxLength {
+		t.Fatalf("generateAndWrapDEK = %d, %d", status, written)
 	}
-	payload := wrapped[:written]
-	if status, _ := library.unwrapDEK(w.service, payload, make([]byte, 1)); status >= 0 {
-		t.Errorf("unwrapDEK into 1 byte = %d; want an error status", status)
+	payload = payload[:written]
+	defer library.releaseWrappedKey(service, payload)
+
+	if status, _ := library.encryptWrapped(service, payload, int32(hkdfguard.AES256GCM), nil, []byte("x"), make([]byte, 8)); status >= 0 {
+		t.Errorf("encryptWrapped into 8 bytes = %d; want an error status", status)
 	}
 
-	payload[0] ^= 0xFF
-	payload[len(payload)/2] ^= 0xFF
-	recovered := make([]byte, DEKLength)
-	if status, _ := library.unwrapDEK(w.service, payload, recovered); status >= 0 {
-		t.Errorf("unwrapDEK of a corrupted payload = %d; want an error status", status)
-	}
-	if !hkdfguard.IsZero(recovered) {
-		t.Error("the native library wrote into the destination of a failed unwrap")
+	corrupt := bytes.Clone(payload)
+	corrupt[len(corrupt)/2] ^= 0xFF
+	value := make([]byte, AeadValueLength(1)+1)
+	if status, _ := library.encryptWrapped(service, corrupt, int32(hkdfguard.AES256GCM), nil, []byte("x"), value); status >= 0 {
+		t.Errorf("encryptWrapped with a corrupted payload = %d; want an error status", status)
 	}
 }

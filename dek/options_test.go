@@ -13,7 +13,7 @@ import (
 func intPtr(v int) *int { return &v }
 
 func validOptions() Options {
-	return Options{ServiceName: "com.example.orders", KeyRefreshInterval: intPtr(60), EphemeralKeys: []int{1}}
+	return Options{ServiceName: "com.example.orders", EphemeralKeys: []int{1}}
 }
 
 // requireInvalid asserts o fails validation naming every reason.
@@ -32,9 +32,10 @@ func requireInvalid(t *testing.T, o Options, reasons ...string) {
 
 func TestOptions_Valid_Passes(t *testing.T) {
 	o := validOptions()
-	o.KeyFiles = []KeyFileOptions{{Version: 1, Path: "/etc/app/key.v1"}}
+	o.KeyFiles = []KeyFileOptions{{Version: 1, Path: "/etc/app/key.v1", Algorithm: "chacha20poly1305"}}
 	o.EphemeralKeys = []int{2}
-	o.MaxRefreshFailures = intPtr(hkdfguard.MaxAllowedRefreshFailures)
+	o.Algorithm = "Aes256Gcm"
+	o.EphemeralKeyStorage = "native"
 	o.EphemeralKeyRotationHours = intPtr(MaxEphemeralKeyRotationHours)
 	o.EphemeralKeyRetentionHours = intPtr(24 * 365)
 
@@ -43,18 +44,38 @@ func TestOptions_Valid_Passes(t *testing.T) {
 	}
 }
 
-func TestOptions_ServiceName_IsRequiredAndValidated(t *testing.T) {
-	for _, name := range []string{"", "   "} {
-		o := validOptions()
-		o.ServiceName = name
-		requireInvalid(t, o, "ServiceName is invalid", "required")
-	}
+func TestOptions_ServiceName_IsValidatedAndRequiredOnlyWhereTheNativeLibraryNeedsIt(t *testing.T) {
 	reasons := map[string]string{".service": "can't start with '.'", "my..service": "can't contain '..'", "my-service": "U+002D", strings.Repeat("a", 129): "at most 128"}
 	for name, reason := range reasons {
 		o := validOptions()
 		o.ServiceName = name
 		requireInvalid(t, o, "ServiceName is invalid: ", reason)
 	}
+
+	// Managed ephemeral keys alone need no service name.
+	if err := (Options{EphemeralKeys: []int{1}}).Validate(); err != nil {
+		t.Errorf("managed ephemeral keys without a service name: %v", err)
+	}
+	for _, name := range []string{"", "   "} {
+		requireInvalid(t, Options{ServiceName: name, KeyFiles: []KeyFileOptions{{Version: 1, Path: "/k"}}, DisableEphemeralKeyRotation: true},
+			"A service name is required with key files")
+		requireInvalid(t, Options{ServiceName: name, EphemeralKeys: []int{1}, EphemeralKeyStorage: "Native"},
+			"A service name is required with native ephemeral keys")
+	}
+}
+
+func TestOptions_AlgorithmAndStorage_AreChecked(t *testing.T) {
+	o := validOptions()
+	o.Algorithm = "Aes128Gcm"
+	requireInvalid(t, o, "Algorithm must be Aes256Gcm or ChaCha20Poly1305.")
+
+	o = validOptions()
+	o.EphemeralKeyStorage = "Disk"
+	requireInvalid(t, o, "EphemeralKeyStorage must be Managed or Native.")
+
+	o = validOptions()
+	o.KeyFiles = []KeyFileOptions{{Version: 0, Path: "/k", Algorithm: "Xts"}}
+	requireInvalid(t, o, "KeyFiles version 0 has an unknown algorithm")
 }
 
 func TestOptions_RangesAreChecked(t *testing.T) {
@@ -62,47 +83,14 @@ func TestOptions_RangesAreChecked(t *testing.T) {
 		mutate func(*Options)
 		reason string
 	}{
-		{func(o *Options) { o.KeyRefreshInterval = intPtr(0) }, "KeyRefreshInterval must be between 1 and 300"},
-		{func(o *Options) { o.KeyRefreshInterval = intPtr(301) }, "KeyRefreshInterval must be between 1 and 300"},
-		{func(o *Options) { o.MaxRefreshFailures = intPtr(0) }, "MaxRefreshFailures must be between 1 and 100"},
-		{func(o *Options) { o.MaxRefreshFailures = intPtr(101) }, "MaxRefreshFailures must be between 1 and 100"},
 		{func(o *Options) { o.EphemeralKeyRotationHours = intPtr(0) }, "EphemeralKeyRotationHours must be between 1 and 1193"},
 		{func(o *Options) { o.EphemeralKeyRotationHours = intPtr(MaxEphemeralKeyRotationHours + 1) }, "EphemeralKeyRotationHours must be between 1 and 1193"},
 		{func(o *Options) { o.EphemeralKeyRetentionHours = intPtr(-1) }, "EphemeralKeyRetentionHours must be at least 1"},
-		{func(o *Options) { o.KeyFileMaxAgeDays = intPtr(0) }, "KeyFileMaxAgeDays must be between 1 and 3650."},
-		{func(o *Options) { o.KeyFileMaxAgeDays = intPtr(MaxKeyFileMaxAgeDays + 1) }, "KeyFileMaxAgeDays must be between 1 and 3650."},
 	}
 	for _, c := range cases {
 		o := validOptions()
 		c.mutate(&o)
 		requireInvalid(t, o, c.reason)
-	}
-
-	for _, interval := range []int{1, 300} {
-		o := validOptions()
-		o.KeyRefreshInterval = intPtr(interval)
-		if err := o.Validate(); err != nil {
-			t.Errorf("interval %d: %v", interval, err)
-		}
-	}
-	unset := validOptions()
-	unset.KeyRefreshInterval = nil
-	if err := unset.Validate(); err != nil {
-		t.Errorf("unset interval: %v", err)
-	}
-}
-
-func TestOptions_AKeyFileAgeAtEitherLimit_IsAccepted_AlsoFromAppSettings(t *testing.T) {
-	for _, days := range []int{1, 3650} {
-		o := validOptions()
-		o.KeyFileMaxAgeDays = intPtr(days)
-		if err := o.Validate(); err != nil {
-			t.Errorf("%d days: %v", days, err)
-		}
-	}
-	options, err := OptionsFromJSON([]byte(`{"HkdfGuard":{"keyFileMaxAgeDays":180}}`), "HkdfGuard")
-	if err != nil || options.KeyFileMaxAgeDays == nil || *options.KeyFileMaxAgeDays != 180 {
-		t.Errorf("from JSON: %+v, %v", options.KeyFileMaxAgeDays, err)
 	}
 }
 
@@ -112,18 +100,9 @@ func TestOptions_ContradictorySettings_AreRefused(t *testing.T) {
 	requireInvalid(t, o, "DisableEphemeralKeyRotation and EphemeralKeyRotationHours can't both be set")
 
 	o = validOptions()
-	o.FailOpenOnRefreshFailure, o.MaxRefreshFailures = true, intPtr(3)
-	requireInvalid(t, o, "FailOpenOnRefreshFailure and MaxRefreshFailures can't both be set")
-
-	for _, alone := range []func(*Options){
-		func(o *Options) { o.DisableEphemeralKeyRotation = true },
-		func(o *Options) { o.FailOpenOnRefreshFailure = true },
-	} {
-		o := validOptions()
-		alone(&o)
-		if err := o.Validate(); err != nil {
-			t.Error(err)
-		}
+	o.DisableEphemeralKeyRotation = true
+	if err := o.Validate(); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -133,12 +112,12 @@ func TestOptions_KeysAreChecked(t *testing.T) {
 	requireInvalid(t, o, "At least one key file or ephemeral key is required")
 
 	o = validOptions()
-	o.KeyFiles = []KeyFileOptions{{Version: 2, Path: " "}}
-	requireInvalid(t, o, "KeyFiles version 2 is missing a path")
+	o.KeyFiles = []KeyFileOptions{{Version: 0, Path: " "}}
+	requireInvalid(t, o, "KeyFiles version 0 is missing a path")
 
 	o = validOptions()
-	o.KeyFiles = []KeyFileOptions{{Version: 1, Path: "/a"}, {Version: 2, Path: "/b"}, {Version: 2, Path: "/c"}}
-	requireInvalid(t, o, "Version 1 is registered more than once", "Version 2 is registered more than once")
+	o.KeyFiles = []KeyFileOptions{{Version: 1, Path: "/a"}, {Version: 0, Path: "/b"}, {Version: 0, Path: "/c"}}
+	requireInvalid(t, o, "Version 1 is registered more than once", "Version 0 is registered more than once")
 }
 
 func TestOptions_AKeyFileAboveEveryEphemeralVersion_IsRefusedWhileRotating(t *testing.T) {
@@ -153,87 +132,68 @@ func TestOptions_AKeyFileAboveEveryEphemeralVersion_IsRefusedWhileRotating(t *te
 }
 
 func TestOptions_ReportEveryFailureAtOnce(t *testing.T) {
-	requireInvalid(t, Options{KeyRefreshInterval: intPtr(0)},
-		"ServiceName is invalid", "KeyRefreshInterval must be", "At least one key file")
+	requireInvalid(t, Options{ServiceName: "my..service", Algorithm: "x"},
+		"ServiceName is invalid", "Algorithm must be", "At least one key file")
 }
 
 func TestOptions_Config_CarriesEverySetting(t *testing.T) {
 	f := &recordingFactory{t: t}
 	o := Options{
 		ServiceName:                "com.example.orders",
-		KeyRefreshInterval:         intPtr(30),
-		MaxRefreshFailures:         intPtr(5),
+		Algorithm:                  "chacha20poly1305",
+		EphemeralKeyStorage:        "Native",
 		EphemeralKeyRotationHours:  intPtr(6),
 		EphemeralKeyRetentionHours: intPtr(48),
-		KeyFileMaxAgeDays:          intPtr(90),
-		KeyFiles:                   []KeyFileOptions{{Version: 1, Path: "/etc/app/key.v1"}},
+		KeyFiles:                   []KeyFileOptions{{Version: 1, Path: "/etc/app/key.v1", Algorithm: "Aes256Gcm"}, {Version: 0, Path: "/etc/app/key.v0"}},
 		EphemeralKeys:              []int{2},
 	}
 
-	config, err := o.Config(nopKeyWrapper{}, f)
+	config, err := o.Config(f)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	limit, failsClosed := config.RefreshFailurePolicy.MaxFailures()
 	switch {
-	case config.KeyWrapper != (nopKeyWrapper{}) || config.CryptoProviderFactory != f:
-		t.Error("behavior not carried")
-	case config.ServiceName != "com.example.orders" || config.KeyRefreshInterval != 30*time.Second:
-		t.Errorf("service %q, interval %v", config.ServiceName, config.KeyRefreshInterval)
-	case !failsClosed || limit != 5:
-		t.Errorf("policy %v", config.RefreshFailurePolicy)
+	case config.CryptoProviderFactory != f || config.ServiceName != "com.example.orders":
+		t.Errorf("factory or service %q not carried", config.ServiceName)
+	case config.Algorithm != hkdfguard.ChaCha20Poly1305 || config.EphemeralKeyStorage != hkdfguard.EphemeralKeysNative:
+		t.Errorf("algorithm %v, storage %v", config.Algorithm, config.EphemeralKeyStorage)
 	case config.EphemeralKeyRotation != 6*time.Hour || config.EphemeralKeyRetention != 48*time.Hour:
 		t.Errorf("rotation %v, retention %v", config.EphemeralKeyRotation, config.EphemeralKeyRetention)
-	case config.KeyFileMaxAgeDays != 90:
-		t.Errorf("key file max age %d", config.KeyFileMaxAgeDays)
-	case config.KeyFiles[1] != "/etc/app/key.v1" || !slices.Equal(config.EphemeralKeys, []int{2}):
-		t.Errorf("keys %v, %v", config.KeyFiles, config.EphemeralKeys)
+	case !slices.Equal(config.KeyFiles, []KeyFile{{1, "/etc/app/key.v1", hkdfguard.AES256GCM}, {0, "/etc/app/key.v0", 0}}):
+		t.Errorf("key files %v", config.KeyFiles)
+	case !slices.Equal(config.EphemeralKeys, []EphemeralKey{{Version: 2}}):
+		t.Errorf("ephemeral keys %v", config.EphemeralKeys)
 	}
 }
 
 func TestOptions_Config_LeavesUnsetSettingsAtTheirDefaults(t *testing.T) {
-	config, err := Options{ServiceName: "svc", EphemeralKeys: []int{1}}.Config(nopKeyWrapper{}, &recordingFactory{t: t})
+	config, err := Options{EphemeralKeys: []int{1}}.Config(&recordingFactory{t: t})
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	if limit, failsClosed := config.RefreshFailurePolicy.MaxFailures(); !failsClosed || limit != hkdfguard.DefaultMaxRefreshFailures {
-		t.Errorf("policy %v", config.RefreshFailurePolicy)
 	}
 	if config.EphemeralKeyRotation != 0 || config.EphemeralKeyRetention != 0 || config.DisableEphemeralKeyRotation {
 		t.Error("rotation settings changed from their defaults")
 	}
-	if config.KeyRefreshInterval != 0 || config.KeyFileMaxAgeDays != 0 {
-		t.Errorf("interval = %v, key file max age = %d", config.KeyRefreshInterval, config.KeyFileMaxAgeDays)
-	}
-}
-
-func TestOptions_Config_FailOpenAndDisabledRotation(t *testing.T) {
-	config, _ := Options{ServiceName: "svc", EphemeralKeys: []int{1}, FailOpenOnRefreshFailure: true, DisableEphemeralKeyRotation: true}.
-		Config(nopKeyWrapper{}, &recordingFactory{t: t})
-
-	if _, failsClosed := config.RefreshFailurePolicy.MaxFailures(); failsClosed || !config.DisableEphemeralKeyRotation {
-		t.Errorf("policy %v, disabled %v", config.RefreshFailurePolicy, config.DisableEphemeralKeyRotation)
+	if config.Algorithm != 0 || config.EphemeralKeyStorage != hkdfguard.EphemeralKeysManaged {
+		t.Errorf("algorithm %v, storage %v", config.Algorithm, config.EphemeralKeyStorage)
 	}
 }
 
 func TestOptions_Config_RefusesInvalidOptions(t *testing.T) {
-	if _, err := (Options{}).Config(nopKeyWrapper{}, &recordingFactory{t: t}); !errors.Is(err, ErrInvalidOptions) {
+	if _, err := (Options{}).Config(&recordingFactory{t: t}); !errors.Is(err, ErrInvalidOptions) {
 		t.Errorf("error = %v", err)
 	}
 }
 
 func TestOptions_FromAnAppSettingsFile_BuildAWorkingRing(t *testing.T) {
-	keyFile := writeKeyFile(t, []byte("wrapped"))
 	document := []byte(`{
 		"Logging": { "LogLevel": { "Default": "Information" } },
 		"Security": {
 			"hkdfguard": {
 				"serviceName": "com.example.orders",
-				"KeyRefreshInterval": 60,
-				"MaxRefreshFailures": 4,
-				"KeyFiles": [ { "Version": 1, "Path": ` + jsonString(keyFile) + ` } ],
+				"algorithm": "ChaCha20Poly1305",
+				"KeyFiles": [ { "Version": 1, "Path": ` + jsonString("/etc/hkdfguard/keys/orders/key.v1") + `, "Algorithm": "Aes256Gcm" } ],
 				"EphemeralKeys": [ 2 ],
 				"SomeSettingThisPortDoesNotKnow": true
 			}
@@ -245,7 +205,7 @@ func TestOptions_FromAnAppSettingsFile_BuildAWorkingRing(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := &recordingFactory{t: t}
-	config, err := options.Config(nopKeyWrapper{}, f)
+	config, err := options.Config(f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,8 +215,17 @@ func TestOptions_FromAnAppSettingsFile_BuildAWorkingRing(t *testing.T) {
 	if _, ok := ring.TryGet(bg, 1); !ok {
 		t.Error("the key file's version is not registered")
 	}
-	if limit, _ := f.policies[0].MaxFailures(); limit != 4 || f.expiries[0] != time.Minute {
-		t.Errorf("providers got %v and %v", f.policies[0], f.expiries[0])
+	providers := f.providers()
+	if len(providers) != 2 {
+		t.Fatalf("%d providers", len(providers))
+	}
+	for _, p := range providers {
+		switch {
+		case p.path != "" && (p.algorithm != hkdfguard.AES256GCM || p.service != "com.example.orders"):
+			t.Errorf("key file opened as %v for %q", p.algorithm, p.service)
+		case p.path == "" && p.algorithm != hkdfguard.ChaCha20Poly1305:
+			t.Errorf("ephemeral key made as %v", p.algorithm)
+		}
 	}
 }
 
@@ -270,7 +239,7 @@ func TestOptionsFromJSON_ReportsAMissingSectionOrBadJSON(t *testing.T) {
 		"missing nested":        {`{"Security":{}}`, "Security:HkdfGuard"},
 		"not JSON":              {`{"HkdfGuard":`, "HkdfGuard"},
 		"section not an object": {`{"Security":"x"}`, "Security:HkdfGuard"},
-		"wrong field type":      {`{"HkdfGuard":{"KeyRefreshInterval":"sixty"}}`, "HkdfGuard"},
+		"wrong field type":      {`{"HkdfGuard":{"EphemeralKeys":"one"}}`, "HkdfGuard"},
 	}
 	for name, c := range cases {
 		if _, err := OptionsFromJSON([]byte(c.document), c.section); err == nil {

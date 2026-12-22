@@ -24,7 +24,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/runsecure/hkdfguard-go"
-	"github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256"
+	"github.com/runsecure/hkdfguard-go/cryptoprovider/managed"
 	"github.com/runsecure/hkdfguard-go/dek"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
 	"github.com/runsecure/hkdfguard-go/internal/cachevalue"
@@ -35,8 +35,8 @@ import (
 // The Cache over a real file securefile accepts (see trustedFolder), with values written by a
 // ring's protectors or a pipeline - the port of the .NET JsonSecretsFileReadOnlyCacheTests.
 
-// testKey is a real AES-256-GCM hkdfguard.DataEncryptionKey, laid out as aesgcm256's:
-// [nonce | ciphertext | tag].
+// testKey is a real AES-256-GCM hkdfguard.DataEncryptionKey, in the value form the managed provider writes:
+// base64 of [nonce | ciphertext | tag].
 type testKey struct{ aead cipher.AEAD }
 
 func newTestKey(t *testing.T) *testKey {
@@ -59,16 +59,28 @@ func newTestKeyFrom(t *testing.T, key []byte) *testKey {
 	return &testKey{aead: aead}
 }
 
-func (k *testKey) Encrypt(_ context.Context, plaintext, aad []byte) ([]byte, error) {
-	defer hkdfguard.Wipe(plaintext)
-	return k.aead.Seal(nil, nil, plaintext, aad), nil
+func (k *testKey) Algorithm() hkdfguard.AeadAlgorithm { return hkdfguard.AES256GCM }
+
+func (k *testKey) ValueBufferLength(n int) int { return hkdfguard.AeadValueLength(n) }
+
+func (k *testKey) Encrypt(ctx context.Context, plaintext, aad []byte) ([]byte, error) {
+	value := make([]byte, k.ValueBufferLength(len(plaintext)))
+	n, err := k.EncryptTo(ctx, plaintext, aad, value)
+	return value[:n:n], err
 }
 
-func (k *testKey) Decrypt(_ context.Context, ciphertext, aad, result []byte) (int, error) {
-	if len(ciphertext) < k.aead.Overhead() || len(result) < len(ciphertext)-k.aead.Overhead() {
+func (k *testKey) EncryptTo(_ context.Context, plaintext, aad, value []byte) (int, error) {
+	defer hkdfguard.Wipe(plaintext)
+	return hkdfguard.EncodeValue(k.aead.Seal(nil, nil, plaintext, aad), value), nil
+}
+
+func (k *testKey) Decrypt(_ context.Context, value, aad, result []byte) (int, error) {
+	sealed := make([]byte, len(value))
+	n, ok := hkdfguard.DecodeValue(value, sealed)
+	if !ok || n < k.aead.Overhead() || len(result) < n-k.aead.Overhead() {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}
-	out, err := k.aead.Open(result[:0], nil, ciphertext, aad)
+	out, err := k.aead.Open(result[:0], nil, sealed[:n], aad)
 	if err != nil {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}
@@ -227,7 +239,7 @@ func (m memoryStore) ReadSecret(ctx context.Context, name string, secret *pipeli
 }
 
 func TestWhatAPipelineWrites_DecryptsUnderTheKeyItWraps(t *testing.T) {
-	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 1)
+	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 1, hkdfguard.DefaultAeadAlgorithm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,8 +429,9 @@ func TestAValueMovedUnderAnotherName_FailsTheWholeFile(t *testing.T) {
 
 func TestAValueUnderAKeyVersionTheRingDoesntHold_FailsTheWholeFile(t *testing.T) {
 	f := newFixture(t)
-	ciphertext := make([]byte, 40)
-	_, _ = rand.Read(ciphertext)
+	sealed := make([]byte, 40)
+	_, _ = rand.Read(sealed)
+	ciphertext := []byte(base64.StdEncoding.EncodeToString(sealed))
 	old, err := f.format.Format(t.Context(), hkdfguard.KeyTrackingValue{KeyVersion: 7, Value: ciphertext})
 	if err != nil {
 		t.Fatal(err)

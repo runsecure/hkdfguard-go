@@ -1,4 +1,4 @@
-package nativev1
+package native
 
 import (
 	"encoding/binary"
@@ -149,17 +149,17 @@ func TestMacDylibCurrentVersion_ReadsLCIDDylib_FromAThinArm64Image(t *testing.T)
 }
 
 func TestMacRequireMinimumVersion_AcceptsTheMinimumAndAbove_RefusesBelow(t *testing.T) {
-	if macMinimumLibraryVersion != version(0, 9, 2) {
-		t.Fatalf("minimum is %s, want 0.9.2", macFormatVersion(macMinimumLibraryVersion))
+	if macMinimumLibraryVersion != version(0, 9, 4) {
+		t.Fatalf("minimum is %s, want 0.9.4", macFormatVersion(macMinimumLibraryVersion))
 	}
-	for _, v := range []uint32{version(0, 9, 2), version(0, 9, 3), version(0, 10, 0), version(1, 0, 0)} {
+	for _, v := range []uint32{version(0, 9, 4), version(0, 9, 5), version(0, 10, 0), version(1, 0, 0)} {
 		if err := macRequireMinimumVersion("/lib.dylib", thinImage(machoCPUARM64, idDylib(v))); err != nil {
 			t.Errorf("%s: %v", macFormatVersion(v), err)
 		}
 	}
-	for _, v := range []uint32{version(0, 9, 1), version(0, 9, 0), version(0, 8, 255), version(0, 0, 0)} {
+	for _, v := range []uint32{version(0, 9, 3), version(0, 9, 2), version(0, 9, 0), version(0, 8, 255), version(0, 0, 0)} {
 		err := macRequireMinimumVersion("/lib.dylib", thinImage(machoCPUARM64, idDylib(v)))
-		requireUntrusted(t, err, macFormatVersion(v), "0.9.2", "/lib.dylib")
+		requireUntrusted(t, err, macFormatVersion(v), "0.9.4", "/lib.dylib")
 	}
 }
 

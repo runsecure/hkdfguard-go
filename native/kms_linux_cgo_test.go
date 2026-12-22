@@ -1,10 +1,12 @@
 //go:build linux && cgo
 
-package nativev1
+package native
 
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -31,7 +33,7 @@ import (
 //	CGO_ENABLED=1 go test ./...
 //
 // native_test.go covers what every platform shares; these pin down the exact Linux status codes,
-// the native library's own input checks (which the KeyWrapper's validation normally keeps it from
+// the native library's own input checks (which Factory's validation normally keeps it from
 // seeing), its zeroing on failure, and the deployment path through hkdfguard.
 
 const (
@@ -127,8 +129,8 @@ func TestLinuxSystem_WithoutThePackage_LoadingReportsItIsNotInstalled(t *testing
 	if library != nil || !errors.Is(err, ErrNotInstalled) || !strings.Contains(err.Error(), "libhkdfguard1") {
 		t.Errorf("loadPlatformLibrary = %v, %v; want ErrNotInstalled naming libhkdfguard1", library, err)
 	}
-	if _, err := New("hkdfguard.loadertest.unprovisioned"); !errors.Is(err, ErrNotInstalled) {
-		t.Errorf("New = %v; want ErrNotInstalled", err)
+	if _, err := NewFactory().CreateNativeEphemeral(context.Background(), "hkdfguard.loadertest.unprovisioned", hkdfguard.AES256GCM); !errors.Is(err, ErrNotInstalled) {
+		t.Errorf("CreateNativeEphemeral = %v; want ErrNotInstalled", err)
 	}
 }
 
@@ -136,16 +138,16 @@ func TestLinuxSystem_TheInstalledLibrary_LoadsThroughTheVerifiedLoader_AndItsDep
 	installed := installedLinuxLibraryPath(t)
 	library := installedLibrary(t)
 
-	// Through the binding: a wrap for a service nobody provisioned. Whatever this host's providers
+	// Through the binding: a key for a service nobody provisioned. Whatever this host's providers
 	// say, the answer is a status code the binding can describe.
-	status, _ := library.wrapDEK("hkdfguard.loadertest.unprovisioned", make([]byte, DEKLength), make([]byte, hkdfguard.MaxWrappedKeyBytes))
+	status, _ := library.generateAndWrapDEK("hkdfguard.loadertest.unprovisioned", make([]byte, WrappedMaxLength))
 	if status != statusOK && library.describeStatus(status) == "" {
 		t.Errorf("undescribed status %d", status)
 	}
 
 	// What the dynamic linker mapped is the verified file, and every dependency it pulled in
 	// came from a trusted file.
-	dl, ok := library.(*dlLibrary)
+	dl, ok := library.(guarded).kmsLibrary.(*dlLibrary)
 	if !ok {
 		t.Fatalf("loaded library is a %T", library)
 	}
@@ -153,7 +155,7 @@ func TestLinuxSystem_TheInstalledLibrary_LoadsThroughTheVerifiedLoader_AndItsDep
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := linuxTrustedFile(dlImagePath(dl.wrap))
+	loaded, err := linuxTrustedFile(dlImagePath(dlSym(dl.handle, probeExport)))
 	if err != nil || loaded != expected {
 		t.Errorf("the linker mapped %q, %v; want %q", loaded, err, expected)
 	}
@@ -167,18 +169,35 @@ func TestLinuxSystem_TheInstalledLibrary_LoadsThroughTheVerifiedLoader_AndItsDep
 func linuxProvisionedLibrary(t *testing.T) (kmsLibrary, string) {
 	t.Helper()
 	installedLinuxLibraryPath(t)
-	w := provisionedWrapper(t)
-	return w.library, w.service
+	_, service := provisionedFactory(t)
+	return installedLibrary(t), service
 }
 
-func linuxWrap(t *testing.T, library kmsLibrary, service string, dek []byte) []byte {
+// linuxGenerate is a fresh wrapped DEK under service, its session released with the test.
+func linuxGenerate(t *testing.T, library kmsLibrary, service string) []byte {
 	t.Helper()
-	wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-	status, written := library.wrapDEK(service, dek, wrapped)
+	payload := make([]byte, WrappedMaxLength)
+	status, written := library.generateAndWrapDEK(service, payload)
 	if status != statusOK {
-		t.Fatalf("wrapDEK = %d (%s)", status, library.describeStatus(status))
+		t.Fatalf("generateAndWrapDEK = %d (%s)", status, library.describeStatus(status))
 	}
-	return wrapped[:written]
+	payload = payload[:written]
+	t.Cleanup(func() { library.releaseWrappedKey(service, payload) })
+	return payload
+}
+
+// linuxSeal encrypts plaintext under payload with AES-256-GCM and no AAD.
+func linuxSeal(t *testing.T, library kmsLibrary, service string, payload, plaintext []byte) []byte {
+	t.Helper()
+	value := make([]byte, AeadValueLength(len(plaintext))+1)
+	status, written := library.encryptWrapped(service, payload, int32(hkdfguard.AES256GCM), nil, bytes.Clone(plaintext), value)
+	if status != statusOK {
+		t.Fatalf("encryptWrapped = %d (%s)", status, library.describeStatus(status))
+	}
+	if int(written) != AeadValueLength(len(plaintext)) || value[written] != 0 {
+		t.Fatalf("encryptWrapped wrote %d characters, then %d", written, value[written])
+	}
+	return value[:written]
 }
 
 // requireLinuxStatus checks a status, and that the binding describes it.
@@ -201,64 +220,49 @@ func requireZero(t *testing.T, what string, b []byte) {
 
 func repeat(b byte, n int) []byte { return bytes.Repeat([]byte{b}, n) }
 
-func TestLinuxNative_AWrappedDEK_RoundTrips_AndFitsTheKeyFileLimit(t *testing.T) {
+func TestLinuxNative_AWrappedDEK_RoundTrips_AndFitsTheLimit(t *testing.T) {
 	library, service := linuxProvisionedLibrary(t)
-	dek := randomDEK(t)
+	payload := linuxGenerate(t, library, service)
+	plaintext := []byte("the plaintext")
 
-	wrapped := linuxWrap(t, library, service, dek)
-	recovered := make([]byte, DEKLength)
-	status, written := library.unwrapDEK(service, wrapped, recovered)
+	value := linuxSeal(t, library, service, payload, plaintext)
+	recovered := make([]byte, len(plaintext))
+	status, written := library.decryptWrapped(service, payload, int32(hkdfguard.AES256GCM), nil, value, recovered)
 
 	requireLinuxStatus(t, library, statusOK, status)
-	if written != DEKLength || !bytes.Equal(recovered, dek) {
-		t.Errorf("unwrapDEK wrote %d bytes; recovered the DEK: %v", written, bytes.Equal(recovered, dek))
+	if !bytes.Equal(recovered[:written], plaintext) {
+		t.Errorf("decryptWrapped recovered %q", recovered[:written])
 	}
-	if len(wrapped) <= DEKLength || len(wrapped) > hkdfguard.MaxWrappedKeyBytes {
-		t.Errorf("payload is %d bytes", len(wrapped))
-	}
-}
-
-func TestLinuxNative_WrappingTheSameDEKTwice_GivesDifferentPayloads(t *testing.T) {
-	// A fresh salt per payload: equal DEKs must not be recognizable from their wrapped form.
-	library, service := linuxProvisionedLibrary(t)
-	dek := randomDEK(t)
-
-	if bytes.Equal(linuxWrap(t, library, service, dek), linuxWrap(t, library, service, dek)) {
-		t.Error("two wraps of one DEK gave the same payload")
+	if len(payload) <= 32 || len(payload) > WrappedMaxLength {
+		t.Errorf("payload is %d bytes", len(payload))
 	}
 }
 
 func TestLinuxNative_GeneratedDEKs_AreDistinct(t *testing.T) {
 	library, service := linuxProvisionedLibrary(t)
+	a, b := linuxGenerate(t, library, service), linuxGenerate(t, library, service)
 
-	seen := map[string]bool{}
-	for i := 0; i < 4; i++ {
-		wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-		status, written := library.generateAndWrapDEK(service, wrapped)
-		requireLinuxStatus(t, library, statusOK, status)
+	value := linuxSeal(t, library, service, a, []byte("x"))
+	result := repeat(0xAA, 8)
+	status, _ := library.decryptWrapped(service, b, int32(hkdfguard.AES256GCM), nil, value, result)
 
-		dek := make([]byte, DEKLength)
-		status, _ = library.unwrapDEK(service, wrapped[:written], dek)
-		requireLinuxStatus(t, library, statusOK, status)
-		seen[string(dek)] = true
+	if bytes.Equal(a, b) {
+		t.Error("two generated payloads are equal")
 	}
-	if len(seen) != 4 {
-		t.Errorf("%d distinct DEKs out of 4", len(seen))
-	}
+	requireLinuxStatus(t, library, errCiphertextAuthFailed, status)
+	requireZero(t, "the result", result)
 }
 
-func TestLinuxNative_UnwrappingUnderAnotherProvisionedService_IsAFingerprintMismatch_AndZeroesTheWholeBuffer(t *testing.T) {
+func TestLinuxNative_APayloadUnderAnotherProvisionedService_IsAFingerprintMismatch(t *testing.T) {
 	library, service := linuxProvisionedLibrary(t)
 	if os.Getenv(testOtherServiceVariable) == "" {
 		t.Skipf("set %s to a second provisioned service", testOtherServiceVariable)
 	}
+	payload := linuxGenerate(t, library, service)
 
-	wrapped := linuxWrap(t, library, service, randomDEK(t))
-	destination := repeat(0xAA, 64)
-	status, _ := library.unwrapDEK(otherServiceName(), wrapped, destination)
+	status, _ := library.encryptWrapped(otherServiceName(), payload, int32(hkdfguard.AES256GCM), nil, []byte("x"), make([]byte, 64))
 
 	requireLinuxStatus(t, library, errKEKFingerprintMismatch, status)
-	requireZero(t, "the destination", destination)
 }
 
 func TestLinuxNative_AServiceTheAllowlistDoesNotName_HasNoKEK(t *testing.T) {
@@ -267,9 +271,7 @@ func TestLinuxNative_AServiceTheAllowlistDoesNotName_HasNoKEK(t *testing.T) {
 		t.Skipf("%s does not set tpm.require_pinned_names = true (scripts/provision-linux-test-key.sh does)", linuxPolicyPath)
 	}
 
-	status, _ := library.wrapDEK(unprovisionedServiceName, make([]byte, DEKLength), make([]byte, hkdfguard.MaxWrappedKeyBytes))
-	requireLinuxStatus(t, library, errKEKNotFound, status)
-	status, _ = library.generateAndWrapDEK(unprovisionedServiceName, make([]byte, hkdfguard.MaxWrappedKeyBytes))
+	status, _ := library.generateAndWrapDEK(unprovisionedServiceName, make([]byte, WrappedMaxLength))
 	requireLinuxStatus(t, library, errKEKNotFound, status)
 	if !strings.Contains(library.describeStatus(errKEKNotFound), "provision") {
 		t.Errorf("KEK not found = %q", library.describeStatus(errKEKNotFound))
@@ -290,87 +292,80 @@ func linuxPolicyRequiresPinnedNames() bool {
 }
 
 func TestLinuxNative_ChangingAnyByteOfThePayload_IsRefused_AndRevealsNothing(t *testing.T) {
-	// Every byte is either ciphertext or bound into the AEAD's associated data and the HKDF
-	// info, so no single-byte change may unwrap - to the original DEK or to any other. Each
-	// refusal can cost a TPM ECDH, so this changes the first and last eight bytes and every
-	// fifth byte between: a spread that lands in every field of the payload.
+	// Every byte of a wrapped DEK is either ciphertext or bound into the AEAD's associated data, so
+	// no single-byte change may open. Each refusal can cost a TPM ECDH, so this changes the first
+	// and last eight bytes and every fifth byte between.
 	library, service := linuxProvisionedLibrary(t)
-	wrapped := linuxWrap(t, library, service, randomDEK(t))
+	payload := linuxGenerate(t, library, service)
+	value := linuxSeal(t, library, service, payload, []byte("plaintext"))
 
-	for i := range wrapped {
-		if !(i < 8 || i >= len(wrapped)-8 || i%5 == 0) {
+	for i := range payload {
+		if !(i < 8 || i >= len(payload)-8 || i%5 == 0) {
 			continue
 		}
-		tampered := bytes.Clone(wrapped)
+		tampered := bytes.Clone(payload)
 		tampered[i] ^= 0x01
-		destination := repeat(0xAA, DEKLength)
+		result := repeat(0xAA, 16)
 
-		status, _ := library.unwrapDEK(service, tampered, destination)
+		status, _ := library.decryptWrapped(service, tampered, int32(hkdfguard.AES256GCM), nil, value, result)
 
-		// A changed header byte makes the payload malformed or of an unknown version; a changed
-		// fingerprint routes it to no KEK; anything else fails authentication.
 		switch status {
 		case errPayloadAuthFailed, errPayloadMalformed, errPayloadUnsupported, errKEKFingerprintMismatch:
 		default:
-			t.Errorf("byte %d of %d: status %d (%s)", i, len(wrapped), status, library.describeStatus(status))
+			t.Errorf("byte %d of %d: status %d (%s)", i, len(payload), status, library.describeStatus(status))
 		}
-		requireZero(t, fmt.Sprintf("the destination after changing byte %d", i), destination)
+		requireZero(t, fmt.Sprintf("the result after changing byte %d", i), result)
 	}
 }
 
-func TestLinuxNative_ATruncatedOrExtendedPayload_IsRefused(t *testing.T) {
+func TestLinuxNative_ATruncatedExtendedOrEmptyPayload_IsRefused(t *testing.T) {
 	library, service := linuxProvisionedLibrary(t)
-	wrapped := linuxWrap(t, library, service, randomDEK(t))
-	destination := make([]byte, DEKLength)
+	payload := linuxGenerate(t, library, service)
 
-	for _, payload := range [][]byte{wrapped[:len(wrapped)-1], append(bytes.Clone(wrapped), 0), wrapped[:8]} {
-		status, _ := library.unwrapDEK(service, payload, destination)
-		requireLinuxStatus(t, library, errPayloadMalformed, status)
+	for _, bad := range [][]byte{payload[:len(payload)-1], append(bytes.Clone(payload), 0), payload[:8], nil} {
+		status, _ := library.encryptWrapped(service, bad, int32(hkdfguard.AES256GCM), nil, []byte("x"), make([]byte, 64))
+		if status != errPayloadMalformed && !(len(bad) == 0 && status == errInvalidArgument) {
+			t.Errorf("%d-byte payload: status %d (%s)", len(bad), status, library.describeStatus(status))
+		}
 	}
 }
 
-func TestLinuxNative_AnEmptyPayload_IsRefused(t *testing.T) {
+func TestLinuxNative_AnUnknownAlgorithm_OrAMalformedValue_IsRefused(t *testing.T) {
 	library, service := linuxProvisionedLibrary(t)
+	payload := linuxGenerate(t, library, service)
 
-	status, _ := library.unwrapDEK(service, nil, make([]byte, DEKLength))
+	status, _ := library.encryptWrapped(service, payload, 99, nil, []byte("x"), make([]byte, 64))
+	requireLinuxStatus(t, library, errAlgorithmUnsupported, status)
 
-	if status != errInvalidArgument && status != errPayloadMalformed {
-		t.Errorf("status %d (%s)", status, library.describeStatus(status))
-	}
-}
-
-func TestLinuxNative_ADEKOfTheWrongLength_IsAnInvalidArgument(t *testing.T) {
-	library, service := linuxProvisionedLibrary(t)
-
-	for _, length := range []int{0, 16, DEKLength - 1, DEKLength + 1, 64} {
-		status, _ := library.wrapDEK(service, make([]byte, length), make([]byte, hkdfguard.MaxWrappedKeyBytes))
-		requireLinuxStatus(t, library, errInvalidArgument, status)
+	for _, value := range []string{strings.Repeat("A", 39), strings.Repeat("!", 40), strings.Repeat("A", 38) + "=A"} {
+		status, _ := library.decryptWrapped(service, payload, int32(hkdfguard.AES256GCM), nil, []byte(value), make([]byte, 64))
+		requireLinuxStatus(t, library, errCiphertextMalformed, status)
 	}
 }
 
 func TestLinuxNative_TheLibrary_ChecksServiceNamesItself(t *testing.T) {
-	// The KeyWrapper's validation normally stops these before the boundary; the library must
-	// refuse them on its own too, for every operation.
-	library, _ := linuxProvisionedLibrary(t)
+	// Factory's validation normally stops these before the boundary; the library must refuse them
+	// on its own too.
+	library, service := linuxProvisionedLibrary(t)
+	payload := linuxGenerate(t, library, service)
 
-	for _, service := range []string{"", ".leading.dot", "double..dot", "has space", "slash/inside", "dash-inside", "café", strings.Repeat("a", 129)} {
-		if hkdfguard.IsValidServiceName(service) {
-			t.Errorf("%q is a valid service name", service)
+	for _, bad := range []string{"", ".leading.dot", "double..dot", "has space", "slash/inside", "dash-inside", "café", strings.Repeat("a", 129)} {
+		if hkdfguard.IsValidServiceName(bad) {
+			t.Errorf("%q is a valid service name", bad)
 		}
-		status, _ := library.wrapDEK(service, make([]byte, DEKLength), make([]byte, hkdfguard.MaxWrappedKeyBytes))
+		status, _ := library.generateAndWrapDEK(bad, make([]byte, WrappedMaxLength))
 		requireLinuxStatus(t, library, errInvalidServiceName, status)
-		status, _ = library.generateAndWrapDEK(service, make([]byte, hkdfguard.MaxWrappedKeyBytes))
+		status, _ = library.encryptWrapped(bad, payload, int32(hkdfguard.AES256GCM), nil, []byte("x"), make([]byte, 64))
 		requireLinuxStatus(t, library, errInvalidServiceName, status)
-		status, _ = library.unwrapDEK(service, make([]byte, 100), make([]byte, DEKLength))
+		status, _ = library.encrypt(bad, "/etc/hkdfguard/keys/x/dek.bin", int32(hkdfguard.AES256GCM), nil, []byte("x"), make([]byte, 64))
 		requireLinuxStatus(t, library, errInvalidServiceName, status)
 	}
 }
 
 func TestLinuxNative_AServiceNameOfTheMaximumLength_IsAccepted(t *testing.T) {
-	// 128 characters is valid; with the allowlist it simply has no KEK, without one it may.
 	library, _ := linuxProvisionedLibrary(t)
 
-	status, _ := library.wrapDEK(strings.Repeat("a", hkdfguard.MaxServiceNameLength), make([]byte, DEKLength), make([]byte, hkdfguard.MaxWrappedKeyBytes))
+	status, _ := library.generateAndWrapDEK(strings.Repeat("a", hkdfguard.MaxServiceNameLength), make([]byte, WrappedMaxLength))
 
 	if status == errInvalidServiceName {
 		t.Error("a 128-character name was refused as invalid")
@@ -378,62 +373,63 @@ func TestLinuxNative_AServiceNameOfTheMaximumLength_IsAccepted(t *testing.T) {
 }
 
 func TestLinuxNative_ATooSmallBuffer_ReportsACapacityThatSuffices(t *testing.T) {
-	// The reported capacity is an upper bound for any payload, not the exact size of this one;
-	// it must fit a key file and be enough.
 	library, service := linuxProvisionedLibrary(t)
-	dek := randomDEK(t)
 
-	status, required := library.wrapDEK(service, dek, make([]byte, 1))
+	status, required := library.generateAndWrapDEK(service, make([]byte, 1))
 	requireLinuxStatus(t, library, errBufferTooSmall, status)
-	if required <= DEKLength || int(required) > hkdfguard.MaxWrappedKeyBytes {
-		t.Fatalf("required capacity = %d", required)
+	if required <= 32 || int(required) > WrappedMaxLength {
+		t.Errorf("generate requires %d", required)
 	}
 
-	exact := make([]byte, required)
-	status, written := library.wrapDEK(service, dek, exact)
-	requireLinuxStatus(t, library, statusOK, status)
-	if written <= DEKLength || written > required {
-		t.Errorf("wrote %d bytes into %d", written, required)
-	}
-	exact = exact[:written]
-
-	status, generateRequired := library.generateAndWrapDEK(service, make([]byte, 1))
+	payload := linuxGenerate(t, library, service)
+	plaintext := []byte("plaintext")
+	status, required = library.encryptWrapped(service, payload, int32(hkdfguard.AES256GCM), nil, bytes.Clone(plaintext), make([]byte, AeadValueLength(len(plaintext))))
 	requireLinuxStatus(t, library, errBufferTooSmall, status)
-	if generateRequired != required {
-		t.Errorf("generate requires %d, wrap required %d", generateRequired, required)
+	if int(required) != AeadValueLength(len(plaintext))+1 {
+		t.Errorf("encrypt requires %d, want %d", required, AeadValueLength(len(plaintext))+1)
 	}
 
-	short := repeat(0xAA, DEKLength-1)
-	status, unwrapRequired := library.unwrapDEK(service, exact, short)
+	value := linuxSeal(t, library, service, payload, plaintext)
+	short := repeat(0xAA, len(plaintext)-1)
+	status, _ = library.decryptWrapped(service, payload, int32(hkdfguard.AES256GCM), nil, value, short)
 	requireLinuxStatus(t, library, errBufferTooSmall, status)
-	if unwrapRequired != DEKLength {
-		t.Errorf("unwrap requires %d, want %d", unwrapRequired, DEKLength)
-	}
-	requireZero(t, "the short destination", short)
+	requireZero(t, "the short result", short)
 }
 
-func TestLinuxNative_ConcurrentCallers_EachGetTheirOwnDEKBack(t *testing.T) {
+func TestLinuxNative_ConcurrentCallers_EachGetTheirOwnPlaintextBack(t *testing.T) {
 	library, service := linuxProvisionedLibrary(t)
+	payload := linuxGenerate(t, library, service)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
-		dek := randomDEK(t) // on the test goroutine: a failure here may call Fatal
+		plaintext := randomBytes(t, 32+i)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-			status, written := library.wrapDEK(service, dek, wrapped)
+			value := make([]byte, AeadValueLength(len(plaintext))+1)
+			status, written := library.encryptWrapped(service, payload, int32(hkdfguard.ChaCha20Poly1305), nil, bytes.Clone(plaintext), value)
 			if status != statusOK {
-				t.Errorf("wrapDEK = %d", status)
+				t.Errorf("encryptWrapped = %d", status)
 				return
 			}
-			recovered := make([]byte, DEKLength)
-			if status, _ := library.unwrapDEK(service, wrapped[:written], recovered); status != statusOK || !bytes.Equal(recovered, dek) {
-				t.Errorf("unwrapDEK = %d; recovered the DEK: %v", status, bytes.Equal(recovered, dek))
+			recovered := make([]byte, len(plaintext))
+			if status, n := library.decryptWrapped(service, payload, int32(hkdfguard.ChaCha20Poly1305), nil, value[:written], recovered); status != statusOK || !bytes.Equal(recovered[:n], plaintext) {
+				t.Errorf("decryptWrapped = %d", status)
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+func TestLinuxNative_AMissingProtectedSecretFile_IsNotFound(t *testing.T) {
+	library, _ := linuxProvisionedLibrary(t)
+	path := filepath.Join(keyFileDirectory(t), "missing.secret")
+
+	status, _ := library.openSecretFile(path, make([]byte, SecretWrappedMaxLength))
+
+	if status != errFileNotFound && status != errFileOutsideRoots {
+		t.Errorf("status %d (%s)", status, library.describeStatus(status))
+	}
 }
 
 func linuxRunCLI(t *testing.T, arguments ...string) (int, string) {
@@ -459,47 +455,60 @@ func requireCLI(t *testing.T) {
 	}
 }
 
-func TestLinuxNative_AKeyFileWrappedByTheProvisioningTool_RevealsItsDEKThroughTheWrapper(t *testing.T) {
-	// The deployment path: hkdfguard wraps a delivered DEK on the host, in its own
-	// process, and the application reads the key file through the native library and unwraps it
-	// through this binding.
+func TestLinuxNative_AKeyFileWrappedByTheProvisioningTool_EncryptsUnderItsDEK(t *testing.T) {
+	// The deployment path: hkdfguard wraps a delivered DEK on the host, in its own process, and
+	// the application opens the key file through the native library, which encrypts under the DEK
+	// - for AES-256-GCM, the DEK itself, so the value opens here with the DEK.
 	_, service := linuxProvisionedLibrary(t)
 	requireCLI(t)
 
 	// Not t.TempDir(): the native library refuses a key file under a group- or other-writable
-	// directory such as /tmp, so hkdfguard wraps into, and the binding reads from, a private one.
-	directory := keyFileDirectory(t)
-	dek := randomDEK(t)
+	// directory such as /tmp. It must also be beneath one of the policy's [key_files] roots.
+	directory := os.Getenv("HKDFGUARD_TEST_KEY_DIRECTORY")
+	if directory == "" {
+		directory = keyFileDirectory(t)
+	}
+	dek := randomBytes(t, 32)
 	dekFile := filepath.Join(directory, "dek")
-	keyFile := filepath.Join(directory, "key.bin")
+	keyFile := filepath.Join(directory, fmt.Sprintf("key-%d.bin", time.Now().UnixNano()))
 	if err := os.WriteFile(dekFile, []byte(base64.StdEncoding.EncodeToString(dek)), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.Remove(dekFile); _ = os.Remove(keyFile) })
 
 	exitCode, output := linuxRunCLI(t, "wrap", "--key-file-path", keyFile, "--service-name", service, "--dek-file", dekFile)
 	if exitCode != 0 {
 		t.Fatalf("hkdfguard wrap exited %d: %s", exitCode, output)
 	}
-	info, err := os.Stat(keyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("key file mode = %04o, want 0600", info.Mode().Perm())
+	if info, err := os.Stat(keyFile); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("key file = %v, %v; want mode 0600", info, err)
 	}
 
-	w, err := New(service)
+	provider, err := NewFactory().OpenKeyFile(context.Background(), service, keyFile, hkdfguard.AES256GCM)
+	var nativeErr *Error
+	if errors.As(err, &nativeErr) && nativeErr.Status == errFileOutsideRoots {
+		t.Skipf("%s is not beneath a key file root of %s: set HKDFGUARD_TEST_KEY_DIRECTORY to a private folder beneath one", directory, linuxPolicyPath)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrapped, err := w.ReadKeyFile(context.Background(), keyFile) // through hkdfguard_open_file, as dek.Build reads it
+	defer provider.Close()
+
+	plaintext := []byte("delivered")
+	value := make([]byte, provider.ValueBufferLength(len(plaintext)))
+	n, err := provider.Encrypt(context.Background(), bytes.Clone(plaintext), []byte("aad"), value)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered := make([]byte, DEKLength)
-	n, err := w.Unwrap(context.Background(), wrapped, recovered)
-	if err != nil || n != DEKLength || !bytes.Equal(recovered, dek) {
-		t.Errorf("Unwrap = %d, %v; recovered the DEK: %v", n, err, bytes.Equal(recovered, dek))
+	sealed, err := base64.StdEncoding.DecodeString(string(value[:n]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := aes.NewCipher(dek)
+	gcm, _ := cipher.NewGCM(block)
+	opened, err := gcm.Open(nil, sealed[:hkdfguard.AeadNonceSize], sealed[hkdfguard.AeadNonceSize:], []byte("aad"))
+	if err != nil || !bytes.Equal(opened, plaintext) {
+		t.Errorf("opening the native value with the DEK = %q, %v", opened, err)
 	}
 }
 

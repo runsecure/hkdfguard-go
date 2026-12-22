@@ -180,14 +180,13 @@ func (p *PipelineDataProtector) Decrypt(ctx context.Context, encrypted, secretId
 	result []byte) (int, error)
 
 // KeyVersion, EncryptionCount, KeyBase64, WriteDEK, MaxDecryptedLength and Close as
-// aesgcm256.PipelineDataProtector has them today.
+// hkdfguard.PipelineDataProtector defines them.
 ```
 
 - The values of `Algorithm` are the native constants, and its `String` and parse forms are the
   native CLI's names, `aesgcm256` and `chachapoly`. The descriptor's spellings are in §9.2.
-- `aesgcm256.NewPipelineDataProtector` is unchanged. For `Aes256Gcm`, the new protector MUST
-  produce values that the old one decrypts, and decrypt the old one's values, under the same key.
-  A test checks this both ways.
+- For `Aes256Gcm`, the protector MUST produce values that earlier releases' AES-256-GCM protector
+  decrypts, and decrypt that protector's values, under the same key. A test checks this both ways.
 
 ### 5.2 Keys
 
@@ -828,7 +827,7 @@ A1.
 
 1. **The protector** (§5): `cryptoprovider/managed` with encrypt and decrypt in Go for both
    AES-256-GCM and ChaCha20-Poly1305 (§5.4), `K_chacha`, the vectors (§15.1), the unit tests
-   (§15.2) and the cross-check with `aesgcm256`.
+   (§15.2) and the cross-check with earlier releases' AES-256-GCM values.
 2. **Files and validation** (§7, §10.1 `validate`): run and target files with every check.
 3. **Sources** (§6): the four stores through the existing writers, `stdin-json`, and identity
    tokens.
@@ -841,8 +840,8 @@ A1.
 
 ### Track B: the Go runtime
 
-The runtime today reveals each DEK through a `KeyWrapper` and decrypts in Go with
-`cryptoprovider/aesgcm256`. B1 is the smallest change that lets Go applications read both
+When this spec was written, the runtime revealed each DEK in Go and decrypted with a managed
+provider. B1 is the smallest change that lets Go applications read both
 algorithms within that model. B2 moves decryption into the native library, as .NET is doing.
 
 **B1. One algorithm per key, in the existing providers.** Required before `chachapoly` output is
@@ -871,10 +870,9 @@ ungated.
 
 **B2. Native encrypt and decrypt in the Go runtime.** Not required for anything in this spec. It
 gets its own specification, the Go counterpart of .NET's `native-integration-v1`: a provider over
-`hkdfguard_encrypt` / `hkdfguard_decrypt` in `keywrapping/nativev1`'s loader, so that on a host the
-DEK never enters Go memory. It covers both algorithms through the native library and decides
-whether the KMS key wrappers stay in the Go port. Until it lands, B1's managed providers are the
-Go runtime's only path.
+`hkdfguard_encrypt` / `hkdfguard_decrypt` in `native`'s loader, so that on a host the
+DEK never enters Go memory. It covers both algorithms through the native library. It has since
+landed as the `native` module, following .NET's `native-integration-v1`.
 
 ### When `chachapoly` is ungated
 

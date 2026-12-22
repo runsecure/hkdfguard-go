@@ -10,6 +10,7 @@ const (
 	SpanCacheAddOrUpdate = "hkdfguard.cache.add_or_update"
 	SpanCacheDecrypt     = "hkdfguard.cache.decrypt"
 	SpanCachePopulate    = "hkdfguard.cache.populate"
+	SpanCacheReEncrypt   = "hkdfguard.cache.re_encrypt"
 
 	SpanDataProtectionProtectorEncrypt                    = "hkdfguard.data_protection.protector.encrypt"
 	SpanDataProtectionProtectorDecrypt                    = "hkdfguard.data_protection.protector.decrypt"
@@ -24,9 +25,8 @@ const (
 	SpanDataProtectionFormatProviderParse                 = "hkdfguard.data_protection.format.parse"
 	SpanDataProtectionFormatProviderGetMaxDecryptedLength = "hkdfguard.data_protection.format.get_max_decrypted_length"
 
-	SpanCryptoProviderAESGCM256Encrypt           = "hkdfguard.crypto_provider_aes_gcm256.encrypt"
-	SpanCryptoProviderAESGCM256Decrypt           = "hkdfguard.crypto_provider_aes_gcm256.decrypt"
-	SpanCryptoProviderAESGCM256BackgroundRefresh = "hkdfguard.crypto_provider_aes_gcm256.background_refresh"
+	SpanCryptoProviderManagedEncrypt = "hkdfguard.crypto_provider_managed.encrypt"
+	SpanCryptoProviderManagedDecrypt = "hkdfguard.crypto_provider_managed.decrypt"
 
 	SpanEncryptedConfigurationDecrypt = "hkdfguard.encrypted_configuration.decrypt"
 )
@@ -46,7 +46,19 @@ const (
 	AttrResult               = attribute.Key("hkdfguard.result")
 	AttrEncryptionCount      = attribute.Key("hkdfguard.encryption_count")
 	AttrEncryptionLimit      = attribute.Key("hkdfguard.encryption_limit")
-	AttrConsecutiveFailures  = attribute.Key("hkdfguard.consecutive_failures")
+
+	// AttrAlgorithm is the AEAD a key is used with, by its AeadAlgorithm name ("Aes256Gcm",
+	// "ChaCha20Poly1305").
+	AttrAlgorithm = attribute.Key("hkdfguard.algorithm")
+
+	// AttrTrigger is what started an ephemeral key rotation: TriggerSchedule or TriggerLimit.
+	AttrTrigger = attribute.Key("hkdfguard.trigger")
+)
+
+// Values for AttrTrigger.
+const (
+	TriggerSchedule = "schedule"
+	TriggerLimit    = "limit"
 )
 
 // Values for AttrResult.
@@ -69,11 +81,6 @@ const (
 	// EventEncryptionBudgetWarning is raised once, on the encrypt span that crosses a key's
 	// encryption-count warning threshold - carries AttrEncryptionCount and AttrEncryptionLimit.
 	EventEncryptionBudgetWarning = "hkdfguard.encryption_budget_warning"
-
-	// EventKeyAccessSuspended is raised on the background-refresh span whose failure reached the
-	// configured consecutive-failure limit: the provider has disposed its sessions (zeroing the
-	// DEK) and suspended Encrypt/Decrypt until a refresh succeeds. Carries AttrConsecutiveFailures.
-	EventKeyAccessSuspended = "hkdfguard.key_access_suspended"
 )
 
 // Metric instrument names, following the same hkdfguard.<component>.<noun> convention as the
