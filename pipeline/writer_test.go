@@ -330,6 +330,27 @@ func TestReadBody_RefusesABodyOfTheMaximumOrMore_OrNone(t *testing.T) {
 	}
 }
 
+// stalledBody returns no bytes and no error, forever.
+type stalledBody struct{ reads int }
+
+func (b *stalledBody) Read([]byte) (int, error) {
+	b.reads++
+	return 0, nil
+}
+
+// A body that stalls - no bytes and no error, read after read - fails with io.ErrNoProgress
+// instead of spinning forever.
+func TestReadBody_GivesUpOnABodyThatStalls(t *testing.T) {
+	stalled := &stalledBody{}
+	read, err := pipeline.ReadBody(io.MultiReader(strings.NewReader("abc"), stalled))
+	if !errors.Is(err, io.ErrNoProgress) || read != nil {
+		t.Fatalf("ReadBody: %q, %v; want nil, io.ErrNoProgress", read, err)
+	}
+	if stalled.reads != 100 {
+		t.Errorf("the body was read %d times after it stalled; want 100", stalled.reads)
+	}
+}
+
 func TestNamesWindowsWouldOpenAsAnotherFileOrADevice_AreRefused(t *testing.T) {
 	for _, names := range [][]string{{"app#v."}, {"nul"}, {"COM1"}, {"aux"}, {"app", "app#v."}} {
 		if _, err := pipeline.New(pipelinetest.NewProtector(t), names, newFakeStore(), pipeline.Options{}); !errors.Is(err, pipeline.ErrInvalidArgument) {

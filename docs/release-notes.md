@@ -300,6 +300,27 @@ ring, err := dek.Build(ctx, dek.Config{
 - **The Linux native loader works on arm64.** On arm64, glibc's dependency listing starts with an
   entry that has no name (the listed library itself). The loader refused it as a line it couldn't
   read, so it refused the native library on every arm64 Linux host. That entry is now skipped.
+- **A cache with `WithSource` never replaces an added value from the source.** A value given by
+  `Add` or `AddOrUpdate` whose key had retired was dropped, and the next lookup fetched the
+  source's value for that name in its place. It now fails with `hkdfguard.ErrKeyNotFound` until it
+  is stored again; a fetched value is still fetched again.
+- **A replaced file never keeps group or other write.** `pipeline` writes a file over an existing
+  one with that file's mode less group and other write (`&^ 0o022`), so a `0666` file becomes
+  `0644`.
+- **`enc::v<n>::` versions are canonical.** A version with a leading zero (`v01`, `v00`) or `-0`
+  is refused, so each key version has one spelling. Negative versions are still valid.
+- **JSON naming a member twice in one object is refused.** `encryptedconfig.FlattenJSON` fails with
+  `ErrDuplicateKey`, and `dek.OptionsFromJSON` with an error naming the member, for an exact
+  duplicate at any depth - .NET's configuration refuses one too - instead of taking the last.
+- **The read loops are bounded.** `pipeline.ReadBody` and the configuration resolver's
+  `ReadKeysFrom` fail with `io.ErrNoProgress` after 100 reads in a row that return no bytes and no
+  error, instead of spinning; `ReadKeysFrom` also refuses a source of 64 MiB or more.
+- **macOS: an ACL whose first entry can't be read is refused.** `securefile` took `EINVAL` from
+  `acl_get_entry` on the first entry as an empty ACL; macOS reports no entries as no ACL, so it now
+  refuses the location (`ErrUntrusted`). `EINVAL` after an entry still ends the list.
+- **`securefile` refuses a file path with a trailing separator.** `/x/file/`, `/x/file/.` and
+  `/x/file//` were read as `/x/file`; they now fail as not found (`fs.ErrNotExist`), as the
+  kernel's `ENOTDIR` would, including through a symbolic link.
 
 ### Telemetry and logging
 

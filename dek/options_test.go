@@ -255,6 +255,20 @@ func TestOptionsFromJSON_ReportsAMissingSectionOrBadJSON(t *testing.T) {
 
 // Two sections whose names differ only in case can't both be the one meant: rather than pick one -
 // whichever map iteration reaches first - the document is refused.
+// encoding/json would keep the last of two members of one name; .NET's configuration refuses the
+// document, and so does this.
+func TestOptionsFromJSON_RefusesAMemberNamedTwice(t *testing.T) {
+	for _, document := range []string{
+		`{"HkdfGuard":{"ServiceName":"a","ServiceName":"b"}}`,
+		`{"HkdfGuard":{"ServiceName":"a"},"HkdfGuard":{"ServiceName":"b"}}`,
+		`{"HkdfGuard":{"ServiceName":"a","KeyFiles":[{"Version":1,"Version":2}]}}`,
+	} {
+		if _, err := OptionsFromJSON([]byte(document), "HkdfGuard"); err == nil || !strings.Contains(err.Error(), "more than once") {
+			t.Errorf("%s: got %v; want it refused", document, err)
+		}
+	}
+}
+
 func TestOptionsFromJSON_RefusesSectionsDifferingOnlyInCase(t *testing.T) {
 	for _, c := range []struct{ document, section string }{
 		{`{"HkdfGuard":{"ServiceName":"a"},"hkdfguard":{"ServiceName":"b"}}`, "HkdfGuard"},

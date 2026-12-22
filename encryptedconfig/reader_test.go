@@ -312,11 +312,15 @@ func TestFlattenJSON_RefusesInvalidDocuments(t *testing.T) {
 		"not an object":     `["a"]`,
 		"trailing data":     `{"a":"b"} {"c":"d"}`,
 		"case-only collide": `{"Key":"a","KEY":"b"}`,
+		"exact duplicate":   `{"Key":"a","Key":"b"}`,
+		"nested duplicate":  `{"S":{"Key":"a","Key":"b"}}`,
+		"in an array":       `{"S":[{"Key":"a","Key":"b"}]}`,
 	}
 	for name, document := range cases {
+		duplicate := strings.Contains(name, "collide") || strings.Contains(name, "duplicate") || name == "in an array"
 		if _, err := encryptedconfig.FlattenJSON([]byte(document)); err == nil {
 			t.Errorf("%s: accepted", name)
-		} else if name == "case-only collide" && !errors.Is(err, encryptedconfig.ErrDuplicateKey) {
+		} else if duplicate && !errors.Is(err, encryptedconfig.ErrDuplicateKey) {
 			t.Errorf("%s: %v", name, err)
 		} else if !strings.Contains(err.Error(), "encryptedconfig") {
 			t.Errorf("%s: %v", name, err)

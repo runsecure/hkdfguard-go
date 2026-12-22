@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/secretjson"
 )
 
 // MaxEphemeralKeyRotationHours is the largest Options.EphemeralKeyRotationHours - the .NET port's
@@ -187,10 +188,18 @@ func (o Options) Config(factory hkdfguard.CryptoProviderFactory) (Config, error)
 // OptionsFromJSON reads Options from section of a JSON document - e.g. the "HkdfGuard" section of
 // an appsettings.json, or a nested path such as "Security:HkdfGuard". Section names match ignoring
 // case, and an empty section reads the whole document. A document with two members matching a
-// section name - "HkdfGuard" and "hkdfguard", say - is refused rather than one chosen. Field names match ignoring case and unknown
+// section name - "HkdfGuard" and "hkdfguard", say - is refused rather than one chosen, and so is a
+// document naming any member twice in one object. Field names match ignoring case and unknown
 // fields are ignored, as .NET's configuration binder does. The result is not validated; Config
 // does that.
 func OptionsFromJSON(document []byte, section string) (Options, error) {
+	// encoding/json keeps the last of two members of one name: refused anywhere in the document, as
+	// .NET's configuration refuses it. Option names aren't secret, so it is named.
+	if json.Valid(document) {
+		if name, dup := secretjson.DuplicateMember(document); dup {
+			return Options{}, fmt.Errorf("dek: the JSON document names '%s' more than once in one object", name)
+		}
+	}
 	raw := json.RawMessage(document)
 	if section != "" {
 		for _, name := range strings.Split(section, ":") {

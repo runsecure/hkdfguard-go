@@ -4,11 +4,14 @@ package securefile
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // ReadTrustedFile against real macOS extended ACLs, set with chmod +a on a key file and its
@@ -126,5 +129,25 @@ func TestDarwinAccessACLWriters_RefusesTheEveryoneGroup(t *testing.T) {
 	requireKeyFileError(t, err, ErrUntrusted, "access ACL", "lets everyone write", path)
 	if writers != nil {
 		t.Fatalf("writers = %v, want none alongside the refusal", writers)
+	}
+}
+
+// acl_get_entry failing with EINVAL on the first entry of a non-NULL ACL is an ACL that can't be
+// read, not one with no entries - macOS reports no entries as no ACL - so the location is refused
+// rather than taken to have no writers. EINVAL after an entry still ends the list.
+func TestDarwinAccessACLWriters_RefusesAnACLWhoseFirstEntryCantBeRead(t *testing.T) {
+	_, path, _ := aclKeyFile(t)
+	chmodACL(t, path, "+a", "everyone deny delete")
+	real := darwinACLGetEntry
+	t.Cleanup(func() { darwinACLGetEntry = real })
+	darwinACLGetEntry = func(uintptr, int) (uintptr, error) { return 0, unix.EINVAL }
+
+	if writers, err := accessACLWriters(path); !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("accessACLWriters: %v, %v; want ErrUntrusted", writers, err)
+	}
+
+	darwinACLGetEntry = real
+	if writers, err := accessACLWriters(path); err != nil || len(writers) != 0 {
+		t.Fatalf("accessACLWriters with the real acl_get_entry: %v, %v; want no writers", writers, err)
 	}
 }

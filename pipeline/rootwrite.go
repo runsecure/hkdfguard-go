@@ -70,14 +70,16 @@ func asciiLower(s string) string {
 // name starts with '.' so no secret file name can be it.
 //
 // The file is new, so it keeps none of a replaced file's owner or ACL: it is given the replaced
-// regular file's permission bits, or fileMode less the umask, and inherits the folder's ACL where
+// regular file's permission bits less group and other write, or fileMode less the umask, and inherits the folder's ACL where
 // the platform has them.
 func writeInRoot(root *os.Root, name string, data []byte, replace bool) (err error) {
 	mode := os.FileMode(fileMode)
 	if !replace {
 		// Nothing to keep the permissions of.
 	} else if existing, statErr := root.Lstat(name); statErr == nil && existing.Mode().IsRegular() {
-		mode = existing.Mode().Perm()
+		// Never writable by its group or others, whatever the replaced file allowed: anyone could
+		// otherwise put their own ciphertext in its place.
+		mode = existing.Mode().Perm() &^ 0o022
 	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 		return statErr
 	}

@@ -4,6 +4,7 @@ package securefile
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -211,4 +212,16 @@ func TestUnixKeyFile_RefusesAFileThisAccountMayNotRead(t *testing.T) {
 	writeUnixKeyFile(t, path, wrapped(), 0o200) // write-only
 	_, err := readUnix(t, path, trustThisUser())
 	requireKeyFileError(t, err, fs.ErrPermission, "Could not open file", "EACCES")
+}
+
+// A real key file named with a trailing separator, "/." or "//" is refused as not found, as the
+// kernel would refuse to open it (ENOTDIR), never read as the file.
+func TestReadUnix_RefusesAKeyFileNamedWithATrailingSeparator(t *testing.T) {
+	path := filepath.Join(keyFileDirectory(t), "v1.key")
+	writeUnixKeyFile(t, path, wrapped(), 0o600)
+	for _, named := range []string{path + "/", path + "/.", path + "//"} {
+		if got, err := readUnix(t, named, trustThisUser()); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: %d bytes, %v; want fs.ErrNotExist", named, len(got), err)
+		}
+	}
 }

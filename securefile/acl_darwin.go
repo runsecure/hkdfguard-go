@@ -66,14 +66,19 @@ func accessACLWriters(path string) ([]aclWriter, error) {
 	return writers, nil
 }
 
-// readDarwinACL reads every entry of acl. acl_get_entry ends the list with EINVAL; any other
-// failure is an error, never taken for the end of the list.
+// darwinACLGetEntry is acl_get_entry, a variable so a test can stand in for it.
+var darwinACLGetEntry = aclGetEntry
+
+// readDarwinACL reads every entry of acl. acl_get_entry ends the list with EINVAL after the first
+// entry; EINVAL on the first entry is an error, as is any other failure, never taken for the end of
+// the list. acl is non-NULL, and macOS reports a file with no extended ACL entries as having none
+// at all (ENOENT from acl_get_link_np), so an ACL without a first entry is one that can't be read.
 func readDarwinACL(acl uintptr) ([]darwinACLEntry, error) {
 	var entries []darwinACLEntry
 	for which := darwinACLFirstEntry; ; which = darwinACLNextEntry {
-		entry, err := aclGetEntry(acl, which)
+		entry, err := darwinACLGetEntry(acl, which)
 		if err != nil {
-			if errors.Is(err, unix.EINVAL) {
+			if errors.Is(err, unix.EINVAL) && which != darwinACLFirstEntry {
 				return entries, nil
 			}
 			return nil, describeACLFailure("acl_get_entry", len(entries), err)

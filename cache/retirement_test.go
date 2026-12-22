@@ -147,6 +147,43 @@ func TestCache_WithNoSource_AValueWhoseReEncryptionFailed_FailsOnceItsKeyRetires
 	}
 }
 
+// With a Source, a value the application added is still its own: once its key retires (its
+// re-encryption having failed) it fails with ErrKeyNotFound, as without a Source, rather than be
+// dropped for whatever the Source holds - another value, or none. A fetched value beside it is
+// fetched again.
+func TestCache_WithASource_AnAddedValueWhoseKeyRetired_FailsClosed_AndIsNeverReplacedFromTheSource(t *testing.T) {
+	source := &fakeSource{values: map[string]string{"override": "the source's", "fetched": "first"}}
+	ring, keys := newRetiringRing(t, 1)
+	c := New(ring, WithSource(source))
+	mustAdd(t, c, "override", "the application's")
+	if got, _ := get(t, c, "fetched"); got != "first" {
+		t.Fatalf("fetched = %q", got)
+	}
+	keys[1].failDecrypt.Store(true)
+	ring.rotate(t, 2)
+	ring.retire(1)
+	source.values["fetched"] = "second"
+
+	for range 2 {
+		if _, err := c.Decrypt(bg, "override", make([]byte, 64)); !errors.Is(err, hkdfguard.ErrKeyNotFound) {
+			t.Fatalf("override: got %v; want ErrKeyNotFound", err)
+		}
+	}
+	if got, _ := get(t, c, "fetched"); got != "second" {
+		t.Fatalf("fetched = %q", got)
+	}
+	if err := c.AddOrUpdate(bg, "override", []byte("again")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := get(t, c, "override"); got != "again" {
+		t.Fatalf("override = %q", got)
+	}
+	// "fetched" twice; the added name never.
+	if source.fetchCount() != 2 {
+		t.Errorf("fetched %d times; want 2", source.fetchCount())
+	}
+}
+
 func TestReadOnlyCache_AValueWhoseKeyWasRetired_IsFetchedAgain(t *testing.T) {
 	source := &fakeSource{values: map[string]string{"api-key": "first"}}
 	ring, _ := newRetiringRing(t, 1)

@@ -118,7 +118,8 @@ func (f *DefaultFormatProvider) parseSegments(encrypted string) (int, string, er
 	}
 
 	// ASCII digits with an optional leading '-', within the 32-bit range every port shares - no
-	// whitespace or '+'.
+	// whitespace, '+', leading zero or "-0": each version has exactly one spelling, the one Format
+	// writes, so two stored values of one version never differ in it.
 	digits := versionSegment[len(versionPrefix):]
 	if !isCanonicalInteger(digits) {
 		return 0, "", malformed
@@ -137,8 +138,11 @@ func (f *DefaultFormatProvider) parseSegments(encrypted string) (int, string, er
 }
 
 func isCanonicalInteger(s string) bool {
+	if s == "-0" {
+		return false
+	}
 	s = strings.TrimPrefix(s, "-")
-	if s == "" {
+	if s == "" || (len(s) > 1 && s[0] == '0') {
 		return false
 	}
 	for i := 0; i < len(s); i++ {

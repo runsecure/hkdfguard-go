@@ -109,3 +109,21 @@ func FuzzMembers(f *testing.F) {
 		})
 	})
 }
+
+func TestDuplicateMember_FindsAnExactDuplicateAtAnyDepth(t *testing.T) {
+	for doc, want := range map[string]string{
+		`{"a":1,"a":2}`:                            "a",
+		`{"x":{"b":1,"c":{"d":1,"d":2}}}`:          "d",
+		`{"x":[{"e":1},{"f":1,"f":2}]}`:            "f",
+		`[{"g":1,"g\u0000":2},{"h":1,"\u0068":2}]`: "h",
+		`{"a":1,"A":2}`:                            "",
+		`{"a":{"b":1},"b":{"a":1}}`:                "",
+		`[1,"a",{"a":[]}]`:                         "",
+		`"just a string"`:                          "",
+	} {
+		got, found := DuplicateMember([]byte(doc))
+		if found != (want != "") || got != want {
+			t.Errorf("%s: %q, %v; want %q", doc, got, found, want)
+		}
+	}
+}

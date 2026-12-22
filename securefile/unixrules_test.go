@@ -270,6 +270,19 @@ func TestUnixRules_ReportAMissingFile_AndAPathThroughAFile_AsNotFound(t *testing
 	requireRefused(t, standardFileSystem().file(unixKeyFile), unixKeyFile+"/more", fs.ErrNotExist, "not a directory")
 }
 
+// A trailing separator, "/." or "//" after a file makes the path run through it, as the kernel's
+// ENOTDIR says - also when a symbolic link leads to the file, or its target ends that way.
+func TestUnixRules_RefuseTrailingSeparatorsAfterAFile(t *testing.T) {
+	for _, path := range []string{unixKeyFile + "/", unixKeyFile + "/.", unixKeyFile + "//", unixKeyFile + "/./"} {
+		requireRefused(t, standardFileSystem().file(unixKeyFile), path, fs.ErrNotExist, "not a directory")
+	}
+	linked := standardFileSystem().file(unixKeyFile).link("/etc/hkdfguard/keys/current", "v1.key", 0)
+	requireResolved(t, linked, "/etc/hkdfguard/keys/current", unixKeyFile)
+	requireRefused(t, linked, "/etc/hkdfguard/keys/current/", fs.ErrNotExist, "not a directory")
+	slashed := standardFileSystem().file(unixKeyFile).link("/etc/hkdfguard/keys/current", "v1.key/", 0)
+	requireRefused(t, slashed, "/etc/hkdfguard/keys/current", fs.ErrNotExist, "not a directory")
+}
+
 func TestUnixRules_RefuseADirectoryOrADevice(t *testing.T) {
 	requireRefused(t, standardFileSystem(), "/etc/hkdfguard/keys", ErrUntrusted, "not a regular file")
 	requireRefused(t, standardFileSystem().other(unixKeyFile), unixKeyFile, ErrUntrusted, "not a regular file")

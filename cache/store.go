@@ -89,6 +89,13 @@ type store struct {
 	// names, when set, is every name a failure looking up an entry name could quote (see namesIn).
 	names func(name string) []string
 
+	// added holds the match keys of the names the application stored a value under itself (Add,
+	// AddOrUpdate): such an entry is never dropped to be fetched from the Source - which may hold
+	// another value, or none - even once its key is retired; reading it then fails with
+	// hkdfguard.ErrKeyNotFound, as it would in a cache without a Source. Nothing removes an entry
+	// but that drop, so a name stays here once added.
+	added sync.Map
+
 	// Entries keyed by matchKey(name), each a *hkdfguard.KeyTrackingValue that was encrypted for
 	// that same name. Keying by the ASCII-upper-cased name is exactly the rule CacheAAD applies,
 	// so every spelling that reaches an entry also authenticates against it.
@@ -142,7 +149,7 @@ func (s *store) lookup(ctx context.Context, name string) (entry *hkdfguard.KeyTr
 	key := matchKey(name)
 	if e, ok := s.entries.Load(key); ok {
 		entry := e.(*hkdfguard.KeyTrackingValue)
-		if !s.canRefetch() || !s.retired(ctx, entry) {
+		if !s.canRefetch() || s.isAdded(key) || !s.retired(ctx, entry) {
 			return entry, true, nil
 		}
 		// Its key was retired, so it can never be read again: fetch the value afresh. Only this
@@ -158,6 +165,12 @@ func (s *store) lookup(ctx context.Context, name string) (entry *hkdfguard.KeyTr
 		return nil, false, nil
 	}
 	return e.(*hkdfguard.KeyTrackingValue), true, nil
+}
+
+// isAdded reports whether the application stored the value under key itself (see added).
+func (s *store) isAdded(key string) bool {
+	_, ok := s.added.Load(key)
+	return ok
 }
 
 // canRefetch reports whether a miss is answered from somewhere - populate or a Source - so an entry
@@ -177,7 +190,8 @@ func (s *store) retired(ctx context.Context, entry *hkdfguard.KeyTrackingValue) 
 func (s *store) keep(ctx context.Context, key string, fresh *hkdfguard.KeyTrackingValue) {
 	for {
 		existing, loaded := s.entries.LoadOrStore(key, fresh)
-		if !loaded || !s.retired(ctx, existing.(*hkdfguard.KeyTrackingValue)) || s.entries.CompareAndSwap(key, existing, fresh) {
+		// An entry the application stored is never replaced by a fetched one, retired or not.
+		if !loaded || s.isAdded(key) || !s.retired(ctx, existing.(*hkdfguard.KeyTrackingValue)) || s.entries.CompareAndSwap(key, existing, fresh) {
 			return
 		}
 	}

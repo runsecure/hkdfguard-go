@@ -272,12 +272,14 @@ func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, r
 	for len(pending) > 0 {
 		name := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if name == "" || name == "." {
-			continue
-		}
-
+		// Checked before an empty or "." component is skipped: as for the kernel, which answers
+		// ENOTDIR, '/x/file/', '/x/file/.' and '/x/file//' run through a file, not to it.
 		if resolvedType != unixDirectory {
 			return "", keyFileError(fs.ErrNotExist, path, "'%s' runs through '%s', which is not a directory.", path, resolved)
+		}
+
+		if name == "" || name == "." {
+			continue
 		}
 
 		if name == ".." {

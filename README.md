@@ -196,7 +196,9 @@ Rotation applies to everything that encrypts through the ring:
   `AddRotationCallback`, the `hkdfguard.RotationNotifier` interface that `*dek.KeyRing` implements;
   a custom `hkdfguard.KeyRing` that doesn't gets no re-encryption.
 - **Remote and read-only caches** re-encrypt a value under the current key when they read it, and
-  fetch a secret again from its store once the key it was cached under has retired.
+  fetch a secret again from its store once the key it was cached under has retired. A value
+  given to a `WithSource` cache by `Add` or `AddOrUpdate` is never replaced from the source: once
+  its key retires it fails with `hkdfguard.ErrKeyNotFound` until it is stored again.
 
 **How old a DEK may get is the native policy's.** Every wrapped DEK records, authenticated, when
 it was created. The policy's `[payloads]` table limits its age, for key files and native ephemeral

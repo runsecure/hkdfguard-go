@@ -28,6 +28,9 @@ func TestFormat_ThenParse_RoundTrips(t *testing.T) {
 		{KeyVersion: 7, Value: []byte(strings.Repeat("A", 40))},
 		{KeyVersion: 1, Value: []byte("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUm")},
 		{KeyVersion: -5, Value: []byte("AQ==")},
+		{KeyVersion: 0, Value: []byte("AQ==")},
+		{KeyVersion: 10, Value: []byte("AQ==")},
+		{KeyVersion: -2147483648, Value: []byte("AQ==")},
 	} {
 		formatted, err := f.Format(bg, value)
 		if err != nil {
@@ -49,7 +52,10 @@ func TestParse_RefusesAnythingButTheCanonicalForm(t *testing.T) {
 		"", "no-delimiters-at-all", "enc::onlyonepart", "wrong::v1::AAAA", "enc::1::AAAA", "enc::vNotANumber::AAAA",
 		"enc::v1::not-valid-base64!!!",
 		"enc::v+1::AQID", "enc::v 1::AQID", "enc::v1 ::AQID", "enc::v~1::AQID", "enc::v::AQID", "enc::v-::AQID",
-		"enc::v2147483648::AQID", // outside the 32-bit range every port shares
+		// outside the 32-bit range every port shares
+		"enc::v2147483648::AQID",
+		// not as Format writes them
+		"enc::v01::AQID", "enc::v0001::AQID", "enc::v-0::AQID", "enc::v-01::AQID", "enc::v00::AQID",
 		"enc::v1::AQID    ", "enc::v1::AQ ID", "enc::v1::AQID\t", "enc::v1::AQID\r\n", "enc::v1:: AQID",
 		"enc::v1::AQI", // not a multiple of four
 	} {

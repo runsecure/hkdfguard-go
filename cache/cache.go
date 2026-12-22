@@ -27,7 +27,11 @@ func WithLogger(logger *slog.Logger) Option {
 	return func(o *options) { o.logger = logger }
 }
 
-// WithSource sets a Source a Cache consults when a name it is asked for isn't stored yet.
+// WithSource sets a Source a Cache consults when a name it is asked for isn't stored yet. A value
+// fetched from it whose key has been retired is fetched again; a value stored with Add or
+// AddOrUpdate never is - it is the application's, which the Source may not hold, or hold
+// differently - so one whose key retired fails with hkdfguard.ErrKeyNotFound until it is stored
+// again, as in a cache without a Source.
 func WithSource(source Source) Option {
 	return func(o *options) { o.source = source }
 }
@@ -107,6 +111,7 @@ func (c *Cache) Add(ctx context.Context, name string, plaintext []byte) error {
 		if _, loaded := c.store.entries.LoadOrStore(key, entry); loaded {
 			return errAlreadyAdded()
 		}
+		c.store.added.Store(key, struct{}{})
 		return nil
 	})
 }
@@ -121,7 +126,9 @@ func errAlreadyAdded() error {
 // there. plaintext is zeroed, whether or not it succeeds.
 func (c *Cache) AddOrUpdate(ctx context.Context, name string, plaintext []byte) error {
 	return c.write(ctx, diagnostics.SpanCacheAddOrUpdate, name, plaintext, nil, func(entry *hkdfguard.KeyTrackingValue) error {
-		c.store.entries.Store(matchKey(name), entry)
+		key := matchKey(name)
+		c.store.entries.Store(key, entry)
+		c.store.added.Store(key, struct{}{})
 		return nil
 	})
 }

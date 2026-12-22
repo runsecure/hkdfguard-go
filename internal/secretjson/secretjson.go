@@ -140,6 +140,39 @@ func Members(data []byte, i int, visit func(Member) bool) int {
 	}
 }
 
+// DuplicateMember returns a member name that some object in data names more than once, exactly
+// (unescaped, case and all), and true; "" and false when no object does. data must be one JSON
+// value, as json.Valid accepts it. encoding/json keeps the last of duplicates silently, and .NET's
+// configuration refuses them, so a document holding one is ambiguous.
+func DuplicateMember(data []byte) (string, bool) {
+	duplicate, found := "", false
+	var walk func(i int)
+	walk = func(i int) {
+		switch KindAt(data, i) {
+		case Object:
+			seen := map[string]struct{}{}
+			Members(data, i, func(m Member) bool {
+				name := m.Name()
+				if _, dup := seen[name]; dup {
+					duplicate, found = name, true
+					return false
+				}
+				seen[name] = struct{}{}
+				walk(m.Start)
+				return !found
+			})
+		case Array:
+			Elements(data, i, func(start, _ int) {
+				if !found {
+					walk(start)
+				}
+			})
+		}
+	}
+	walk(SkipSpace(data, 0))
+	return duplicate, found
+}
+
 // Elements calls visit with the offsets of each element of the array starting at data[i], and
 // returns the offset just past the array.
 func Elements(data []byte, i int, visit func(start, end int)) int {

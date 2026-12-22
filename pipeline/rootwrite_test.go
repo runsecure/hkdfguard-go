@@ -162,6 +162,30 @@ func TestWrites_KeepAReplacedFilesPermissionBits(t *testing.T) {
 	}
 }
 
+// A replaced file's permission bits are kept, less group and other write: a world-writable file
+// would let anyone swap its ciphertext.
+func TestWrites_NeverKeepGroupOrOtherWrite_FromAReplacedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no permission bits beyond read-only.")
+	}
+	for kept, want := range map[os.FileMode]os.FileMode{0o666: 0o644, 0o662: 0o640, 0o620: 0o600, 0o644: 0o644} {
+		folder := t.TempDir()
+		path := filepath.Join(folder, "item")
+		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, kept); err != nil {
+			t.Fatal(err)
+		}
+		if err := pulledWriter(map[string]string{"item": "new"}).WriteProtectedSecretFiles(folder); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+			t.Errorf("%v: mode %v, %v; want %v", kept, info.Mode().Perm(), err, want)
+		}
+	}
+}
+
 func TestWrites_AFailedWrite_LeavesThePreviousFileWhole(t *testing.T) {
 	folder := t.TempDir()
 	path := filepath.Join(folder, "item")
