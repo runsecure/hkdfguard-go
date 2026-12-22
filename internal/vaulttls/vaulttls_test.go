@@ -233,3 +233,27 @@ func TestWithEnvironment_FillsOnlyWhatIsntGiven(t *testing.T) {
 		t.Errorf("given: %+v", given)
 	}
 }
+
+// Install never leaves a client able to negotiate below TLS 1.2: a lower minimum, or none, is
+// raised to it - explicitly, since Go's default can be lowered by GODEBUG - and a higher one kept.
+func TestInstall_RaisesTheMinimumVersionToTLS12_AndKeepsAHigherOne(t *testing.T) {
+	for name, tc := range map[string]struct {
+		config *tls.Config
+		want   uint16
+	}{
+		"no configuration": {nil, tls.VersionTLS12},
+		"no minimum":       {&tls.Config{}, tls.VersionTLS12},
+		"TLS 1.0":          {&tls.Config{MinVersion: tls.VersionTLS10}, tls.VersionTLS12},
+		"TLS 1.1":          {&tls.Config{MinVersion: tls.VersionTLS11}, tls.VersionTLS12},
+		"TLS 1.2":          {&tls.Config{MinVersion: tls.VersionTLS12}, tls.VersionTLS12},
+		"TLS 1.3":          {&tls.Config{MinVersion: tls.VersionTLS13}, tls.VersionTLS13},
+	} {
+		transport := &http.Transport{TLSClientConfig: tc.config}
+		if err := Install(transport, Settings{}, (&memoryReader{}).Read); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := transport.TLSClientConfig.MinVersion; got != tc.want {
+			t.Errorf("%s: MinVersion %s; want %s", name, tls.VersionName(got), tls.VersionName(tc.want))
+		}
+	}
+}

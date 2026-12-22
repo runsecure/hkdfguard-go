@@ -24,7 +24,9 @@ type TLSOptions struct {
 	CACert string
 
 	// CACertPEM is PEM CA certificates held in memory; no file is read. It takes precedence over
-	// CAPath.
+	// CAPath. It - and VAULT_CACERT_BYTES, which fills it when no CA setting is given - is trusted
+	// as given: there is no file for FileTrust to check, and whoever sets it already controls the
+	// process's code or environment.
 	CACertPEM []byte
 
 	// CAPath is a folder of PEM CA certificate files, every file in it and its subfolders read.
@@ -43,7 +45,8 @@ type TLSOptions struct {
 
 // ConfigureTLS loads the TLS settings options names - each file through securefile.ReadTrustedFile,
 // at most 1 MiB - and gives config's transport a copy of its TLS configuration with them in place
-// of whatever it held, keeping the rest (server name, minimum version). Call it on the api.Config
+// of whatever it held, keeping the rest (server name, and a minimum version of TLS 1.2 or higher;
+// a lower one, or none, is raised to TLS 1.2). Call it on the api.Config
 // before api.NewClient, after api.DefaultConfig and anything else that sets TLS, and while nothing
 // else uses config: New refuses a client whose CA pool or client certificate didn't come from it,
 // since api.DefaultConfig and api.Config.ConfigureTLS read those files without asking who could have

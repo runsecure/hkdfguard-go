@@ -7,6 +7,7 @@ package vaultcheck
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -157,7 +158,9 @@ func SRVLookup(address string, client any) string {
 }
 
 // TLSVerification returns why a Vault client's HTTP client is refused for not verifying the server's
-// certificate: its transport's TLS configuration sets InsecureSkipVerify, as api.DefaultConfig does
+// certificate, or for accepting a TLS version below vaulttls.MinVersion (an explicit MinVersion
+// lower than TLS 1.2; unset is Go's default, which hashicorpvault.ConfigureTLS makes explicit):
+// its transport's TLS configuration sets InsecureSkipVerify, as api.DefaultConfig does
 // when VAULT_SKIP_VERIFY is set, or api.Config.ConfigureTLS with Insecure. Every request carries the
 // token, and a secret or a DEK, so an https address is worth no more than http without it: anyone
 // on the path could present any certificate. It is refused even for a loopback address, where it
@@ -171,8 +174,15 @@ func TLSVerification(httpClient *http.Client) string {
 	if httpClient != nil && httpClient.Transport != nil {
 		transport = httpClient.Transport
 	}
-	if t, ok := transport.(*http.Transport); ok && t.TLSClientConfig != nil && t.TLSClientConfig.InsecureSkipVerify {
+	t, ok := transport.(*http.Transport)
+	if !ok || t.TLSClientConfig == nil {
+		return ""
+	}
+	if t.TLSClientConfig.InsecureSkipVerify {
 		return "the Vault client doesn't verify the server's TLS certificate (InsecureSkipVerify, as VAULT_SKIP_VERIFY or api.Config.ConfigureTLS with Insecure sets), so anyone on the network path could receive the token and every secret or DEK. Unset VAULT_SKIP_VERIFY and give the client the CA that issued Vault's certificate (VAULT_CACERT) instead."
+	}
+	if version := t.TLSClientConfig.MinVersion; version != 0 && version < vaulttls.MinVersion {
+		return fmt.Sprintf("the Vault client accepts %s (its TLS MinVersion), below the TLS 1.2 every request - each carrying the token, and a secret or a DEK - needs. Leave MinVersion unset, or set it to tls.VersionTLS12 or higher; hashicorpvault.ConfigureTLS raises it.", tls.VersionName(version))
 	}
 	return ""
 }

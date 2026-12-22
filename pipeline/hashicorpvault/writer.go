@@ -101,7 +101,7 @@ type secretStore struct {
 // New refuses, with ErrInvalidArgument, a nil client; a client whose address isn't https, or http
 // on a loopback address (or a Unix socket), or that holds credentials, a query or a fragment; a
 // plain-http client whose transport would send its requests, token included, through a proxy
-// (VAULT_PROXY_ADDR, VAULT_HTTP_PROXY); a client that doesn't verify Vault's certificate, or whose CA pool or client certificate
+// (VAULT_PROXY_ADDR, VAULT_HTTP_PROXY); a client that doesn't verify Vault's certificate, accepts a TLS version below 1.2 (an explicit MinVersion), or whose CA pool or client certificate
 // ConfigureTLS didn't load; and,
 // unless Options.AllowRedirects is set, a client that would follow a redirect - one whose api.Config
 // left DisableRedirects false, or whose HttpClient's CheckRedirect is nil or lets a redirect through
@@ -110,7 +110,9 @@ type secretStore struct {
 // too, what pipeline.New refuses - no protector, no secret names, a name that isn't a path (see
 // IsValidSecretName) with a key after '#' if any, one whose file name cache/filepersecret can't
 // read, two with the same file name in any case, or a default key holding '#'. The protector and
-// the client are the caller's: the writer never closes them, and never changes the client.
+// the client are the caller's: the writer never closes them, and never changes the client. The client
+// is checked once, here: don't change it - its address, transport or TLS configuration - once New
+// has returned.
 func New(client *api.Client, protector hkdfguard.PipelineDataProtector, secretNames []string, options Options) (*pipeline.Writer, error) {
 	if client == nil {
 		return nil, invalidArgument("a Vault client is required (an *api.Client).")

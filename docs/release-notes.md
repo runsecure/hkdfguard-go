@@ -321,6 +321,13 @@ ring, err := dek.Build(ctx, dek.Config{
 - **`securefile` refuses a file path with a trailing separator.** `/x/file/`, `/x/file/.` and
   `/x/file//` were read as `/x/file`; they now fail as not found (`fs.ErrNotExist`), as the
   kernel's `ENOTDIR` would, including through a symbolic link.
+- **Vault clients use TLS 1.2 or later.** `hashicorpvault.ConfigureTLS` (cache and pipeline) kept
+  whatever minimum TLS version the transport had. It now raises a lower or unset minimum to TLS
+  1.2, explicitly, so `GODEBUG=tls10server=1` can't lower it, and `hashicorpvault.New` refuses a
+  client whose transport sets a minimum below TLS 1.2 (`ErrInvalidArgument`).
+  `TLSOptions.CACertPEM` and `VAULT_CACERT_BYTES` are now documented as trusted as given, since no
+  file is read, and `New`'s documentation says the client is checked once and must not be changed
+  afterwards.
 
 ### Telemetry and logging
 

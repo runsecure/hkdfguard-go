@@ -59,7 +59,7 @@ Each batch is about one pull request. The batch is noted against each finding in
 | E, securefile | L9, L11, L13, I17 | A "private" read option refusing files others can read, used for the PEM key, the PKCS#12 file and the Vault client key (decision D3); compare the opened descriptor with the checked path, at minimum by `fstat` against `lstat`, and open with `O_NONBLOCK`; count macOS generic-right ACL bits as write; extend the Windows never-trusted SIDs and guarded rights. |
 | F, securefile on Windows | L10 | Retry sharing violations briefly; request `FILE_COMPLETE_IF_OPLOCKED` or cancel the open on context expiry. Test on a Windows host. |
 | G, resolver trust | L5, L6 | Decide whether an empty value is present (decision D2); add a values-only marker per provider for depths above 1; document both rules. |
-| H, Vault TLS | I9 | Enforce a TLS 1.2 floor in `vaulttls.Install`; settle `VAULT_CACERT_BYTES` (decision D5). |
+| H, Vault TLS | I9 | Enforce a TLS 1.2 floor in `vaulttls.Install`; settle `VAULT_CACERT_BYTES` (decision D5). **Done**: `New` also refuses an explicit minimum below TLS 1.2, and documents that the client is checked once. |
 
 ### Phase 4: process, scripts and documentation
 
@@ -80,8 +80,9 @@ Each batch is about one pull request. The batch is noted against each finding in
   breaks deployments that leave keys readable by others.
 - **D4 (L22, I24):** make the Windows store's PKCS#1 v1.5 decryption constant-time, or document that
   RSA key exchange must not be enabled with store keys? Refuse MD5 and SHA-1 for signing?
-- **D5 (I9):** refuse `VAULT_CACERT_BYTES`, or document it as trusted because it never touches a
-  file?
+- **D5 (I9), resolved:** `VAULT_CACERT_BYTES` and `TLSOptions.CACertPEM` are documented as trusted
+  as given: no file is read, and whoever sets them already controls the process. Refusing it
+  would break deployments that inject the CA through the environment, for no protection.
 
 Several findings probably exist in the .NET port too, among them L1, L3, L5, L19 and the M3
 reference-count pattern: check each there when fixing it here.
@@ -119,7 +120,7 @@ Low:
 - [x] L21 Certificate: iteration budget counts iterations, not PRF work (batch C)
 - [ ] L22 Certificate, Windows: PKCS#1 v1.5 session-key decryption is not constant-time (batch K)
 
-Informational: I1 to I24, listed at the end; their batches are in the remediation plan. Done: I2, I4, I5 (batch A); I6, I7, I8, I10, I20 (batch B; I8 documented only for Vault); I21, I22, I23 (batch C); I11, I13, I14, I15, I16, I18 (batch D).
+Informational: I1 to I24, listed at the end; their batches are in the remediation plan. Done: I2, I4, I5 (batch A); I6, I7, I8, I10, I20 (batch B; I8 documented only for Vault); I21, I22, I23 (batch C); I11, I13, I14, I15, I16, I18 (batch D); I9 (batch H).
 
 ---
 

@@ -41,6 +41,10 @@ var ErrInvalid = errors.New("vaulttls: invalid TLS settings")
 // Settings are where a client's CAs and client certificate come from. As api.Config.ConfigureTLS
 // takes them: CACert takes precedence over CACertPEM, and CACertPEM over CAPath; with none, the
 // system's roots verify the server. ClientCert and ClientKey are both set, or neither.
+//
+// CACertPEM, and VAULT_CACERT_BYTES that fills it, are trusted as given: no file is read, so there
+// is nothing securefile could check, and whoever sets them already controls the process - its
+// environment, or its code.
 type Settings struct {
 	CACert     string // a PEM file of one or more CA certificates
 	CACertPEM  []byte // PEM CA certificates, in memory: no file is read
@@ -87,10 +91,15 @@ func clientCertificate(certificate *tls.Certificate) func(*tls.CertificateReques
 	return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return certificate, nil }
 }
 
+// MinVersion is the lowest TLS version Install lets a Vault client negotiate: every request carries
+// the token, and a secret or a DEK.
+const MinVersion = tls.VersionTLS12
+
 // Install loads s, reading every file through read, and gives transport a copy of its TLS
-// configuration - its server name, minimum version and protocols kept - with the CA pool and
-// client certificate replaced by what it loaded: the system's roots, and no client certificate,
-// when s has none. Whatever an earlier configuration loaded is dropped. The client's key bytes are
+// configuration - its server name, protocols and a minimum version of MinVersion or higher kept;
+// a lower one, or none, is raised to MinVersion - with the CA pool and client certificate replaced
+// by what it loaded: the system's roots, and no client certificate, when s has none. Whatever an
+// earlier configuration loaded is dropped. The client's key bytes are
 // zeroed once parsed; the parsed key is a Go value beyond reach.
 func Install(transport *http.Transport, s Settings, read Reader) error {
 	roots, err := loadRoots(s, read)
@@ -102,10 +111,12 @@ func Install(transport *http.Transport, s Settings, read Reader) error {
 		return err
 	}
 
-	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	config := &tls.Config{MinVersion: MinVersion}
 	if transport.TLSClientConfig != nil {
 		config = transport.TLSClientConfig.Clone()
 	}
+	// Explicit even where it is Go's default, which GODEBUG=tls10server=1 lowers to TLS 1.0.
+	config.MinVersion = max(config.MinVersion, MinVersion)
 	config.RootCAs = roots
 	config.Certificates = nil
 	config.GetClientCertificate = nil

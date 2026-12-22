@@ -169,9 +169,16 @@ folder above it.
   `ClientCert` with `ClientKey`; any left empty come from `VAULT_CACERT`, `VAULT_CACERT_BYTES`,
   `VAULT_CAPATH`, `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`. With no CA, the system's roots verify
   Vault.
+- `CACertPEM` and `VAULT_CACERT_BYTES` are trusted as given: no file is read, so there is nothing
+  for `FileTrust` to check, and whoever can set them already controls the process. Prefer
+  `CACert` where the CA lives in a file, so its location is checked.
+- It raises the transport's minimum TLS version to 1.2 if it is lower or unset, and keeps a higher
+  one. `hashicorpvault.New` refuses a client with an explicit minimum below TLS 1.2.
 - Call it after `api.DefaultConfig()` and anything else that sets TLS, and before
   `api.NewClient`. `api.DefaultConfig()` has already read the same variables with plain file
   reads; `ConfigureTLS` replaces what it loaded.
+- `hashicorpvault.New` checks the client once. Don't change its address, transport or TLS
+  configuration after `New` returns.
 - `hashicorpvault.New` refuses a client whose CA pool or client certificate `ConfigureTLS` didn't
   load: from `api.Config.ConfigureTLS`, say, or set on the transport by hand.
 - A file refused for its location fails with a `*securefile.KeyFileError` matching

@@ -109,13 +109,14 @@ type secretStore struct {
 // New refuses, with ErrInvalidArgument, a nil client or ring; a client whose address isn't https,
 // or http on a loopback address (or a Unix socket), or that holds credentials, a query or a
 // fragment; a plain-http client whose transport would send its requests, token included, through a
-// proxy (VAULT_PROXY_ADDR, VAULT_HTTP_PROXY); a client that doesn't verify Vault's certificate, or whose CA pool or client certificate
+// proxy (VAULT_PROXY_ADDR, VAULT_HTTP_PROXY); a client that doesn't verify Vault's certificate, accepts a TLS version below 1.2 (an explicit MinVersion), or whose CA pool or client certificate
 // ConfigureTLS didn't load; and, unless Options.AllowRedirects is set, a client that would follow a redirect - one
 // whose api.Config left DisableRedirects false, or whose HttpClient's CheckRedirect is nil or lets
 // a redirect through - since the redirect would carry X-Vault-Token wherever it points. It also
 // refuses a mount path that isn't a Vault path, a default key that isn't a key, and a KV version
 // that isn't one. The ring and the client are the caller's: the cache never closes keys, and never
-// changes the client.
+// changes the client. The client is checked once, here: don't change it - its address, transport or
+// TLS configuration - once New has returned.
 func New(client *api.Client, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
 	if client == nil {
 		return nil, invalidArgument("a Vault client is required (an *api.Client).")

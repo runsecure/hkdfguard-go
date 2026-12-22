@@ -70,6 +70,23 @@ func TestTLSVerification_RefusesOnlyATransportThatSkipsIt(t *testing.T) {
 	}
 }
 
+// A transport whose TLS configuration sets a minimum below TLS 1.2 is refused, saying how to fix it;
+// an unset minimum (Go's default) or TLS 1.2 or higher is accepted.
+func TestTLSVerification_RefusesAMinimumVersionBelowTLS12(t *testing.T) {
+	for version, refused := range map[uint16]bool{
+		0: false, tls.VersionTLS10: true, tls.VersionTLS11: true, tls.VersionTLS12: false, tls.VersionTLS13: false,
+	} {
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: version}}}
+		reason := TLSVerification(client)
+		if (reason != "") != refused {
+			t.Errorf("MinVersion %s: %q", tls.VersionName(version), reason)
+		}
+		if refused && !strings.Contains(reason, "tls.VersionTLS12") {
+			t.Errorf("MinVersion %s: the reason doesn't say how to fix it: %q", tls.VersionName(version), reason)
+		}
+	}
+}
+
 func TestAddress_NeverQuotesCredentials_QueriesOrFragments(t *testing.T) {
 	for _, address := range []string{
 		"https://user:hunter2@vault.example.com:8200",
