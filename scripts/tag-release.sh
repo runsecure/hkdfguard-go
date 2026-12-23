@@ -107,7 +107,8 @@ successful_ci_runs() {
         command -v curl >/dev/null || die "neither gh nor curl is installed, so CI can't be checked"
         local auth=()
         [[ -z ${GITHUB_TOKEN:-} ]] || auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-        response="$(curl -fsSL ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/${query}")" ||
+        # HTTPS only, redirects included, so the token is never sent in the clear.
+        response="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/${query}")" ||
             die "could not look up CI runs for $1 (install and sign in to gh, or set GITHUB_TOKEN for a private repository)"
     fi
     local count
