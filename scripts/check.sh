@@ -78,7 +78,11 @@ for module in "${modules[@]}"; do
         go test "${race[@]}" -count=1 ./...
 
         note "${name}: govulncheck"
-        go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...
+        # Built with the toolchain this module resolves to (its toolchain line), not the one
+        # govulncheck's own go.mod asks for: "go run pkg@version" otherwise picks a toolchain from
+        # govulncheck's minimum, and a govulncheck built with an older Go than the module's can't
+        # type-check the module, or that Go's standard library.
+        GOTOOLCHAIN="$(go env GOVERSION)" go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...
     )
 done
 

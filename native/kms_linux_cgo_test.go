@@ -202,13 +202,14 @@ func linuxSeal(t *testing.T, library kmsLibrary, service string, payload, plaint
 	return value[:written]
 }
 
-// requireLinuxStatus checks a status, and that the binding describes it.
+// requireLinuxStatus checks a status, and that the binding describes it when it is a failure:
+// describeStatus covers non-zero statuses only, so success has no description.
 func requireLinuxStatus(t *testing.T, library kmsLibrary, expected, actual int32) {
 	t.Helper()
 	if actual != expected {
 		t.Errorf("status = %d (%s), want %d (%s)", actual, library.describeStatus(actual), expected, library.describeStatus(expected))
 	}
-	if library.describeStatus(actual) == "" {
+	if actual != statusOK && library.describeStatus(actual) == "" {
 		t.Errorf("status %d has no description", actual)
 	}
 }
@@ -391,11 +392,18 @@ func TestLinuxNative_ATooSmallBuffer_ReportsACapacityThatSuffices(t *testing.T) 
 		t.Errorf("encrypt requires %d, want %d", required, AeadValueLength(len(plaintext))+1)
 	}
 
+	// The library refuses before decrypting, so it writes nothing into a result too small: the
+	// caller's bytes are left as they were (or cleared), and no plaintext reaches it. Provider.Decrypt
+	// checks the result's size before any native call and wipes result on every failure, so nothing
+	// above the binding depends on the library clearing it
+	// (TestProvider_Decrypt_ZeroesTheResult_OnFailuresBeforeTheNativeCall).
 	value := linuxSeal(t, library, service, payload, plaintext)
 	short := repeat(0xAA, len(plaintext)-1)
 	status, _ = library.decryptWrapped(service, payload, int32(hkdfguard.AES256GCM), nil, value, short)
 	requireLinuxStatus(t, library, errBufferTooSmall, status)
-	requireZero(t, "the short result", short)
+	if !bytes.Equal(short, repeat(0xAA, len(short))) && !hkdfguard.IsZero(short) {
+		t.Errorf("the short result was written into: %v", short)
+	}
 }
 
 func TestLinuxNative_ConcurrentCallers_EachGetTheirOwnPlaintextBack(t *testing.T) {
@@ -465,11 +473,9 @@ func TestLinuxNative_AKeyFileWrappedByTheProvisioningTool_EncryptsUnderItsDEK(t 
 	requireCLI(t)
 
 	// Not t.TempDir(): the native library refuses a key file under a group- or other-writable
-	// directory such as /tmp. It must also be beneath one of the policy's [key_files] roots.
-	directory := os.Getenv("HKDFGUARD_TEST_KEY_DIRECTORY")
-	if directory == "" {
-		directory = keyFileDirectory(t)
-	}
+	// directory such as /tmp. It must also be beneath one of the policy's [key_files] roots, which
+	// keyFileDirectory picks when this host has a provisioned test folder.
+	directory := keyFileDirectory(t)
 	dek := randomBytes(t, 32)
 	dekFile := filepath.Join(directory, "dek")
 	keyFile := filepath.Join(directory, fmt.Sprintf("key-%d.bin", time.Now().UnixNano()))
@@ -479,6 +485,10 @@ func TestLinuxNative_AKeyFileWrappedByTheProvisioningTool_EncryptsUnderItsDEK(t 
 	t.Cleanup(func() { _ = os.Remove(dekFile); _ = os.Remove(keyFile) })
 
 	exitCode, output := linuxRunCLI(t, "wrap", "--key-file-path", keyFile, "--service-name", service, "--dek-file", dekFile)
+	if exitCode != 0 && strings.Contains(output, "HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS") {
+		// The tool checks the roots itself, before writing anything.
+		t.Skipf("%s is not beneath a key file root of %s: run native/scripts/provision-linux-test-key.sh, or set HKDFGUARD_TEST_KEY_DIRECTORY to a private folder beneath one", directory, linuxPolicyPath)
+	}
 	if exitCode != 0 {
 		t.Fatalf("hkdfguard wrap exited %d: %s", exitCode, output)
 	}
