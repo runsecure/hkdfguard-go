@@ -321,7 +321,7 @@ Encrypting and decrypting can also fail with:
 | -114 | The key reached its encryption limit, 2^31 | `hkdfguard.ErrEncryptionLimitReached` |
 | -115 | The library can't use the key's algorithm (when the key is opened) | `hkdfguard.ErrUnsupported` |
 | -117 | The value didn't authenticate: altered, another AAD, or written under another algorithm or DEK | `hkdfguard.ErrAuthenticationFailed` |
-| -118 | The library couldn't lock the key's memory as the policy demands (on Windows, usually a minimum working set too small) | - |
+| -118 | The library couldn't lock the key's memory as the policy demands (on Windows, usually a minimum working set too small: call `native.ReserveSessionMemory` at startup) | - |
 | -119 | The DEK is older than the policy's `encrypt_max_age_seconds`. Decrypting still works | `hkdfguard.ErrEncryptionLimitReached` |
 | -120 | The DEK is older than the policy's `max_age_seconds`, or dated in the future | `hkdfguard.ErrKeyExpired` |
 

@@ -106,6 +106,7 @@ func TestMapStatus_NamesEachPlatformsPolicySetting(t *testing.T) {
 		{"linux", errMemoryProtectionFailed, fileKey, "require_locked_memory / use_secretmem"},
 		{"windows", errMemoryProtectionFailed, fileKey, "SessionUseVbsEnclave"},
 		{"windows", errMemoryProtectionFailed, fileKey, "SetProcessWorkingSetSizeEx"},
+		{"windows", errMemoryProtectionFailed, fileKey, "native.ReserveSessionMemory"},
 		{"linux", errFileOutsideRoots, fileKey, "not beneath a folder the native policy allows"},
 	}
 	for _, c := range checks {

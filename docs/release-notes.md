@@ -144,6 +144,13 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Features
 
+- **`native.ReserveSessionMemory`** makes room for what the Windows native library locks: 28 KiB per
+  key file or native ephemeral key, plus 4 KiB once per process, against a minimum working set
+  whose default fits about six. It raises the maximum and then the minimum working set, keeping
+  each limit hard or soft, and changes nothing if Windows refuses; on Linux and macOS it does
+  nothing. `native.SessionMemoryBytes` gives the size. The Go port of the Python and Ruby ports'
+  `SessionMemory.reserve`. Without it, a process holding more than about six keys fails with
+  status -118 - possibly weeks in, when a rotation adds a key.
 - **Opt-in check of who may read a private key.** `securefile.KeyFileTrustOptions.RequirePrivateSecrets`
   refuses a secret file - one read through `securefile.ParseTrustedFile`, as a certificate's PEM
   private key or PKCS#12 file and a Vault client key are - that anyone but the administrators, the

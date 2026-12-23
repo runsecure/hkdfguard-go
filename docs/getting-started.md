@@ -412,18 +412,28 @@ On Windows, the native library locks each open key's memory into RAM, 28 KiB per
 native ephemeral key, plus 4 KiB once per process. Windows limits how much a process may lock by
 its minimum working set. The default fits about six keys, and the library leaves raising it to your
 application. If the process holds more than two or three keys at once, raise it once at startup,
-before building the key ring (with `golang.org/x/sys/windows`):
+before building the key ring:
 
 ```go
-process := windows.CurrentProcess()
-var minimum, maximum uintptr
-var flags uint32
-windows.GetProcessWorkingSetSizeEx(process, &minimum, &maximum, &flags)
-more := uintptr(4096 + 28*1024*8) // 8 sessions: the default SessionMaxSessions
-if err := windows.SetProcessWorkingSetSizeEx(process, minimum+more, maximum+more, flags); err != nil {
+// SessionMaxSessions, plus the native ephemeral keys held at once.
+if err := native.ReserveSessionMemory(8 + 2); err != nil {
 	log.Fatal(err)
 }
 ```
+
+Count every session the process holds at once: each key file once per identity that uses it (up to
+the policy's `SessionMaxSessions`, 8 by default, at most 64), plus each native ephemeral key it
+holds (up to `SessionMaxWrappedSessions`, 16 by default, at most 256). Sizing for the policy's
+limits covers anything the library will open. Each call adds to what earlier calls reserved, so call
+it once.
+
+It raises the maximum working set and then the minimum, keeping each limit hard or soft as it was,
+and changes nothing if Windows refuses. It needs the "Increase a process working set" right
+(`SeIncreaseWorkingSetPrivilege`), which Windows grants to Users by default. On Linux and macOS it
+does nothing, so cross-platform code can call it unconditionally: there the library locks with
+`mlock`, bounded by `RLIMIT_MEMLOCK`, which the service's configuration sets (`LimitMEMLOCK=` in a
+systemd unit). Don't set the policy's `SessionRequireLockedMemory` to 0 to avoid this: keys could
+then be paged out to disk.
 
 How old a DEK may get before it stops encrypting is the native library's policy, not your code's:
 its `encrypt_max_age_seconds` and `max_age_seconds` limits, which are unset by default. Past the

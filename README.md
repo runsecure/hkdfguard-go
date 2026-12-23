@@ -495,6 +495,13 @@ Any other status (-17 no KEK, -18 access denied, -11 a payload that fails authen
 KEK, -113 a session limit, -118 memory that can't be locked, ...) unwraps to nothing. The full
 table is [the CLI reference's](docs/reference/cli.md#status-codes) and `native/status.go`.
 
+**Locked memory on Windows.** The Windows library locks 28 KiB per session (each key file per
+identity, each native ephemeral key) plus 4 KiB once per process, against a minimum working set
+whose default fits about six; past that, opening a key fails with -118. Call
+`native.ReserveSessionMemory(sessions)` once at startup, before the first ring is built, to raise
+it (`native.SessionMemoryBytes` gives the size); on Linux and macOS it does nothing. See
+[getting started](docs/getting-started.md).
+
 **Protected secrets.** `native.SecretSource` (Linux only) is a `hkdfguard.ProtectedReadOnlyCache`
 over passwords written by `hkdfguard protect`, each wrapped under a service's KEK and bound to its
 secret name - for `options/certificate`'s password:

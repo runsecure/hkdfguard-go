@@ -85,7 +85,7 @@ const outsideRootsAdvice = "The file is not beneath a folder the native policy a
 // windowsWorkingSetAdvice is what fixes errMemoryProtectionFailed on Windows without a VBS enclave:
 // the library locks 28 KiB per session (4 KiB more once per process) with VirtualLock, which the
 // process's minimum working set limits, and leaves raising it to the host.
-const windowsWorkingSetAdvice = " On Windows this usually means the process's minimum working set is too small for the sessions it holds: before the first session, raise the process's maximum and then minimum working set (SetProcessWorkingSetSizeEx) by 4 KiB plus 28 KiB per session (SessionMaxSessions plus the wrapped-key sessions held at once)."
+const windowsWorkingSetAdvice = " On Windows this usually means the process's minimum working set is too small for the sessions it holds: before the first session, call native.ReserveSessionMemory, which raises the process's maximum and then minimum working set (SetProcessWorkingSetSizeEx) by 4 KiB plus 28 KiB per session (SessionMaxSessions plus the wrapped-key sessions held at once)."
 
 // policySetting is a native policy setting as this platform's policy spells it: Linux's
 // policy.toml, the macOS policy, or the Windows HKLM\Software\Policies\HkdfGuard values (windows,
