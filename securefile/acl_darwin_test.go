@@ -4,11 +4,14 @@ package securefile
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -149,5 +152,70 @@ func TestDarwinAccessACLWriters_RefusesAnACLWhoseFirstEntryCantBeRead(t *testing
 	darwinACLGetEntry = real
 	if writers, err := accessACLWriters(path); err != nil || len(writers) != 0 {
 		t.Fatalf("accessACLWriters with the real acl_get_entry: %v, %v; want no writers", writers, err)
+	}
+}
+
+// everyoneGUID is the GUID macOS gives the "everyone" group (gid 12).
+var everyoneGUID = [16]byte{0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0, 0, 0, 0x0c}
+
+// setRawACL gives path an extended ACL of one entry letting everyone have rights, written raw
+// through setattrlist: chmod +a can't express the generic rights, and acl_add_perm refuses them,
+// but the kernel stores - and honours - them.
+func setRawACL(t *testing.T, path string, rights uint32) {
+	t.Helper()
+	filesec := binary.LittleEndian.AppendUint32(nil, darwinFilesecMagic)
+	filesec = append(filesec, make([]byte, 32)...) // owner and group: unchanged
+	filesec = binary.LittleEndian.AppendUint32(filesec, 1)
+	filesec = binary.LittleEndian.AppendUint32(filesec, 0)
+	filesec = append(filesec, everyoneGUID[:]...)
+	filesec = binary.LittleEndian.AppendUint32(filesec, 1) // KAUTH_ACE_PERMIT
+	filesec = binary.LittleEndian.AppendUint32(filesec, rights)
+	// An attrreference_t (offset from itself, then length) followed by the data.
+	buffer := binary.LittleEndian.AppendUint32(nil, 8)
+	buffer = binary.LittleEndian.AppendUint32(buffer, uint32(len(filesec)))
+	buffer = append(buffer, filesec...)
+	attributes := unix.Attrlist{Bitmapcount: unix.ATTR_BIT_MAP_COUNT, Commonattr: unix.ATTR_CMN_EXTENDED_SECURITY}
+	if err := unix.Setattrlist(path, &attributes, buffer, unix.FSOPT_NOFOLLOW); err != nil {
+		t.Fatalf("setattrlist: %v", err)
+	}
+	t.Cleanup(func() { _ = exec.Command("/bin/chmod", "-N", path).Run() })
+}
+
+// An entry carrying only GENERIC_WRITE lets everyone write the file - the kernel expands it - yet
+// ls -le shows it granting nothing, and libc's permission set has no name for it.
+func TestDarwinKeyFile_RefusesAnEntryGrantingOnlyGenericWrite(t *testing.T) {
+	for name, rights := range map[string]uint32{"generic write": darwinACLGenericWrite, "generic all": darwinACLGenericAll} {
+		t.Run(name, func(t *testing.T) {
+			_, path, _ := aclKeyFile(t)
+			setRawACL(t, path, rights)
+			if _, err := readUnix(t, path, trustThisUser()); !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), "lets everyone write") {
+				t.Fatalf("got %v; want refused as letting everyone write", err)
+			}
+		})
+	}
+	// GENERIC_READ grants no write.
+	_, path, key := aclKeyFile(t)
+	setRawACL(t, path, darwinACLGenericRead)
+	requireReadsBack(t, path, key)
+}
+
+// Under RequirePrivateSecrets, an extended ACL entry letting everyone read a 0600 file refuses it -
+// a plain read_data entry, or one carrying only GENERIC_READ.
+func TestDarwinKeyFile_RequirePrivateSecrets_RefusesAnEntryLettingEveryoneRead(t *testing.T) {
+	trust := NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{uint32(os.Geteuid())}, RequirePrivateSecrets: true})
+	for name, set := range map[string]func(t *testing.T, path string){
+		"read":         func(t *testing.T, path string) { chmodACL(t, path, "+a", "everyone allow read") },
+		"generic read": func(t *testing.T, path string) { setRawACL(t, path, darwinACLGenericRead) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, path, _ := aclKeyFile(t)
+			if err := parseSecret(t, path, trust); err != nil {
+				t.Fatalf("before: %v", err)
+			}
+			set(t, path)
+			if err := parseSecret(t, path, trust); !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), "lets everyone read") {
+				t.Fatalf("got %v; want refused as letting everyone read", err)
+			}
+		})
 	}
 }

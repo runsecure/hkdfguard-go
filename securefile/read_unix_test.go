@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -223,5 +224,58 @@ func TestReadUnix_RefusesAKeyFileNamedWithATrailingSeparator(t *testing.T) {
 		if got, err := readUnix(t, named, trustThisUser()); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("%s: %d bytes, %v; want fs.ErrNotExist", named, len(got), err)
 		}
+	}
+}
+
+// parseSecret reads path as a secret file, through ParseTrustedFile.
+func parseSecret(t *testing.T, path string, trust KeyFileTrust) error {
+	t.Helper()
+	_, err := ParseTrustedFile(t.Context(), path, trust, 4096, func(contents []byte) (int, error) { return len(contents), nil })
+	return err
+}
+
+// privateForThisUser trusts this process's user to have written the file, holds secret files to
+// who may read them, and lets readerGroups read.
+func privateForThisUser(readerGroups ...uint32) KeyFileTrust {
+	return NewKeyFileTrust(KeyFileTrustOptions{
+		UnixUserIDs: []uint32{uint32(os.Geteuid())}, RequirePrivateSecrets: true, SecretReaderUnixGroupIDs: readerGroups,
+	})
+}
+
+// Under RequirePrivateSecrets a secret file others may read is refused, a group-readable one unless
+// its group may read secrets; ReadTrustedFile, for contents that aren't secret, isn't held to it,
+// and neither is a trust that doesn't ask.
+func TestParseUnix_RequirePrivateSecrets_RefusesASecretFileOthersMayRead(t *testing.T) {
+	path := filepath.Join(keyFileDirectory(t), "key.pem")
+	writeUnixKeyFile(t, path, []byte("secret"), 0o600)
+	if err := parseSecret(t, path, privateForThisUser()); err != nil {
+		t.Fatalf("0600: %v", err)
+	}
+
+	writeUnixKeyFile(t, path, []byte("secret"), 0o644)
+	if err := parseSecret(t, path, privateForThisUser()); !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), "readable by every user") {
+		t.Fatalf("0644: %v; want refused as readable by every user", err)
+	}
+	if _, err := ReadTrustedFile(t.Context(), path, privateForThisUser(), 4096); err != nil {
+		t.Fatalf("0644 through ReadTrustedFile: %v", err)
+	}
+	if err := parseSecret(t, path, NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{uint32(os.Geteuid())}})); err != nil {
+		t.Fatalf("0644 without RequirePrivateSecrets: %v", err)
+	}
+
+	writeUnixKeyFile(t, path, []byte("secret"), 0o640)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := info.Sys().(*syscall.Stat_t).Gid
+	if group == 0 {
+		t.Skip("the key file's group is root's, which may always read")
+	}
+	if err := parseSecret(t, path, privateForThisUser()); !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), fmt.Sprintf("readable by group %d", group)) {
+		t.Fatalf("0640: %v; want refused as readable by group %d", err, group)
+	}
+	if err := parseSecret(t, path, privateForThisUser(group)); err != nil {
+		t.Fatalf("0640 with group %d a reader: %v", group, err)
 	}
 }

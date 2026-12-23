@@ -39,7 +39,9 @@ type TLSOptions struct {
 	// FileTrust is who, besides the operating system's administrators, may have written these files
 	// and the folders above them: each is refused unless only they could have written or replaced
 	// it (securefile.ReadTrustedFile). The zero value is securefile.AdministratorsOnly(). Add the
-	// account that deploys them, never the one the service runs as.
+	// account that deploys them, never the one the service runs as. With its RequirePrivateSecrets
+	// set, ClientKey is also refused if anyone but those, the service's account and the secret
+	// reader groups may read it.
 	FileTrust securefile.KeyFileTrust
 }
 
@@ -82,7 +84,14 @@ func ConfigureTLS(ctx context.Context, config *api.Config, options TLSOptions) e
 	read := func(path string) ([]byte, error) {
 		return securefile.ReadTrustedFile(ctx, path, options.FileTrust, vaulttls.MaxFileBytes)
 	}
-	err := vaulttls.Install(transport, settings, read)
+	// The private key as a secret, so FileTrust's RequirePrivateSecrets holds it to who may read it.
+	// The copy is the caller's, which zeroes it once parsed.
+	readKey := func(path string) ([]byte, error) {
+		return securefile.ParseTrustedFile(ctx, path, options.FileTrust, vaulttls.MaxFileBytes, func(contents []byte) ([]byte, error) {
+			return append([]byte(nil), contents...), nil
+		})
+	}
+	err := vaulttls.Install(transport, settings, read, readKey)
 	if errors.Is(err, vaulttls.ErrInvalid) {
 		return fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}

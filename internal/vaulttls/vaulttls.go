@@ -70,7 +70,9 @@ func (s Settings) WithEnvironment(getenv func(string) string) Settings {
 }
 
 // Reader reads a file only from where no untrusted account could have written or replaced it, at
-// most MaxFileBytes; the caller zeroes what it returns once it is parsed.
+// most MaxFileBytes; the caller zeroes what it returns once it is parsed. The reader Install takes
+// for the client's private key reads it as a secret (securefile.ParseTrustedFile), so it is held to
+// who may read it when the trust asks.
 type Reader func(path string) ([]byte, error)
 
 // installed records each TLS configuration Install made, with the CA pool and client certificate
@@ -95,18 +97,19 @@ func clientCertificate(certificate *tls.Certificate) func(*tls.CertificateReques
 // the token, and a secret or a DEK.
 const MinVersion = tls.VersionTLS12
 
-// Install loads s, reading every file through read, and gives transport a copy of its TLS
+// Install loads s, reading the client's private key through readKey and every other file through
+// read, and gives transport a copy of its TLS
 // configuration - its server name, protocols and a minimum version of MinVersion or higher kept;
 // a lower one, or none, is raised to MinVersion - with the CA pool and client certificate replaced
 // by what it loaded: the system's roots, and no client certificate, when s has none. Whatever an
 // earlier configuration loaded is dropped. The client's key bytes are
 // zeroed once parsed; the parsed key is a Go value beyond reach.
-func Install(transport *http.Transport, s Settings, read Reader) error {
+func Install(transport *http.Transport, s Settings, read, readKey Reader) error {
 	roots, err := loadRoots(s, read)
 	if err != nil {
 		return err
 	}
-	certificate, err := loadClientCertificate(s, read)
+	certificate, err := loadClientCertificate(s, read, readKey)
 	if err != nil {
 		return err
 	}
@@ -210,7 +213,7 @@ func addFile(pool *x509.CertPool, path string, read Reader) error {
 }
 
 // loadClientCertificate is the client certificate s names, or nil for none.
-func loadClientCertificate(s Settings, read Reader) (*tls.Certificate, error) {
+func loadClientCertificate(s Settings, read, readKey Reader) (*tls.Certificate, error) {
 	if s.ClientCert == "" && s.ClientKey == "" {
 		return nil, nil
 	}
@@ -221,7 +224,7 @@ func loadClientCertificate(s Settings, read Reader) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	keyPEM, err := read(s.ClientKey)
+	keyPEM, err := readKey(s.ClientKey)
 	if err != nil {
 		return nil, err
 	}

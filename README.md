@@ -1023,17 +1023,23 @@ caller-chosen size limit, read at most one byte past whatever the file reports.
 - **Linux and Apple silicon macOS:** it and every directory above it must be owned by root or a
   trusted user and writable by nobody else (by its group only if that group is trusted); only
   symbolic links a trusted user owns are followed, and the resolved path is opened with
-  `O_NOFOLLOW` and must still be a regular file. ACL write grants count too: on Linux every named
+  `O_NOFOLLOW` and must be the file that was checked (device, inode, owner, group and mode). ACL
+  write grants count too: on Linux every named
   user and group a group-writable item's POSIX access ACL lets write must be trusted; on macOS
   every user and group an allow entry of any item's extended ACL (`chmod +a`) lets write, delete,
-  rewrite the ACL or take ownership must be, so `everyone allow write` is refused. Each must also
+  rewrite the ACL or take ownership must be, so `everyone allow write` is refused - and so is an
+  entry granting only the generic write or all right, which `ls -le` shows as granting nothing. Each must also
   be on a filesystem where that ownership is this machine's to enforce: a network filesystem (NFS,
   SMB, 9p, Ceph and the like), a folder shared with a virtual machine's host, a macOS volume
   mounted with ownership ignored, and a FUSE filesystem served by anyone but root or a trusted user
   are refused.
 
 `securefile.KeyFileTrust` names who besides administrators is trusted (Windows SIDs, Unix uids and
-gids); its zero value, `securefile.AdministratorsOnly()`, trusts no one else. A refusal is a
+gids); its zero value, `securefile.AdministratorsOnly()`, trusts no one else. Who may *read* a file
+isn't checked unless `KeyFileTrustOptions.RequirePrivateSecrets` is set: then a secret file
+(`ParseTrustedFile` - a PEM private key, a PKCS#12 file, a Vault client key) that anyone but the
+administrators, the trusted principals, the process's own account and
+`SecretReaderUnixGroupIDs` / `SecretReaderWindowsPrincipals` may read is refused. A refusal is a
 `*securefile.KeyFileError`, matchable with `errors.Is` against `fs.ErrNotExist`, `fs.ErrPermission`
 (`securefile.ErrUntrusted` for a location that isn't trusted), `securefile.ErrTooLarge` (a file
 over its limit) or `securefile.ErrBusy`. It is its own module because it depends on

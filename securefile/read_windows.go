@@ -26,11 +26,20 @@ const (
 // openOnPlatform wires the windowsrules.go rules to real files through Win32, then hands consume a
 // read function over the open file, the full path to name in its messages, and when the open file
 // was last written (from its handle, so it is this file's and no other's); exercised by the
-// Windows-only real-file tests. noun is what the messages call the file ("key file").
-func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(read readFunc, name string, modified time.Time) error) error {
+// Windows-only real-file tests. noun is what the messages call the file ("key file"). secret marks
+// contents that are themselves secret, which trust's RequirePrivateSecrets holds to who may read
+// them.
+func openOnPlatform(path string, trust KeyFileTrust, noun string, secret bool, consume func(read readFunc, name string, modified time.Time) error) error {
 	trusted, err := trustedPrincipals(trust, canonicalSID, accountName)
 	if err != nil {
 		return err
+	}
+	var readers []string
+	private := secret && trust.requirePrivateSecrets
+	if private {
+		if readers, err = secretReaders(trust, trusted, processUserSID(), canonicalSID, accountName); err != nil {
+			return err
+		}
 	}
 	full, err := absolutePath(path, noun)
 	if err != nil {
@@ -73,6 +82,11 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 	}
 	if err := verifyTrustedOnly(security, full, full, guardedRights, trusted, accountName); err != nil {
 		return err
+	}
+	if private {
+		if err := verifyPrivate(security, full, readers, accountName); err != nil {
+			return err
+		}
 	}
 	folder := full
 	for i := len(pinned.folders) - 1; i >= 0; i-- {
@@ -426,4 +440,14 @@ func securityFailure(full, item, noun string, err error) error {
 // readFailure reports a Win32 call's own failure as the file's.
 func readFailure(path, noun string, err error) error {
 	return keyFileError(err, path, "Could not read %s '%s': %v.", noun, path, err)
+}
+
+// processUserSID is the SID of the account this process runs as, from its token; "" if it can't
+// be read, so only the other readers may read a secret file.
+func processUserSID() string {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return ""
+	}
+	return user.User.Sid.String()
 }

@@ -24,13 +24,9 @@ const (
 	darwinACLNextEntry  = -1
 )
 
-// darwinACLPermissions are the acl_perm_t bits read from each entry's permission set; anything
-// else in it grants nothing darwinACLWriters looks at.
-var darwinACLPermissions = [...]uint32{
-	darwinACLReadData, darwinACLWriteData, darwinACLExecute, darwinACLDelete, darwinACLAppendData,
-	darwinACLDeleteChild, darwinACLReadAttributes, darwinACLWriteAttributes, darwinACLReadExtAttributes,
-	darwinACLWriteExtAttributes, darwinACLReadSecurity, darwinACLWriteSecurity, darwinACLChangeOwner,
-}
+// darwinACLEntryFlags is every bit of darwinACLFlags.
+const darwinACLEntryFlags = darwinACLEntryInherited | darwinACLEntryFileInherit | darwinACLEntryDirectoryInherit |
+	darwinACLEntryLimitInherit | darwinACLEntryOnlyInherit
 
 // darwinACLFlags are the acl_flag_t bits read from each entry's flag set.
 var darwinACLFlags = [...]uint32{
@@ -42,6 +38,19 @@ var darwinACLFlags = [...]uint32{
 // darwinACLWriters), read without following a symbolic link; none when it has no ACL, or its
 // filesystem has none. An entry that can't be read or evaluated refuses the location.
 func accessACLWriters(path string) ([]aclWriter, error) {
+	return accessACLGrantees(path, darwinACLWriters)
+}
+
+// accessACLReaders is the users and groups path's extended ACL lets read it (see
+// darwinACLReaders), for requirePrivate; an extended ACL is independent of the mode, so it is
+// read whatever mode is.
+func accessACLReaders(path string, _ uint32) ([]aclWriter, error) {
+	return accessACLGrantees(path, darwinACLReaders)
+}
+
+// accessACLGrantees reads path's extended ACL, without following a symbolic link, and returns the
+// principals grantees finds in its entries; none when it has no ACL, or its filesystem has none.
+func accessACLGrantees(path string, grantees func([]darwinACLEntry) ([]aclWriter, error)) ([]aclWriter, error) {
 	acl, err := aclGetLinkNP(path)
 	if err != nil {
 		switch {
@@ -59,11 +68,11 @@ func accessACLWriters(path string) ([]aclWriter, error) {
 	if err != nil {
 		return nil, keyFileError(ErrUntrusted, path, "The location '%s' is not trusted: %s.", path, err)
 	}
-	writers, err := darwinACLWriters(entries)
+	found, err := grantees(entries)
 	if err != nil {
 		return nil, keyFileError(ErrUntrusted, path, "The location '%s' is not trusted: %s.", path, err)
 	}
-	return writers, nil
+	return found, nil
 }
 
 // darwinACLGetEntry is acl_get_entry, a variable so a test can stand in for it.
@@ -79,6 +88,9 @@ func readDarwinACL(acl uintptr) ([]darwinACLEntry, error) {
 		entry, err := darwinACLGetEntry(acl, which)
 		if err != nil {
 			if errors.Is(err, unix.EINVAL) && which != darwinACLFirstEntry {
+				if err := readDarwinACLRights(acl, entries); err != nil {
+					return nil, err
+				}
 				return entries, nil
 			}
 			return nil, describeACLFailure("acl_get_entry", len(entries), err)
@@ -91,8 +103,33 @@ func readDarwinACL(acl uintptr) ([]darwinACLEntry, error) {
 	}
 }
 
-// readDarwinACLEntry reads one entry's tag, flags, permissions and - for an allow entry - the
-// uid or gid its qualifier maps to; a qualifier that can't be read or mapped is reported as
+// readDarwinACLRights sets each entry's rights word from acl's external form, which keeps every
+// bit - the generic rights libc's permission set can't test included. The external form lists the
+// entries in the order acl_get_entry walks them; one whose count, kind or flags don't match what
+// libc reported is refused rather than paired with the wrong entry.
+func readDarwinACLRights(acl uintptr, entries []darwinACLEntry) error {
+	external, err := aclCopyExtNative(acl)
+	if err != nil {
+		return fmt.Errorf("its access ACL's rights could not be read (acl_copy_ext_native: %s)", errnoName(err))
+	}
+	raw, err := parseDarwinACLRights(external)
+	if err != nil {
+		return err
+	}
+	if len(raw) != len(entries) {
+		return fmt.Errorf("its access ACL has %d entries in its external form, and %d through acl_get_entry", len(raw), len(entries))
+	}
+	for i := range entries {
+		if raw[i].kind != entries[i].tag || raw[i].flags&darwinACLEntryFlags != entries[i].flags {
+			return fmt.Errorf("its access ACL's entry %d differs between its external form and acl_get_entry", i)
+		}
+		entries[i].permissions = raw[i].rights
+	}
+	return nil
+}
+
+// readDarwinACLEntry reads one entry's tag, flags and - for an allow entry - the uid or gid its
+// qualifier maps to (readDarwinACLRights adds its rights); a qualifier that can't be read or mapped is reported as
 // darwinIDTypeUnmapped, which darwinACLWriters refuses if the entry grants write.
 func readDarwinACLEntry(entry uintptr, index int) (darwinACLEntry, error) {
 	var result darwinACLEntry
@@ -116,20 +153,6 @@ func readDarwinACLEntry(entry uintptr, index int) (darwinACLEntry, error) {
 		}
 		if set {
 			result.flags |= flag
-		}
-	}
-
-	permset, err := aclGetPermset(entry)
-	if err != nil {
-		return result, describeACLFailure("acl_get_permset", index, err)
-	}
-	for _, permission := range darwinACLPermissions {
-		set, err := aclGetPermNP(permset, permission)
-		if err != nil {
-			return result, describeACLFailure("acl_get_perm_np", index, err)
-		}
-		if set {
-			result.permissions |= permission
 		}
 	}
 
@@ -207,20 +230,20 @@ func aclGetFlagNP(flagset uintptr, flag uint32) (bool, error) {
 	return oneZeroOrError(syscall_syscall(libc_acl_get_flag_np_trampoline_addr, flagset, uintptr(flag), 0))
 }
 
-// aclGetPermset is acl_get_permset: the entry's permission set, which points into the entry.
-func aclGetPermset(entry uintptr) (uintptr, error) {
-	var permset uintptr
-	result, _, errno := syscall_syscall(libc_acl_get_permset_trampoline_addr, entry, uintptr(unsafe.Pointer(&permset)), 0)
-	runtime.KeepAlive(&permset)
-	if int32(result) != 0 {
-		return 0, errnoOrEINVAL(errno)
+// aclCopyExtNative is acl_copy_ext_native over acl_size: acl's external form in native byte order,
+// a struct kauth_filesec, in a buffer of its own.
+func aclCopyExtNative(acl uintptr) ([]byte, error) {
+	size, _, errno := syscall_syscall(libc_acl_size_trampoline_addr, acl, 0, 0)
+	if int64(size) <= 0 || int64(size) > 1<<20 {
+		return nil, errnoOrEINVAL(errno)
 	}
-	return permset, nil
-}
-
-// aclGetPermNP is acl_get_perm_np: 1 if permission is set, 0 if not, -1 on an error.
-func aclGetPermNP(permset uintptr, permission uint32) (bool, error) {
-	return oneZeroOrError(syscall_syscall(libc_acl_get_perm_np_trampoline_addr, permset, uintptr(permission), 0))
+	external := make([]byte, size)
+	copied, _, errno := syscall_syscall(libc_acl_copy_ext_native_trampoline_addr, uintptr(unsafe.Pointer(&external[0])), acl, size)
+	runtime.KeepAlive(external)
+	if int64(copied) <= 0 || int64(copied) > int64(size) {
+		return nil, errnoOrEINVAL(errno)
+	}
+	return external[:copied], nil
 }
 
 func oneZeroOrError(result, _ uintptr, errno unix.Errno) (bool, error) {
@@ -293,13 +316,13 @@ var libc_acl_get_flag_np_trampoline_addr uintptr
 
 //go:cgo_import_dynamic libc_acl_get_flag_np acl_get_flag_np "/usr/lib/libSystem.B.dylib"
 
-var libc_acl_get_permset_trampoline_addr uintptr
+var libc_acl_size_trampoline_addr uintptr
 
-//go:cgo_import_dynamic libc_acl_get_permset acl_get_permset "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic libc_acl_size acl_size "/usr/lib/libSystem.B.dylib"
 
-var libc_acl_get_perm_np_trampoline_addr uintptr
+var libc_acl_copy_ext_native_trampoline_addr uintptr
 
-//go:cgo_import_dynamic libc_acl_get_perm_np acl_get_perm_np "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic libc_acl_copy_ext_native acl_copy_ext_native "/usr/lib/libSystem.B.dylib"
 
 var libc_acl_get_qualifier_trampoline_addr uintptr
 

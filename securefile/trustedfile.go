@@ -37,7 +37,7 @@ import (
 // can't be trusted, ErrInvalidTrust; a platform other than Windows, Linux or Apple silicon macOS,
 // ErrUnsupportedPlatform.
 func ReadTrustedFile(ctx context.Context, path string, trust KeyFileTrust, maxBytes int) ([]byte, error) {
-	return ParseTrustedFile(ctx, path, trust, maxBytes, func(contents []byte) ([]byte, error) {
+	return parseTrustedFile(ctx, path, trust, maxBytes, false, func(contents []byte) ([]byte, error) {
 		// Copied straight from the read buffer: no intermediate copy outlives its zeroing.
 		result := make([]byte, len(contents))
 		copy(result, contents)
@@ -51,9 +51,19 @@ func ReadTrustedFile(ctx context.Context, path string, trust KeyFileTrust, maxBy
 // the slice, and should zero any copy it makes. Go's collector never moves a heap buffer, so there
 // is no copy of it elsewhere to zero.
 //
+// With trust's RequirePrivateSecrets set, it also refuses - with ErrUntrusted, as a location that
+// isn't trusted - a file that anyone but the administrators, the trusted principals, this process's
+// account and the secret reader groups may read (KeyFileTrustOptions.RequirePrivateSecrets).
+//
 // It fails as ReadTrustedFile does, and with an error wrapping fs.ErrInvalid when parse is nil; an
 // error parse returns is returned as it is. parse isn't called for a file it refuses.
 func ParseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrust, maxBytes int, parse func(contents []byte) (T, error)) (T, error) {
+	return parseTrustedFile(ctx, path, trust, maxBytes, true, parse)
+}
+
+// parseTrustedFile is ParseTrustedFile; secret marks contents that are themselves secret, which
+// trust's RequirePrivateSecrets holds to who may read them.
+func parseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrust, maxBytes int, secret bool, parse func(contents []byte) (T, error)) (T, error) {
 	var result T
 	if err := checkMaxBytes(maxBytes); err != nil {
 		return result, err
@@ -64,7 +74,7 @@ func ParseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrus
 	if err := checkReadable(ctx, path, trustedFileNoun); err != nil {
 		return result, err
 	}
-	err := openOnPlatform(path, trust, trustedFileNoun, func(read readFunc, name string, _ time.Time) error {
+	err := openOnPlatform(path, trust, trustedFileNoun, secret, func(read readFunc, name string, _ time.Time) error {
 		return readBounded(read, name, maxBytes, func(contents []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err

@@ -84,7 +84,8 @@ func (fs *fakeFileSystem) resolve(path string, trust ...KeyFileTrust) (string, e
 	if len(trust) > 0 {
 		t = trust[0]
 	}
-	return resolveTrusted(path, t, fs.getStatus, fs.readLink)
+	resolved, _, err := resolveTrusted(path, t, fs.getStatus, fs.readLink)
+	return resolved, err
 }
 
 func requireResolved(t *testing.T, fs *fakeFileSystem, path, want string, trust ...KeyFileTrust) {
@@ -302,7 +303,7 @@ func TestUnixRules_PassOnAnErrorExaminingAComponent(t *testing.T) {
 		}
 		return files.getStatus(path)
 	}
-	_, err := resolveTrusted(unixKeyFile, AdministratorsOnly(), failing, files.readLink)
+	_, _, err := resolveTrusted(unixKeyFile, AdministratorsOnly(), failing, files.readLink)
 	if !errors.Is(err, failure) {
 		t.Fatalf("got %v; want the lstat failure", err)
 	}

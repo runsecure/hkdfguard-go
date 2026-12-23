@@ -30,7 +30,9 @@ type LoaderOptions struct {
 	// certificate or key file the loader reads: every file - a PKCS#12 file, a PEM certificate or
 	// key, a Linux certificate file - is refused unless only they could have written or replaced it
 	// (securefile.ReadTrustedFile). The zero value is securefile.AdministratorsOnly(). Add the
-	// account or group your deployment writes these files as.
+	// account or group your deployment writes these files as. With its RequirePrivateSecrets set,
+	// a PKCS#12 file or PEM private key is also refused if anyone but those, the service's account
+	// and the secret reader groups may read it; a certificate isn't, as it holds nothing secret.
 	FileTrust securefile.KeyFileTrust
 }
 

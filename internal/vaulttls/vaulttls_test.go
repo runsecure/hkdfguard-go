@@ -80,14 +80,14 @@ func TestInstall_LoadsEachCASource_InTheSDKsPrecedence(t *testing.T) {
 	reader := &memoryReader{files: map[string][]byte{"/ca/a.pem": a}}
 
 	transport := defaultTransport()
-	if err := Install(transport, Settings{CACert: "/ca/a.pem", CACertPEM: b, CAPath: "/ignored"}, reader.Read); err != nil {
+	if err := Install(transport, Settings{CACert: "/ca/a.pem", CACertPEM: b, CAPath: "/ignored"}, reader.Read, reader.Read); err != nil {
 		t.Fatal(err)
 	}
 	if subjects(transport.TLSClientConfig.RootCAs) != 1 || strings.Join(reader.read, ",") != "/ca/a.pem" {
 		t.Errorf("CACert first: read %v", reader.read)
 	}
 
-	if err := Install(transport, Settings{CACertPEM: append(b, c...)}, reader.Read); err != nil {
+	if err := Install(transport, Settings{CACertPEM: append(b, c...)}, reader.Read, reader.Read); err != nil {
 		t.Fatal(err)
 	}
 	if subjects(transport.TLSClientConfig.RootCAs) != 2 {
@@ -104,14 +104,14 @@ func TestInstall_LoadsEachCASource_InTheSDKsPrecedence(t *testing.T) {
 	}
 	diskReader := func(path string) ([]byte, error) { reader.read = append(reader.read, path); return os.ReadFile(path) }
 	reader.read = nil
-	if err := Install(transport, Settings{CAPath: folder}, diskReader); err != nil {
+	if err := Install(transport, Settings{CAPath: folder}, diskReader, diskReader); err != nil {
 		t.Fatal(err)
 	}
 	if subjects(transport.TLSClientConfig.RootCAs) != 2 || len(reader.read) != 2 {
 		t.Errorf("CAPath: read %v", reader.read)
 	}
 
-	if err := Install(transport, Settings{}, reader.Read); err != nil || transport.TLSClientConfig.RootCAs != nil {
+	if err := Install(transport, Settings{}, reader.Read, reader.Read); err != nil || transport.TLSClientConfig.RootCAs != nil {
 		t.Errorf("none: %v, %v; want the system's roots", transport.TLSClientConfig.RootCAs, err)
 	}
 	if transport.TLSClientConfig.ServerName != "vault.internal" || transport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
@@ -124,7 +124,7 @@ func TestInstall_LoadsTheClientCertificate_AndZeroesTheKeyBytes(t *testing.T) {
 	reader := &memoryReader{files: map[string][]byte{"/c.pem": certificate, "/k.pem": key}}
 	transport := defaultTransport()
 
-	if err := Install(transport, Settings{ClientCert: "/c.pem", ClientKey: "/k.pem"}, reader.Read); err != nil {
+	if err := Install(transport, Settings{ClientCert: "/c.pem", ClientKey: "/k.pem"}, reader.Read, reader.Read); err != nil {
 		t.Fatal(err)
 	}
 	got, err := transport.TLSClientConfig.GetClientCertificate(&tls.CertificateRequestInfo{})
@@ -160,7 +160,7 @@ func TestInstall_RefusesWhatCantMakeTLSSettings_AndChangesNothing(t *testing.T) 
 	} {
 		transport := defaultTransport()
 		before := transport.TLSClientConfig
-		err := Install(transport, c.settings, reader.Read)
+		err := Install(transport, c.settings, reader.Read, reader.Read)
 		if !errors.Is(err, c.want) {
 			t.Errorf("%s: %v; want %v", name, err, c.want)
 		}
@@ -186,7 +186,7 @@ func TestCheck_AcceptsOnlySettingsInstallLoaded(t *testing.T) {
 	}
 
 	installed := defaultTransport()
-	if err := Install(installed, Settings{CACertPEM: ca, ClientCert: "/c.pem", ClientKey: "/k.pem"}, reader.Read); err != nil {
+	if err := Install(installed, Settings{CACertPEM: ca, ClientCert: "/c.pem", ClientKey: "/k.pem"}, reader.Read, reader.Read); err != nil {
 		t.Fatal(err)
 	}
 	if reason := check(installed); reason != "" {
@@ -200,7 +200,7 @@ func TestCheck_AcceptsOnlySettingsInstallLoaded(t *testing.T) {
 	if reason := check(installed); !strings.Contains(reason, "weren't loaded by ConfigureTLS") {
 		t.Errorf("a pool set after: %q", reason)
 	}
-	if err := Install(installed, Settings{ClientCert: "/c.pem", ClientKey: "/k.pem"}, reader.Read); err != nil {
+	if err := Install(installed, Settings{ClientCert: "/c.pem", ClientKey: "/k.pem"}, reader.Read, reader.Read); err != nil {
 		t.Fatal(err)
 	}
 	pair, _ := tls.X509KeyPair(certificate, key)
@@ -249,11 +249,33 @@ func TestInstall_RaisesTheMinimumVersionToTLS12_AndKeepsAHigherOne(t *testing.T)
 		"TLS 1.3":          {&tls.Config{MinVersion: tls.VersionTLS13}, tls.VersionTLS13},
 	} {
 		transport := &http.Transport{TLSClientConfig: tc.config}
-		if err := Install(transport, Settings{}, (&memoryReader{}).Read); err != nil {
+		if err := Install(transport, Settings{}, (&memoryReader{}).Read, (&memoryReader{}).Read); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if got := transport.TLSClientConfig.MinVersion; got != tc.want {
 			t.Errorf("%s: MinVersion %s; want %s", name, tls.VersionName(got), tls.VersionName(tc.want))
 		}
+	}
+}
+
+// The client's private key is read through readKey - the secret read, which a trust's
+// RequirePrivateSecrets holds to who may read it - and every other file through read.
+func TestInstall_ReadsTheClientKeyThroughTheKeyReader_AndNothingElse(t *testing.T) {
+	ca, _ := pemPair(t, "ca")
+	certificate, key := pemPair(t, "client")
+	files := &memoryReader{files: map[string][]byte{"/ca.pem": ca, "/c.pem": certificate}}
+	keys := &memoryReader{files: map[string][]byte{"/k.pem": key}}
+	settings := Settings{CACert: "/ca.pem", ClientCert: "/c.pem", ClientKey: "/k.pem"}
+	if err := Install(defaultTransport(), settings, files.Read, keys.Read); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(files.read, " ") != "/ca.pem /c.pem" || strings.Join(keys.read, " ") != "/k.pem" {
+		t.Fatalf("read %v, and through the key reader %v", files.read, keys.read)
+	}
+
+	refused := errors.New("not private")
+	keys = &memoryReader{files: keys.files, refuses: map[string]error{"/k.pem": refused}}
+	if err := Install(defaultTransport(), settings, files.Read, keys.Read); !errors.Is(err, refused) {
+		t.Fatalf("got %v; want the key reader's refusal", err)
 	}
 }

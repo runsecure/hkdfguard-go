@@ -31,17 +31,26 @@
 //   - Linux and Apple silicon macOS: it and every directory above it must be owned by root or a
 //     trusted user and writable by nobody else (by its group only if that group is trusted), and
 //     only symbolic links a trusted user owns are followed; the resolved path is then opened with
-//     O_NOFOLLOW and must still be a regular file. Write granted by an ACL counts too: on Linux,
+//     O_NOFOLLOW and O_NONBLOCK, and what is opened must be the file that was checked - the same
+//     device and inode, owner, group and mode. Write granted by an ACL counts too: on Linux,
 //     every named user and group a group-writable item's POSIX access ACL lets write must be
 //     trusted; on macOS, every user and group an allow entry of any item's extended ACL (chmod +a)
 //     lets write, delete, add or remove entries, rewrite the ACL or take ownership must be - so
-//     "everyone allow write" is refused. Deny entries, and entries only passed on to new children,
+//     "everyone allow write" is refused. A macOS entry's rights are read whole, so one granting
+//     only the generic write or all right, which ls -le shows as granting nothing, counts too, as
+//     does a right this package doesn't know. Deny entries, and entries only passed on to new children,
 //     are ignored; an entry that can't be read or mapped to a user or group refuses the location.
 //     Each must also be on a filesystem where the owner and mode are this machine's to enforce:
 //     a network filesystem (NFS, SMB, 9p, Ceph, AFS, Lustre and the like), a folder a virtual
 //     machine shares with its host, and a macOS volume mounted with ownership ignored are refused,
 //     and so is a FUSE filesystem unless root or a trusted user serves it (on Linux the mount's
 //     user_id in /proc/self/mountinfo; on macOS the user who mounted it).
+//
+// Who may read a file is not checked by default: the rules are about who could have written it.
+// KeyFileTrustOptions.RequirePrivateSecrets also refuses a secret file - one ParseTrustedFile reads,
+// such as a private key - that anyone but the administrators, the trusted principals, this
+// process's account and the secret reader groups may read: by the mode, an ACL entry, or on
+// Windows a DACL entry granting read.
 //
 // A refusal is a *KeyFileError, matchable with errors.Is against fs.ErrNotExist, fs.ErrPermission
 // (a location that isn't trusted matches both ErrUntrusted and fs.ErrPermission), ErrTooLarge (a

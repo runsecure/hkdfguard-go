@@ -56,9 +56,9 @@ Each batch is about one pull request. The batch is noted against each finding in
 
 | Batch | Findings | Change |
 | --- | --- | --- |
-| E, securefile | L9, L11, L13, I17 | A "private" read option refusing files others can read, used for the PEM key, the PKCS#12 file and the Vault client key (decision D3); compare the opened descriptor with the checked path, at minimum by `fstat` against `lstat`, and open with `O_NONBLOCK`; count macOS generic-right ACL bits as write; extend the Windows never-trusted SIDs and guarded rights. |
+| E, securefile | L9, L11, L13, I17 | A "private" read option refusing files others can read, off by default (decision D3), offered for the PEM key, the PKCS#12 file and the Vault client key; compare the opened descriptor with the checked path, at minimum by `fstat` against `lstat`, and open with `O_NONBLOCK`; count macOS generic-right ACL bits as write; extend the Windows never-trusted SIDs and guarded rights. **Done.** L13 is confirmed, not only plausible: a raw `GENERIC_WRITE` entry is stored and honoured by the kernel, and `ls -le` and libc show it granting nothing. Each entry's rights now come from `acl_copy_ext_native`. The L9 option is `KeyFileTrustOptions.RequirePrivateSecrets`, for `ParseTrustedFile` only, with reader groups (`SecretReaderUnixGroupIDs`, `SecretReaderWindowsPrincipals`) because the service usually reads its key through a group it must not be trusted to write with; the process's own account may always read. L11 compares device, inode, owner, group and mode, not a full `openat` walk. I17 extends the never-trusted SIDs, but `FILE_WRITE_ATTRIBUTES` stays unguarded, as in .NET and the macOS rules: it changes timestamps and attribute flags, never contents. The Windows read check is tested by its rules only, not on a Windows host. |
 | F, securefile on Windows | L10 | Retry sharing violations briefly; request `FILE_COMPLETE_IF_OPLOCKED` or cancel the open on context expiry. Test on a Windows host. |
-| G, resolver trust | L5, L6 | Decide whether an empty value is present (decision D2); add a values-only marker per provider for depths above 1; document both rules. |
+| G, resolver trust | L5, L6 | Document that an empty value is missing and falls through to the next provider (decision D2); add a values-only marker per provider for depths above 1; document both rules. |
 | H, Vault TLS | I9 | Enforce a TLS 1.2 floor in `vaulttls.Install`; settle `VAULT_CACERT_BYTES` (decision D5). **Done**: `New` also refuses an explicit minimum below TLS 1.2, and documents that the client is checked once. |
 
 ### Phase 4: process, scripts and documentation
@@ -67,19 +67,20 @@ Each batch is about one pull request. The batch is noted against each finding in
 | --- | --- | --- |
 | I, release pipeline | L7 | Check that a tagged commit is on `main` and passed CI; sign tags; attest the module zip the proxy serves; add a tag ruleset in the repository settings, which needs an administrator. |
 | J, test-host scripts | L15, L16 | The Linux script refuses symlinks and uses `chgrp -h`; the Windows `-Remove` takes ownership before recursing. **Done**, with the Windows fix through handles instead: taking ownership doesn't revoke a handle the test account already holds, through which it could still turn an empty subfolder into a junction. Each entry is opened without following a link, its final path checked, and deleted through that handle. Not yet run on a Windows host. |
-| K, documentation | L12, I1, I3, I12, I19, L22, I24 | Trusted-file paths must be chosen by an administrator; the RPM version source, or drop the lib64 candidate; the ELF walk's limits; multi-file writes aren't atomic as a set; keep the test helper out of production; the RSA key-exchange and legacy-algorithm guidance (decision D4). Then one more fuzz pass on the ELF, Mach-O and dpkg parsers. |
+| K, documentation and certificate algorithms | L12, I1, I3, I12, I19, L22, I24 | Trusted-file paths must be chosen by an administrator; the RPM version source, or drop the lib64 candidate; the ELF walk's limits; multi-file writes aren't atomic as a set; keep the test helper out of production. Code (decision D4): constant-time PKCS#1 v1.5 session-key decryption in the Windows store, and refuse MD5 and SHA-1 digests for signing. Then one more fuzz pass on the ELF, Mach-O and dpkg parsers. |
 
-### Decisions needed
+### Decisions
 
 - **D1 (M2), resolved:** the Google Secret Manager modules build their own client, configured
   through `Options.ClientOptions`. This breaks the API (the `Client` interfaces and the client
   argument are gone) but closes the exposure fully.
-- **D2 (L5):** should an empty value count as present? Empty means missing throughout
-  `ProtectedReadOnlyCache`, so the change reaches beyond the resolver.
-- **D3 (L9):** should the read-permission check be on by default for private keys? Safer, but it
-  breaks deployments that leave keys readable by others.
-- **D4 (L22, I24):** make the Windows store's PKCS#1 v1.5 decryption constant-time, or document that
-  RSA key exchange must not be enabled with store keys? Refuse MD5 and SHA-1 for signing?
+- **D2 (L5), resolved:** an empty value is missing, as throughout `ProtectedReadOnlyCache`, so it
+  falls through to the next provider. The resolver's documentation says so, and that a source
+  can't hold a key as deliberately empty to keep a lower provider's value out.
+- **D3 (L9), resolved:** the read-permission check is opt in: a "private" read option, off by
+  default, so deployments that leave keys readable by others keep working.
+- **D4 (L22, I24), resolved:** the Windows store's PKCS#1 v1.5 session-key decryption is made
+  constant-time, and signing refuses MD5 and SHA-1 digests.
 - **D5 (I9), resolved:** `VAULT_CACERT_BYTES` and `TLSOptions.CACertPEM` are documented as trusted
   as given: no file is read, and whoever sets them already controls the process. Refusing it
   would break deployments that inject the CA through the environment, for no protection.
@@ -105,11 +106,11 @@ Low:
 - [ ] L6 Resolver: depth 2 or more re-scans values from every provider (batch G)
 - [ ] L7 Release process: tag is live before any check (batch I)
 - [x] L8 `LoggedError` redaction misses escaped names (batch B)
-- [ ] L9 securefile: read permission is never checked (batch E)
+- [x] L9 securefile: read permission is never checked (batch E)
 - [ ] L10 securefile, Windows: a reader can block or hang the read (batch F)
-- [ ] L11 securefile, Unix: opened descriptor is re-checked only for type (batch E)
+- [x] L11 securefile, Unix: opened descriptor is re-checked only for type (batch E)
 - [ ] L12 securefile, Linux: unlisted filesystem types are treated as local (batch K)
-- [ ] L13 securefile, macOS: generic-right ACL entries are not seen (batch E)
+- [x] L13 securefile, macOS: generic-right ACL entries are not seen (batch E)
 - [x] L14 Native, Windows: buffer addresses computed outside `SyscallN` (batch A)
 - [x] L15 Linux provisioning script follows symlinks as root (batch J)
 - [x] L16 Windows provisioning script: junction race in recursive delete (batch J)
@@ -120,7 +121,7 @@ Low:
 - [x] L21 Certificate: iteration budget counts iterations, not PRF work (batch C)
 - [ ] L22 Certificate, Windows: PKCS#1 v1.5 session-key decryption is not constant-time (batch K)
 
-Informational: I1 to I24, listed at the end; their batches are in the remediation plan. Done: I2, I4, I5 (batch A); I6, I7, I8, I10, I20 (batch B; I8 documented only for Vault); I21, I22, I23 (batch C); I11, I13, I14, I15, I16, I18 (batch D); I9 (batch H).
+Informational: I1 to I24, listed at the end; their batches are in the remediation plan. Done: I2, I4, I5 (batch A); I6, I7, I8, I10, I20 (batch B; I8 documented only for Vault); I21, I22, I23 (batch C); I11, I13, I14, I15, I16, I18 (batch D); I9 (batch H); I17 (batch E, never-trusted SIDs only).
 
 ---
 

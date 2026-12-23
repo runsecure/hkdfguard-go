@@ -144,6 +144,13 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Features
 
+- **Opt-in check of who may read a private key.** `securefile.KeyFileTrustOptions.RequirePrivateSecrets`
+  refuses a secret file - one read through `securefile.ParseTrustedFile`, as a certificate's PEM
+  private key or PKCS#12 file and a Vault client key are - that anyone but the administrators, the
+  trusted principals, the process's own account and the new `SecretReaderUnixGroupIDs` and
+  `SecretReaderWindowsPrincipals` may read: by the mode's other or group bits, an ACL entry, or a
+  Windows DACL entry. It is off by default. The Vault modules' `ConfigureTLS` now reads
+  `ClientKey` as a secret file, so the option covers it.
 - **ChaCha20-Poly1305** (`hkdfguard.ChaCha20Poly1305`) alongside AES-256-GCM
   (`hkdfguard.AES256GCM`), chosen per key: native keys, managed keys and the pipeline. A
   ChaCha20-Poly1305 value from the pipeline decrypts on the host, and in every port.
@@ -339,6 +346,17 @@ ring, err := dek.Build(ctx, dek.Config{
   full control there - could swap a subfolder for a junction in between. It now opens each entry
   without following a link, checks the handle resolves to exactly where the entry should be, and
   deletes it through that handle; an entry that resolves anywhere else stops the removal.
+- **macOS: an ACL entry granting only a generic right is seen.** `securefile` read each extended
+  ACL entry's rights through libc, which has no name for the generic rights, so an entry granting
+  only `GENERIC_WRITE` or `GENERIC_ALL` - which the kernel honours, and `ls -le` shows as granting
+  nothing - let anyone it named write a trusted file unseen. Each entry's rights word is now read
+  whole, and those rights, or any right the check doesn't know, count as write.
+- **`securefile` on Linux and macOS checks that it opened the file it checked.** The opened file
+  must have the device, inode, owner, group and mode the path check saw, and it is opened with
+  `O_NONBLOCK` and `O_NOCTTY`, so any future gap in the path rules is a refusal rather than a race.
+- **More Windows principals can't be trusted.** `KeyFileTrustOptions.WindowsPrincipals` now also
+  refuses CREATOR OWNER, OWNER RIGHTS, SELF, IUSR, IIS_IUSRS and Power Users
+  (`securefile.ErrInvalidTrust`).
 
 ### Telemetry and logging
 
