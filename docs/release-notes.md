@@ -246,6 +246,8 @@ ring, err := dek.Build(ctx, dek.Config{
   scheme, host and path only, never quoting user information, a query or a fragment it may hold;
   one that can't be parsed isn't quoted at all.
 - **A certificate thumbprint over 256 characters is refused before it is read.**
+  `certificate.StoreOptions.Thumbprint` is checked for length first, and the validation message
+  gives its length rather than quoting it.
 - **Plain http to a loopback Vault address must not go through a proxy.** http is allowed only on
   loopback, so the token never leaves the host. But `VAULT_PROXY_ADDR` and `VAULT_HTTP_PROXY` make
   the Vault client send every request to the proxy, which doesn't exempt loopback, so the token
@@ -340,8 +342,6 @@ ring, err := dek.Build(ctx, dek.Config{
   same grant in the mode bits would; an administrative group may write only the shared system
   folders above an install, as with the mode bits. Deny entries, read-only grants and entries that
   only pass to new children are ignored. (`securefile` already read them.)
-  `certificate.StoreOptions.Thumbprint` is checked for length first, and the validation message
-  gives its length rather than quoting it.
 - **Pipeline secret names can no longer make the same file name.** A pipeline file name is the
   secret name with each `/` and `#` replaced by `__`, so `a/b`, `a#b` and `a__b` all wrote `a__b`,
   and runs sharing a folder could replace each other's values. `pipeline.New` now refuses a name
