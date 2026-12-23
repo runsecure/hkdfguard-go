@@ -144,6 +144,14 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Features
 
+- **Values-only value providers for the resolver.** At `WithMaxResolutionDepth` 2 or more, the
+  resolver resolves the items inside every provider's values, so a lower-trust provider whose
+  value is `${db-password}` copies that secret into its own field. `configurationresolver.ValuesOnly`,
+  and the builder's `AddValuesOnlyValueProvider` and `AddValuesOnlyProtectedCache`, mark a
+  provider whose values are inserted as they are at any depth, as
+  `ResolvingProtectedCacheCollection.AddValuesOnly` does for its sources. The mark holds through a
+  `CompositeValueProvider`. The resolver's documentation, and the how-to, now state the rule, and
+  that an empty value is missing, so it falls through to the next provider.
 - **`native.ReserveSessionMemory`** makes room for what the Windows native library locks: 28 KiB per
   key file or native ephemeral key, plus 4 KiB once per process, against a minimum working set
   whose default fits about six. It raises the maximum and then the minimum working set, keeping

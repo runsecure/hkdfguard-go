@@ -926,7 +926,11 @@ n, err := resolver.Resolve(ctx, []byte(template), destination) // destination wi
 ```
 
 Each value is decrypted straight into the destination, or through a scratch buffer that is wiped,
-and never becomes a Go string. `configurationresolver.NewResolvingProtectedCacheCollection` is a
+and never becomes a Go string. Providers are asked highest priority first, and an empty value counts
+as missing, so the next provider supplies it. With `WithMaxResolutionDepth` above 1, the items
+inside any provider's values are resolved too, unless that provider is marked values-only
+(`AddValuesOnlyValueProvider`, `AddValuesOnlyProtectedCache` or `configurationresolver.ValuesOnly`).
+`configurationresolver.NewResolvingProtectedCacheCollection` is a
 `ProtectedReadOnlyCache` over several sources that resolves a value holding items on its first
 lookup, from those same sources, and keeps the result encrypted under the key ring until
 `Invalidate` or `Clear`. See
