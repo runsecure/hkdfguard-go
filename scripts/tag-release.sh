@@ -32,7 +32,7 @@
 set -euo pipefail
 
 # The version to release, with the v.
-VERSION="v0.9.2"
+VERSION="v0.9.4"
 
 # Every module release.yml publishes (scripts/release-tag.sh's list); "." is the root module.
 MODULES=(

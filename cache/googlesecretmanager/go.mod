@@ -9,7 +9,7 @@ replace github.com/runsecure/hkdfguard-go => ../..
 require (
 	cloud.google.com/go/secretmanager v1.26.0
 	github.com/googleapis/gax-go/v2 v2.27.1
-	github.com/runsecure/hkdfguard-go v0.9.2
+	github.com/runsecure/hkdfguard-go v0.9.4
 	google.golang.org/api v0.319.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12

@@ -176,7 +176,8 @@ jobs:
           API: ${{ github.api_url }}
         run: |
           set -euo pipefail
-          runs="$(curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+          # HTTPS only, redirects included, so the token is never sent in the clear.
+          runs="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
             "$API/repos/$REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$COMMIT&status=success&per_page=1")"
           count="$(jq -r '.total_count' <<<"$runs")"
           [[ "$count" =~ ^[0-9]+$ && "$count" -gt 0 ]] \

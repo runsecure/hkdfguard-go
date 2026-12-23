@@ -8,8 +8,8 @@ replace github.com/runsecure/hkdfguard-go => ../..
 
 require (
 	github.com/hashicorp/vault/api v1.23.0
-	github.com/runsecure/hkdfguard-go v0.9.2
-	github.com/runsecure/hkdfguard-go/securefile v0.9.2
+	github.com/runsecure/hkdfguard-go v0.9.4
+	github.com/runsecure/hkdfguard-go/securefile v0.9.4
 )
 
 require (

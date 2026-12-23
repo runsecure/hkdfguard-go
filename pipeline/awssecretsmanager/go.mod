@@ -9,9 +9,9 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.3
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.53.3
 	github.com/aws/smithy-go v1.32.0
-	github.com/runsecure/hkdfguard-go v0.9.2
-	github.com/runsecure/hkdfguard-go/cryptoprovider/managed v0.9.2
-	github.com/runsecure/hkdfguard-go/pipeline v0.9.2
+	github.com/runsecure/hkdfguard-go v0.9.4
+	github.com/runsecure/hkdfguard-go/cryptoprovider/managed v0.9.4
+	github.com/runsecure/hkdfguard-go/pipeline v0.9.4
 )
 
 require (
@@ -29,8 +29,8 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
-	github.com/runsecure/hkdfguard-go/cache/filepersecret v0.9.2 // indirect
-	github.com/runsecure/hkdfguard-go/securefile v0.9.2 // indirect
+	github.com/runsecure/hkdfguard-go/cache/filepersecret v0.9.4 // indirect
+	github.com/runsecure/hkdfguard-go/securefile v0.9.4 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/otel v1.48.0 // indirect
 	go.opentelemetry.io/otel/log v1.48.0 // indirect
