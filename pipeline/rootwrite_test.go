@@ -1,6 +1,8 @@
 package pipeline
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -160,6 +162,30 @@ func TestWrites_KeepAReplacedFilesPermissionBits(t *testing.T) {
 	}
 }
 
+// A replaced file's permission bits are kept, less group and other write: a world-writable file
+// would let anyone swap its ciphertext.
+func TestWrites_NeverKeepGroupOrOtherWrite_FromAReplacedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no permission bits beyond read-only.")
+	}
+	for kept, want := range map[os.FileMode]os.FileMode{0o666: 0o644, 0o662: 0o640, 0o620: 0o600, 0o644: 0o644} {
+		folder := t.TempDir()
+		path := filepath.Join(folder, "item")
+		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, kept); err != nil {
+			t.Fatal(err)
+		}
+		if err := pulledWriter(map[string]string{"item": "new"}).WriteProtectedSecretFiles(folder); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+			t.Errorf("%v: mode %v, %v; want %v", kept, info.Mode().Perm(), err, want)
+		}
+	}
+}
+
 func TestWrites_AFailedWrite_LeavesThePreviousFileWhole(t *testing.T) {
 	folder := t.TempDir()
 	path := filepath.Join(folder, "item")
@@ -195,4 +221,48 @@ func TestWrites_AFailedWrite_LeavesThePreviousFileWhole(t *testing.T) {
 	if got, _ := os.ReadFile(path); string(got) != "previous" {
 		t.Errorf("item = %q; the failed write touched it", got)
 	}
+}
+
+func TestWithoutReplace_AFileThatAppearsAfterTheCheck_IsNotReplaced_AndNoTemporaryFileIsLeft(t *testing.T) {
+	folder := t.TempDir()
+	root, err := os.OpenRoot(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := requireAbsent(root, folder, []string{"item"}); err != nil {
+		t.Fatal(err)
+	}
+	// Another run puts its file there between the check and the write.
+	if err := os.WriteFile(filepath.Join(folder, "item"), []byte("theirs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = writeInRoot(root, "item", []byte("ours"), false)
+
+	if !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("error = %v, want fs.ErrExist", err)
+	}
+	if contents, _ := os.ReadFile(filepath.Join(folder, "item")); string(contents) != "theirs" {
+		t.Errorf("item holds %q", contents)
+	}
+	if entries, _ := os.ReadDir(folder); len(entries) != 1 {
+		t.Errorf("the folder holds %v; want item alone", entries)
+	}
+}
+
+func TestWithoutReplace_APlantedLinkAtTheName_IsNotReplacedNorWrittenThrough(t *testing.T) {
+	o := newOutside(t)
+	folder := t.TempDir()
+	plantFileLink(t, o.file, filepath.Join(folder, "item"))
+	root, err := os.OpenRoot(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	if err := writeInRoot(root, "item", []byte("ours"), false); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("error = %v, want fs.ErrExist", err)
+	}
+	o.requireUnchanged(t)
 }

@@ -44,6 +44,9 @@ type unixFileStatus struct {
 	mode uint32
 	// fileType is what kind of file it is - a symbolic link is reported as such, never followed.
 	fileType unixFileType
+	// device and inode identify the file (st_dev, st_ino), so the one opened can be matched to the
+	// one checked.
+	device, inode uint64
 	// aclWriters is every named user and group its ACL lets write it. On Linux that is a POSIX
 	// access ACL, read only when the group-write bit is set: with an ACL that bit is the ACL's
 	// mask, which caps every named entry, so when it is clear no named entry can write and nothing
@@ -105,7 +108,9 @@ var linuxRemoteFilesystems = map[uint32]string{
 	0x47504653: "gpfs",
 	0x786f4256: "vboxsf",
 	0xbacbacbc: "vmhgfs",
-	0x6a656a63: "virtiofs",
+	0x6a656a63: "fakeowner", // Docker Desktop's share of a host folder (statfs on its bind mounts)
+	// virtiofs has no magic of its own: it reports FUSE_SUPER_MAGIC, and is refused as FUSE whose
+	// mount names no serving user.
 }
 
 // linuxFilesystem classifies a Linux filesystem by statfs's f_type. A FUSE filesystem's daemon is
@@ -167,7 +172,7 @@ func darwinFilesystem(flags uint32, typeName string, owner uint32) unixFilesyste
 	return unixFilesystem{}
 }
 
-// aclWriter is a user or group an ACL entry lets write: a named entry of a POSIX access ACL
+// aclWriter is a user or group an ACL entry lets write - or, for requirePrivate, read: a named entry of a POSIX access ACL
 // (Linux), or an allow entry of an extended ACL (macOS).
 type aclWriter struct {
 	group bool // a group (ACL_GROUP; a GID qualifier on macOS), not a user (ACL_USER; a UID)
@@ -183,28 +188,40 @@ const (
 	posixACLUser       = 0x02 // ACL_USER: a named user
 	posixACLGroup      = 0x08 // ACL_GROUP: a named group
 	posixACLWrite      = 0x02 // ACL_WRITE
+	posixACLRead       = 0x04 // ACL_READ
 )
 
 // parsePOSIXAccessACL returns the named user and group entries of a system.posix_acl_access value
 // that grant write; the owner, owning group, mask and other entries are what st_mode already shows.
 // A value that isn't a well-formed version-2 ACL is an error: what it grants can't be known.
 func parsePOSIXAccessACL(value []byte) ([]aclWriter, error) {
+	return namedPOSIXACLEntries(value, posixACLWrite)
+}
+
+// parsePOSIXAccessACLReaders returns the named users and groups (ACL_USER, ACL_GROUP) a Linux POSIX
+// access ACL value lets read, failing as parsePOSIXAccessACL does.
+func parsePOSIXAccessACLReaders(value []byte) ([]aclWriter, error) {
+	return namedPOSIXACLEntries(value, posixACLRead)
+}
+
+// namedPOSIXACLEntries returns the named users and groups whose entries carry permission.
+func namedPOSIXACLEntries(value []byte, permission uint16) ([]aclWriter, error) {
 	if len(value) < posixACLHeaderSize || (len(value)-posixACLHeaderSize)%posixACLEntrySize != 0 {
 		return nil, fmt.Errorf("an access ACL of %d bytes is not a whole number of entries", len(value))
 	}
 	if version := binary.LittleEndian.Uint32(value); version != posixACLVersion {
 		return nil, fmt.Errorf("an access ACL of version %d, not %d", version, posixACLVersion)
 	}
-	var writers []aclWriter
+	var named []aclWriter
 	for entry := value[posixACLHeaderSize:]; len(entry) > 0; entry = entry[posixACLEntrySize:] {
 		tag := binary.LittleEndian.Uint16(entry)
 		perm := binary.LittleEndian.Uint16(entry[2:])
 		id := binary.LittleEndian.Uint32(entry[4:])
-		if perm&posixACLWrite != 0 && (tag == posixACLUser || tag == posixACLGroup) {
-			writers = append(writers, aclWriter{group: tag == posixACLGroup, id: id})
+		if perm&permission != 0 && (tag == posixACLUser || tag == posixACLGroup) {
+			named = append(named, aclWriter{group: tag == posixACLGroup, id: id})
 		}
 	}
-	return writers, nil
+	return named, nil
 }
 
 const (
@@ -212,6 +229,10 @@ const (
 	groupWrite = 0o020
 	// otherWrite is S_IWOTH: writable by every other user.
 	otherWrite = 0o002
+	// groupRead is S_IRGRP: readable by the file's group (with a Linux ACL, its mask).
+	groupRead = 0o040
+	// otherRead is S_IROTH: readable by every other user.
+	otherRead = 0o004
 	// maxSymbolicLinks is the kernel's own limit on symbolic links followed in one lookup.
 	maxSymbolicLinks = 40
 )
@@ -226,7 +247,7 @@ type unixReadLinkFunc func(path string) (target string, ok bool, err error)
 
 // resolveTrusted decides whether a key file's path on Linux or macOS can be trusted: it resolves
 // the path the way the kernel would, from "/", checking everything it passes through, and returns
-// the resolved path, which contains no symbolic links. Every directory and the file itself must be
+// the resolved path, which contains no symbolic links, with the file's status as checked. Every directory and the file itself must be
 // owned by root or a KeyFileTrust user, must not be writable by others, and may be writable by its
 // group only if that is a KeyFileTrust group. On Linux, a group-writable one may also carry a POSIX
 // access ACL only if every named user and group it lets write is trusted too (the group-write bit is
@@ -246,20 +267,21 @@ type unixReadLinkFunc func(path string) (target string, ok bool, err error)
 // It returns a *KeyFileError unwrapping to fs.ErrNotExist when nothing is at the path or a
 // directory on it is missing, and to ErrUntrusted when a component is not trusted or the path isn't
 // a regular file; an error wrapping fs.ErrInvalid when path is not absolute.
-func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, readLink unixReadLinkFunc) (string, error) {
+func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, readLink unixReadLinkFunc) (string, unixFileStatus, error) {
+	var none unixFileStatus
 	if !strings.HasPrefix(path, "/") {
-		return "", fmt.Errorf("securefile: '%s' is not an absolute path: %w", path, fs.ErrInvalid)
+		return "", none, fmt.Errorf("securefile: '%s' is not an absolute path: %w", path, fs.ErrInvalid)
 	}
 
 	root, found, err := getStatus("/")
 	if err != nil {
-		return "", err
+		return "", none, err
 	}
 	if !found {
-		return "", keyFileError(ErrUntrusted, path, "'/' could not be examined.")
+		return "", none, keyFileError(ErrUntrusted, path, "'/' could not be examined.")
 	}
 	if err := requireTrusted("/", root, trust, path); err != nil {
-		return "", err
+		return "", none, err
 	}
 
 	// A stack of the components still to resolve, the next one last.
@@ -267,17 +289,20 @@ func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, r
 	pending = pushComponents(pending, path)
 	resolved := "/"
 	resolvedType := unixDirectory
+	var resolvedStatus unixFileStatus
 	linksFollowed := 0
 
 	for len(pending) > 0 {
 		name := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if name == "" || name == "." {
-			continue
+		// Checked before an empty or "." component is skipped: as for the kernel, which answers
+		// ENOTDIR, '/x/file/', '/x/file/.' and '/x/file//' run through a file, not to it.
+		if resolvedType != unixDirectory {
+			return "", none, keyFileError(fs.ErrNotExist, path, "'%s' runs through '%s', which is not a directory.", path, resolved)
 		}
 
-		if resolvedType != unixDirectory {
-			return "", keyFileError(fs.ErrNotExist, path, "'%s' runs through '%s', which is not a directory.", path, resolved)
+		if name == "" || name == "." {
+			continue
 		}
 
 		if name == ".." {
@@ -292,28 +317,28 @@ func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, r
 		}
 		status, found, err := getStatus(candidate)
 		if err != nil {
-			return "", err
+			return "", none, err
 		}
 		if !found {
-			return "", keyFileError(fs.ErrNotExist, path, "'%s' was not found ('%s' does not exist).", path, candidate)
+			return "", none, keyFileError(fs.ErrNotExist, path, "'%s' was not found ('%s' does not exist).", path, candidate)
 		}
 
 		if status.fileType == unixSymbolicLink {
 			if !trust.isTrustedUser(status.ownerID) {
-				return "", untrustedUnix(path, "'%s' is a symbolic link owned by uid %d, and only links owned by root or a trusted user are followed",
+				return "", none, untrustedUnix(path, "'%s' is a symbolic link owned by uid %d, and only links owned by root or a trusted user are followed",
 					candidate, status.ownerID)
 			}
 			linksFollowed++
 			if linksFollowed > maxSymbolicLinks {
-				return "", untrustedUnix(path, "it follows more than %d symbolic links", maxSymbolicLinks)
+				return "", none, untrustedUnix(path, "it follows more than %d symbolic links", maxSymbolicLinks)
 			}
 
 			target, ok, err := readLink(candidate)
 			if err != nil {
-				return "", err
+				return "", none, err
 			}
 			if !ok {
-				return "", untrustedUnix(path, "'%s' could not be read as a symbolic link", candidate)
+				return "", none, untrustedUnix(path, "'%s' could not be read as a symbolic link", candidate)
 			}
 			if strings.HasPrefix(target, "/") {
 				resolved = "/"
@@ -323,16 +348,17 @@ func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, r
 		}
 
 		if err := requireTrusted(candidate, status, trust, path); err != nil {
-			return "", err
+			return "", none, err
 		}
 		resolved = candidate
 		resolvedType = status.fileType
+		resolvedStatus = status
 	}
 
 	if resolvedType != unixRegularFile {
-		return "", untrustedUnix(path, "it resolves to '%s', which is not a regular file", resolved)
+		return "", none, untrustedUnix(path, "it resolves to '%s', which is not a regular file", resolved)
 	}
-	return resolved, nil
+	return resolved, resolvedStatus, nil
 }
 
 func requireTrusted(candidate string, status unixFileStatus, trust KeyFileTrust, path string) error {
@@ -375,6 +401,56 @@ func requireTrusted(candidate string, status unixFileStatus, trust KeyFileTrust,
 		}
 	}
 	return nil
+}
+
+// requireSameFile refuses an opened file (opened, from fstat) that isn't the one resolveTrusted
+// checked (checked, from lstat): another file, or the same one with another owner, group or mode.
+// Nobody untrusted can change either between the check and the open - every folder on the path is
+// theirs alone - so this holds only if a rule above has a gap, which it turns from a race into a
+// refusal.
+func requireSameFile(checked, opened unixFileStatus, resolved, path string) error {
+	if opened.fileType != unixRegularFile {
+		return untrustedUnix(path, "'%s' is no longer a regular file", resolved)
+	}
+	if opened.device != checked.device || opened.inode != checked.inode {
+		return untrustedUnix(path, "'%s' was replaced by another file after it was checked", resolved)
+	}
+	if opened.ownerID != checked.ownerID || opened.groupID != checked.groupID || opened.mode != checked.mode {
+		return untrustedUnix(path, "the owner, group or mode of '%s' changed after it was checked", resolved)
+	}
+	return nil
+}
+
+// requirePrivate refuses a secret file, under KeyFileTrust.RequirePrivateSecrets, that anyone but
+// root, a trusted user, the account this process runs as (processUID), or a group
+// mayReadSecretAsGroup accepts may read: by the mode's other or group read bits, or an ACL entry in
+// readers. status is the opened file's (fstat). On Linux the group bits of a file with an ACL are
+// its mask, which caps every named entry, so the file's group is held to them whatever its own
+// entry grants: that can only refuse more.
+func requirePrivate(status unixFileStatus, readers []aclWriter, trust KeyFileTrust, processUID uint32, path string) error {
+	if status.mode&otherRead != 0 {
+		return unreadableRequired(path, "it is readable by every user (mode %04o)", status.mode)
+	}
+	if status.mode&groupRead != 0 && !trust.mayReadSecretAsGroup(status.groupID) {
+		return unreadableRequired(path, "it is readable by group %d, which is neither root's, a trusted group nor a secret reader group", status.groupID)
+	}
+	for _, reader := range readers {
+		if reader.group && !trust.mayReadSecretAsGroup(reader.id) {
+			return unreadableRequired(path, "its access ACL lets group %d read it, which is neither root's, a trusted group nor a secret reader group", reader.id)
+		}
+		if !reader.group && !trust.isTrustedUser(reader.id) && reader.id != processUID {
+			return unreadableRequired(path, "its access ACL lets uid %d read it, which is neither root, a trusted user nor this process's", reader.id)
+		}
+	}
+	return nil
+}
+
+// unreadableRequired is the refusal of a secret file others may read, under
+// KeyFileTrust.RequirePrivateSecrets.
+func unreadableRequired(path, format string, args ...any) *KeyFileError {
+	return keyFileError(ErrUntrusted, path,
+		"'%s' is not private: %s. Make it readable only by its owner, root, and the group the service reads it through "+
+			"(KeyFileTrustOptions.SecretReaderUnixGroupIDs), or turn off RequirePrivateSecrets.", path, fmt.Sprintf(format, args...))
 }
 
 // untrustedUnix is the refusal of a file - a key file, or one ReadTrustedFile reads - whose location

@@ -291,3 +291,26 @@ func TestNew_RefusesANilClient(t *testing.T) {
 		t.Fatalf("New: %v; want ErrInvalidArgument", err)
 	}
 }
+
+// A response for another secret is refused, and nothing from it is written.
+func TestAResponseForAnotherSecret_IsRefused_AndNothingIsKept(t *testing.T) {
+	for _, body := range []string{
+		`{"Name":"other","SecretString":"s3cret"}`,
+		`{"Name":"ITEM","SecretString":"s3cret"}`,
+		`{"Name":"item","Name":"item","SecretString":"s3cret"}`,
+		`{"SecretString":"s3cret"}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			fake := newFakeSecretsManager(t)
+			fake.rawBody = &body
+			w := newWriter(t, fake.client(), pipelinetest.NewProtector(t), "item")
+
+			if err := w.PullSecrets(t.Context()); !errors.Is(err, ErrInvalidResponse) || strings.Contains(err.Error(), "s3cret") {
+				t.Fatalf("PullSecrets: %v; want ErrInvalidResponse", err)
+			}
+			if len(w.ProtectedSecrets()) != 0 {
+				t.Fatal("something was kept")
+			}
+		})
+	}
+}

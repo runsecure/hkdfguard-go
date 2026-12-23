@@ -66,10 +66,18 @@ func integrationCache(t *testing.T) *cache.RemoteCache {
 		config.Address = address
 	}
 	config.DisableRedirects = true
+	// The test's CA is the developer's own file, read here as given; a deployment names its CA file
+	// (or VAULT_CACERT does) for ConfigureTLS to read through securefile.
+	var tlsOptions TLSOptions
 	if path := os.Getenv(caCertVariable); path != "" {
-		if err := config.ConfigureTLS(&api.TLSConfig{CACert: path}); err != nil {
+		caPEM, err := os.ReadFile(path)
+		if err != nil {
 			t.Fatalf("%s: %v", caCertVariable, err)
 		}
+		tlsOptions.CACertPEM = caPEM
+	}
+	if err := ConfigureTLS(t.Context(), config, tlsOptions); err != nil {
+		t.Fatal(err)
 	}
 	client, err := api.NewClient(config)
 	if err != nil {

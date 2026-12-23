@@ -554,3 +554,30 @@ func TestTheDefaults_MakeNoCallUntilASecretIsRequested(t *testing.T) {
 	}
 	missing(t, c, "not:a:secret")
 }
+
+// A response for another secret is refused, and nothing from it is cached: the next lookup fetches
+// again.
+func TestAResponseForAnotherSecret_IsRefused_AndNothingIsCached(t *testing.T) {
+	for _, body := range []string{
+		`{"Name":"other","SecretString":"s3cret"}`,
+		`{"Name":"ITEM","SecretString":"s3cret"}`,
+		`{"SecretString":"s3cret"}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			c, fake := newCache(t)
+			fake.rawBody = &body
+
+			_, err := c.Decrypt(t.Context(), "item", make([]byte, 16))
+			if !errors.Is(err, ErrInvalidResponse) || strings.Contains(err.Error(), "s3cret") {
+				t.Fatalf("got %v; want ErrInvalidResponse", err)
+			}
+
+			fake.rawBody = nil
+			fake.setString("item", "right")
+			result := make([]byte, 16)
+			if n, err := c.Decrypt(t.Context(), "item", result); err != nil || string(result[:n]) != "right" {
+				t.Fatalf("after: %q, %v; want the secret fetched again", result[:n], err)
+			}
+		})
+	}
+}

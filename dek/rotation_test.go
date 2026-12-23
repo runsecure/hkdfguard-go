@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/diagnostics"
 )
 
 // rotatingRing builds a ring with ephemeral key 1 whose rotations the test drives with tick.
@@ -25,7 +26,7 @@ func newRotatingRing(t *testing.T, mutate func(*Config)) *rotatingRing {
 	logger, logs := newCapturingLogger()
 	r := &rotatingRing{factory: &recordingFactory{t: t}, logs: logs, ticks: make(chan time.Time), rotated: make(chan struct{}, 16)}
 	config := baseConfig(r.factory)
-	config.EphemeralKeys = []int{1}
+	config.EphemeralKeys = ephemeral(1)
 	config.Logger = logger
 	config.rotationTicks = r.ticks
 	config.afterRotate = func() { r.rotated <- struct{}{} }
@@ -83,13 +84,13 @@ func TestRotation_AddsAFreshCurrentVersionEachInterval_AndOldValuesStillDecrypt(
 func TestRotation_NeverRunsOnAKeyFileRing_OrWhenDisabled(t *testing.T) {
 	f := &recordingFactory{t: t}
 	config := baseConfig(f)
-	config.KeyFiles = map[int]string{4: writeKeyFile(t, []byte("wrapped"))}
+	config.KeyFiles = []KeyFile{{Version: 4, Path: "/etc/hkdfguard/keys/orders/key.v4"}}
 	if _, ok := mustBuild(t, config).EphemeralKeyRotationInterval(); ok {
 		t.Error("a key-file ring rotates")
 	}
 
 	config = baseConfig(f)
-	config.EphemeralKeys = []int{1}
+	config.EphemeralKeys = ephemeral(1)
 	config.DisableEphemeralKeyRotation = true
 	if _, ok := mustBuild(t, config).EphemeralKeyRotationInterval(); ok {
 		t.Error("rotation was not disabled")
@@ -135,7 +136,7 @@ func TestRotation_AtTheLastVersion_RefusesWithoutCreatingAKey(t *testing.T) {
 	_ = ring.Add(bg, math.MaxInt32, key)
 	created := len(ring.factory.providers())
 
-	if ring.rotation.rotate(context.Background()) {
+	if ring.rotation.rotate(context.Background(), diagnostics.TriggerSchedule, nil) {
 		t.Fatal("rotated past the last version")
 	}
 	if len(ring.factory.providers()) != created {
@@ -151,10 +152,13 @@ func TestClose_StopsTheRotation(t *testing.T) {
 
 	_ = ring.Close()
 
+	if ring.rotation.ctx.Err() == nil {
+		t.Error("the rotation was not stopped")
+	}
 	select {
-	case <-ring.rotation.done:
-	default:
-		t.Error("the rotation goroutine is still running")
+	case ring.ticks <- time.Now():
+		t.Error("the rotation loop still takes ticks")
+	case <-time.After(20 * time.Millisecond):
 	}
 }
 
@@ -192,7 +196,7 @@ func TestRetire_KeepsASupersededKeyForItsRetention_ThenClosesAndRemovesIt(t *tes
 
 func TestRetire_NeverTouchesKeyFileVersionsOrTheCurrentKey(t *testing.T) {
 	ring := newRotatingRing(t, func(c *Config) {
-		c.KeyFiles = map[int]string{0: writeKeyFile(t, []byte("wrapped"))}
+		c.KeyFiles = []KeyFile{{Version: 0, Path: "/etc/hkdfguard/keys/orders/key.v0"}}
 		c.EphemeralKeyRetention = time.Minute
 	})
 	ring.tick(t)

@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/subtle"
 	"encoding/asn1"
 	"fmt"
 	"io"
@@ -86,6 +87,9 @@ func (k *ncryptKey) ecdsa(public *ecdsa.PublicKey) privateKey {
 		public:  public,
 		release: k.close,
 		sign: func(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+			if hash := opts.HashFunc(); hash != 0 && !knownHash(hash) {
+				return nil, fmt.Errorf("%w: signing a %v digest with a CNG key", ErrUnsupported, hash)
+			}
 			if opts.HashFunc() != 0 && len(digest) != opts.HashFunc().Size() {
 				return nil, fmt.Errorf("certificate: the digest is %d bytes, not %v's %d", len(digest), opts.HashFunc(), opts.HashFunc().Size())
 			}
@@ -105,7 +109,8 @@ func (k *ncryptKey) ecdsa(public *ecdsa.PublicKey) privateKey {
 	})
 }
 
-// cngHashName is the CNG algorithm identifier for a hash, as padding information names it.
+// cngHashName is the CNG algorithm identifier for a hash, as padding information names it. SHA-1
+// is for OAEP decryption only: closableKey.Sign refuses a SHA-1 (or MD5) signature first.
 func cngHashName(hash crypto.Hash) (string, error) {
 	switch hash {
 	case crypto.SHA1:
@@ -116,14 +121,15 @@ func cngHashName(hash crypto.Hash) (string, error) {
 		return "SHA384", nil
 	case crypto.SHA512:
 		return "SHA512", nil
-	case crypto.MD5:
-		return "MD5", nil
 	}
-	return "", fmt.Errorf("%w: signing a %v digest with a CNG key", ErrUnsupported, hash)
+	return "", fmt.Errorf("%w: a %v digest with a CNG key", ErrUnsupported, hash)
 }
 
 func (k *ncryptKey) signRSA(public *rsa.PublicKey, size int, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
 	hash := opts.HashFunc()
+	if hash != 0 && !knownHash(hash) {
+		return nil, fmt.Errorf("%w: signing a %v digest with a CNG key", ErrUnsupported, hash)
+	}
 	if hash != 0 && len(digest) != hash.Size() {
 		return nil, fmt.Errorf("certificate: the digest is %d bytes, not %v's %d", len(digest), hash, hash.Size())
 	}
@@ -151,15 +157,14 @@ func (k *ncryptKey) signRSA(public *rsa.PublicKey, size int, digest []byte, opts
 		return signature, err
 	}
 
-	// PKCS #1 v1.5, its DigestInfo naming the hash - or none, for the MD5+SHA1 of TLS 1.0 and 1.1.
-	info := &bcryptPKCS1PaddingInfo{}
-	if hash != crypto.MD5SHA1 {
-		name, err := cngHashName(hash)
-		if err != nil {
-			return nil, err
-		}
-		info.algID, _ = windows.UTF16PtrFromString(name)
+	// PKCS #1 v1.5, its DigestInfo naming the hash. (Without one, for the MD5+SHA1 of TLS 1.0 and
+	// 1.1, closableKey.Sign has refused it.)
+	name, err := cngHashName(hash)
+	if err != nil {
+		return nil, err
 	}
+	info := &bcryptPKCS1PaddingInfo{}
+	info.algID, _ = windows.UTF16PtrFromString(name)
 	signature, err := k.signHash(unsafe.Pointer(info), digest, bcryptPadPKCS1, size)
 	runtime.KeepAlive(info)
 	return signature, err
@@ -207,21 +212,36 @@ func (k *ncryptKey) decryptRSA(size int, ciphertext []byte, opts crypto.Decrypte
 		return plaintext, err
 
 	case nil, *rsa.PKCS1v15DecryptOptions:
-		plaintext, err := k.decryptData(nil, ciphertext, bcryptPadPKCS1, size)
-		// With a SessionKeyLen, a padding failure gives a random key, not an error, as
-		// rsa.PrivateKey.Decrypt does: crypto/tls's RSA key exchange must not reveal which failed.
 		if pkcs1, ok := o.(*rsa.PKCS1v15DecryptOptions); ok && pkcs1.SessionKeyLen > 0 {
-			if err != nil || len(plaintext) != pkcs1.SessionKeyLen {
-				key := make([]byte, pkcs1.SessionKeyLen)
-				if _, randErr := io.ReadFull(rand.Reader, key); randErr != nil {
-					return nil, randErr
-				}
-				return key, nil
-			}
+			return k.decryptSessionKey(size, ciphertext, pkcs1.SessionKeyLen)
 		}
-		return plaintext, err
+		return k.decryptData(nil, ciphertext, bcryptPadPKCS1, size)
 	}
 	return nil, fmt.Errorf("%w: decrypting with %T", ErrUnsupported, opts)
+}
+
+// decryptSessionKey is a PKCS #1 v1.5 decryption with a SessionKeyLen, as
+// rsa.DecryptPKCS1v15SessionKey makes it: a padding failure, or a key of another length, gives a
+// random key of keyLength bytes rather than an error, and the same work is done either way - the
+// random key is read before decrypting, and chosen without a branch (sessionKey) - so crypto/tls's
+// RSA key exchange doesn't reveal which happened. How long NCryptDecrypt itself takes to fail is
+// CNG's.
+func (k *ncryptKey) decryptSessionKey(size int, ciphertext []byte, keyLength int) ([]byte, error) {
+	if len(ciphertext) == 0 {
+		return nil, fmt.Errorf("certificate: an empty ciphertext")
+	}
+	key := make([]byte, keyLength)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		return nil, err
+	}
+	if keyLength > size {
+		return key, nil // never the decrypted key: it can't be that long (public, from the key's size)
+	}
+	buffer := make([]byte, size)
+	defer clear(buffer)
+	written, status := k.decryptInto(nil, ciphertext, bcryptPadPKCS1, buffer)
+	succeeded := subtle.ConstantTimeEq(int32(status), 0)
+	return sessionKey(key, buffer, int(written), succeeded), nil
 }
 
 // decryptData decrypts ciphertext with NCryptDecrypt, into a buffer of size bytes.
@@ -230,10 +250,7 @@ func (k *ncryptKey) decryptData(paddingInfo unsafe.Pointer, ciphertext []byte, f
 		return nil, fmt.Errorf("certificate: an empty ciphertext")
 	}
 	plaintext := make([]byte, size)
-	var written uint32
-	status, _, _ := procNCryptDecrypt.Call(uintptr(k.handle), uintptr(unsafe.Pointer(&ciphertext[0])), uintptr(len(ciphertext)),
-		uintptr(paddingInfo), uintptr(unsafe.Pointer(&plaintext[0])), uintptr(len(plaintext)), uintptr(unsafe.Pointer(&written)),
-		uintptr(flags|ncryptSilentFlag))
+	written, status := k.decryptInto(paddingInfo, ciphertext, flags, plaintext)
 	if status != 0 {
 		clear(plaintext)
 		return nil, fmt.Errorf("certificate: NCryptDecrypt: %w", windows.Errno(status))
@@ -241,3 +258,18 @@ func (k *ncryptKey) decryptData(paddingInfo unsafe.Pointer, ciphertext []byte, f
 	clear(plaintext[written:])
 	return plaintext[:written], nil
 }
+
+// decryptInto is NCryptDecrypt of a non-empty ciphertext into buffer: the bytes written, and its
+// status, 0 on success. The bytes written are at most len(buffer), as CNG reports a buffer too
+// small as a failure.
+func (k *ncryptKey) decryptInto(paddingInfo unsafe.Pointer, ciphertext []byte, flags uint32, buffer []byte) (uint32, uint32) {
+	var written uint32
+	status, _, _ := procNCryptDecrypt.Call(uintptr(k.handle), uintptr(unsafe.Pointer(&ciphertext[0])), uintptr(len(ciphertext)),
+		uintptr(paddingInfo), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), uintptr(unsafe.Pointer(&written)),
+		uintptr(flags|ncryptSilentFlag))
+	return min(written, uint32(len(buffer))), uint32(status)
+}
+
+// knownHash reports whether hash is one of crypto's hash values, whose size crypto.Hash.Size knows:
+// it panics for any other, and a signer's caller chooses the hash.
+func knownHash(hash crypto.Hash) bool { return hash >= crypto.MD4 && hash <= crypto.BLAKE2b_512 }

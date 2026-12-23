@@ -4,9 +4,8 @@ import (
 	"context"
 	"log"
 
-	secretmanager "cloud.google.com/go/secretmanager/apiv1"
-
-	"github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256"
+	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/cryptoprovider/managed"
 	"github.com/runsecure/hkdfguard-go/dek"
 	"github.com/runsecure/hkdfguard-go/pipeline/googlesecretmanager"
 )
@@ -14,18 +13,15 @@ import (
 // A pipeline pulling three secrets and writing them as files for cache/filepersecret.
 func ExampleNew() {
 	ctx := context.Background()
-	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3)
+	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3, hkdfguard.DefaultAeadAlgorithm)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer protector.Close()
-	client, err := secretmanager.NewClient(ctx) // Application Default Credentials: Workload Identity on GKE
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer client.Close()
-	writer, err := googlesecretmanager.New(client, "my-project", protector,
-		[]string{"db-login#username", "db-login#password", "api-key"})
+	// The writer makes its own client - here with Application Default Credentials: Workload Identity
+	// on GKE - and closes it when it is closed.
+	writer, err := googlesecretmanager.New(ctx, "my-project", protector,
+		[]string{"db-login#username", "db-login#password", "api-key"}, googlesecretmanager.Options{})
 	if err != nil {
 		log.Fatal(err)
 	}

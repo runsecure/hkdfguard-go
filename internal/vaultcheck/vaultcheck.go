@@ -7,25 +7,36 @@ package vaultcheck
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
+	"time"
+
+	"github.com/runsecure/hkdfguard-go/internal/vaulttls"
 )
 
 // Check returns why a module's New refuses the *api.Client client - whose address is address, and
 // whose configuration's HttpClient httpClient returns - and the KV engine's mountPath: the first of
-// Address, SRVLookup, TLSVerification, Redirects (unless allowRedirects) and MountPath to refuse; ""
-// when none does.
+// Address, Proxy, SRVLookup, TLSVerification, TLSFiles, Redirects (unless allowRedirects) and
+// MountPath to refuse; "" when none does.
 func Check(address string, client any, httpClient func() *http.Client, allowRedirects bool, mountPath string) string {
 	reason := Address(address)
+	if reason == "" {
+		reason = Proxy(address, client, httpClient())
+	}
 	if reason == "" {
 		reason = SRVLookup(address, client)
 	}
 	if reason == "" {
 		reason = TLSVerification(httpClient())
+	}
+	if reason == "" {
+		reason = TLSFiles(httpClient())
 	}
 	if reason == "" && !allowRedirects {
 		reason = Redirects(client, httpClient)
@@ -41,19 +52,91 @@ func Check(address string, client any, httpClient func() *http.Client, allowRedi
 // a fragment. A client whose address is a Unix socket (unix://, a local Vault Agent's listener)
 // reports it as http://localhost, and is accepted: the token never leaves the host, and the socket's
 // file permissions decide who listens on it.
+//
+// Loopback is a loopback IP address, or localhost when every address it resolves to is loopback: a
+// hosts file or resolver that sends localhost elsewhere would otherwise carry the token off the
+// host in the clear. The name is resolved again when the client connects, so prefer the IP address.
+//
+// No message quotes the address whole: it can hold credentials (VAULT_ADDR is often set by hand).
+// One that can't be parsed isn't quoted at all; any other is named by scheme, host and path alone.
 func Address(address string) string {
 	u, err := url.Parse(address)
 	if err != nil || u.Host == "" {
-		return fmt.Sprintf("the Vault client's address '%s' isn't absolute, e.g. https://vault.example.com:8200.", address)
+		return "the Vault client's address isn't absolute, e.g. https://vault.example.com:8200 (it isn't quoted here, since it may hold credentials)."
 	}
 	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname())) {
-		return fmt.Sprintf("the Vault client's address '%s' must be https; http is allowed only on a loopback address (a local Vault Agent or dev server), since every request carries a token.", address)
+		return fmt.Sprintf("the Vault client's address '%s' must be https; http is allowed only on a loopback address (a local Vault Agent or dev server; localhost only when it resolves to loopback alone), since every request carries a token.", Redact(u))
 	}
 	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return fmt.Sprintf("the Vault client's address '%s' must not hold credentials, a query or a fragment.", address)
+		return fmt.Sprintf("the Vault client's address '%s' must not hold credentials, a query or a fragment.", Redact(u))
 	}
 	return ""
 }
+
+// Redact is u's scheme, host and path: never its user information, query or fragment.
+func Redact(u *url.URL) string {
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+}
+
+// Proxy returns why a Vault client is refused for sending its plain-http requests through a proxy.
+// Address allows http only on loopback, on the ground that the token never leaves the host; a proxy
+// breaks that: the request, X-Vault-Token included, goes to the proxy in the clear, and the proxy's
+// answer is taken as the secret. The client's transport sets one from VAULT_PROXY_ADDR or
+// VAULT_HTTP_PROXY with http.ProxyURL, which - unlike http.ProxyFromEnvironment - doesn't exempt
+// loopback. Its Proxy function is asked for a request to address, and any proxy, or a failure to
+// answer (an error or a panic), refuses.
+//
+// An https address is accepted: a proxy sees only a CONNECT tunnel, and TLS verification is checked
+// separately. So is a Unix-socket client (unix://, which the client reports as http://localhost):
+// its transport dials the socket whatever proxy is set. Only a *http.Transport can be read - nil
+// means http.DefaultTransport; a RoundTripper of another type can't be seen into, and is accepted:
+// make sure it sends a loopback address no proxy.
+func Proxy(address string, client any, httpClient *http.Client) (reason string) {
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "http" {
+		return ""
+	}
+	if field := configField(client, "Address"); field.Kind() == reflect.String && strings.HasPrefix(field.String(), "unix://") {
+		return ""
+	}
+	var transport http.RoundTripper = http.DefaultTransport
+	if httpClient != nil && httpClient.Transport != nil {
+		transport = httpClient.Transport
+	}
+	t, ok := transport.(*http.Transport)
+	if !ok || t.Proxy == nil {
+		return ""
+	}
+
+	refuse := func(proxy string) string {
+		return fmt.Sprintf("the Vault client's address '%s' is plain http, and its transport sends it through a proxy%s (as VAULT_PROXY_ADDR, VAULT_HTTP_PROXY or HTTP_PROXY sets), which would carry the Vault token off the host in the clear. Unset the proxy for this client (NO_PROXY, or api.Config.HttpClient's Transport.Proxy), or use https.", Redact(u), proxy)
+	}
+	defer func() {
+		if recover() != nil {
+			reason = refuse(" (its Proxy function panicked, so where requests go can't be known)")
+		}
+	}()
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/v1/sys/health"}).String(), nil)
+	if err != nil {
+		return ""
+	}
+	proxy, err := t.Proxy(request)
+	switch {
+	case err != nil:
+		return refuse(" (its Proxy function failed, so where requests go can't be known)")
+	case proxy != nil:
+		return refuse(fmt.Sprintf(" '%s'", Redact(proxy)))
+	}
+	return ""
+}
+
+// lookupHost resolves a host name; tests replace it.
+var lookupHost = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+// resolveTimeout bounds resolving localhost.
+const resolveTimeout = 5 * time.Second
 
 // SRVLookup returns why the *api.Client client, whose address is address, is refused for choosing
 // the host its requests go to from DNS SRV records. With SRVLookup set (VAULT_SRV_LOOKUP) and no
@@ -71,11 +154,13 @@ func SRVLookup(address string, client any) string {
 	if field := configField(client, "SRVLookup"); field.Kind() != reflect.Bool || !field.Bool() {
 		return ""
 	}
-	return fmt.Sprintf("the Vault client looks its host up in DNS SRV records (SRVLookup, as VAULT_SRV_LOOKUP sets), which would send the Vault token to whatever host a DNS answer names for '%s'. Give the address its port, e.g. https://vault.example.com:8200, or turn SRV lookup off.", address)
+	return fmt.Sprintf("the Vault client looks its host up in DNS SRV records (SRVLookup, as VAULT_SRV_LOOKUP sets), which would send the Vault token to whatever host a DNS answer names for '%s'. Give the address its port, e.g. https://vault.example.com:8200, or turn SRV lookup off.", Redact(u))
 }
 
 // TLSVerification returns why a Vault client's HTTP client is refused for not verifying the server's
-// certificate: its transport's TLS configuration sets InsecureSkipVerify, as api.DefaultConfig does
+// certificate, or for accepting a TLS version below vaulttls.MinVersion (an explicit MinVersion
+// lower than TLS 1.2; unset is Go's default, which hashicorpvault.ConfigureTLS makes explicit):
+// its transport's TLS configuration sets InsecureSkipVerify, as api.DefaultConfig does
 // when VAULT_SKIP_VERIFY is set, or api.Config.ConfigureTLS with Insecure. Every request carries the
 // token, and a secret or a DEK, so an https address is worth no more than http without it: anyone
 // on the path could present any certificate. It is refused even for a loopback address, where it
@@ -89,18 +174,47 @@ func TLSVerification(httpClient *http.Client) string {
 	if httpClient != nil && httpClient.Transport != nil {
 		transport = httpClient.Transport
 	}
-	if t, ok := transport.(*http.Transport); ok && t.TLSClientConfig != nil && t.TLSClientConfig.InsecureSkipVerify {
+	t, ok := transport.(*http.Transport)
+	if !ok || t.TLSClientConfig == nil {
+		return ""
+	}
+	if t.TLSClientConfig.InsecureSkipVerify {
 		return "the Vault client doesn't verify the server's TLS certificate (InsecureSkipVerify, as VAULT_SKIP_VERIFY or api.Config.ConfigureTLS with Insecure sets), so anyone on the network path could receive the token and every secret or DEK. Unset VAULT_SKIP_VERIFY and give the client the CA that issued Vault's certificate (VAULT_CACERT) instead."
+	}
+	if version := t.TLSClientConfig.MinVersion; version != 0 && version < vaulttls.MinVersion {
+		return fmt.Sprintf("the Vault client accepts %s (its TLS MinVersion), below the TLS 1.2 every request - each carrying the token, and a secret or a DEK - needs. Leave MinVersion unset, or set it to tls.VersionTLS12 or higher; hashicorpvault.ConfigureTLS raises it.", tls.VersionName(version))
 	}
 	return ""
 }
 
+// TLSFiles returns why a Vault client's HTTP client is refused for TLS settings - a CA pool or a
+// client certificate - that hashicorpvault.ConfigureTLS didn't load (see vaulttls.Check): they were
+// read from files no one checked only a trusted account could write.
+func TLSFiles(httpClient *http.Client) string {
+	return vaulttls.Check(httpClient, "hashicorpvault.ConfigureTLS")
+}
+
+// isLoopback reports whether host is a loopback IP address, or localhost resolving to loopback
+// addresses only.
 func isLoopback(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if !strings.EqualFold(host, "localhost") {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
+	defer cancel()
+	addresses, err := lookupHost(ctx, host)
+	if err != nil || len(addresses) == 0 {
+		return false
+	}
+	for _, address := range addresses {
+		if !address.IP.IsLoopback() {
+			return false
+		}
+	}
+	return true
 }
 
 // Redirects returns why a Vault client is refused for following a redirect, which would carry
@@ -196,4 +310,30 @@ func IsValidPath(path string) bool {
 		}
 	}
 	return true
+}
+
+// IsMissingSecretBody reports whether body, the body of a 404 answer, is Vault's own answer for
+// "nothing at this path": a JSON object with an "errors" array that is empty, or - for a KV version
+// 2 secret whose latest version is deleted or destroyed - one with no errors whose "data" object
+// holds a "metadata" object. Anything else, such as {}, null, or a gateway's or another service's
+// JSON, is not: a 404 from something other than Vault's KV engine must fail the lookup, not report
+// the secret missing and let a later source answer. Member names are matched exactly.
+func IsMissingSecretBody(body []byte) bool {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil || top == nil {
+		return false
+	}
+	if raw, ok := top["errors"]; ok {
+		var errs []json.RawMessage
+		if json.Unmarshal(raw, &errs) != nil || errs == nil || len(errs) != 0 {
+			return false
+		}
+		return true
+	}
+	var data map[string]json.RawMessage
+	if json.Unmarshal(top["data"], &data) != nil || data == nil {
+		return false
+	}
+	var metadata map[string]json.RawMessage
+	return json.Unmarshal(data["metadata"], &metadata) == nil && metadata != nil
 }

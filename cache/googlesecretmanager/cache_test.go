@@ -228,7 +228,7 @@ func TestAResponseForAnotherSecret_IsRefused_AndZeroed(t *testing.T) {
 }
 
 func TestANilResponse_IsRefused(t *testing.T) {
-	c, err := New(clientFunc(func(context.Context, *secretmanagerpb.AccessSecretVersionRequest) (*secretmanagerpb.AccessSecretVersionResponse, error) {
+	c, err := newCacheWithClient(clientFunc(func(context.Context, *secretmanagerpb.AccessSecretVersionRequest) (*secretmanagerpb.AccessSecretVersionResponse, error) {
 		return nil, nil
 	}), testProjectID, newRing(t), Options{})
 	if err != nil {
@@ -297,7 +297,7 @@ func TestAGoogleFailure_Propagates_AndIsRetriedOnTheNextLookup(t *testing.T) {
 
 func TestAFailureOtherThanAStatus_Propagates(t *testing.T) {
 	cause := errors.New("no credentials")
-	c, err := New(clientFunc(func(context.Context, *secretmanagerpb.AccessSecretVersionRequest) (*secretmanagerpb.AccessSecretVersionResponse, error) {
+	c, err := newCacheWithClient(clientFunc(func(context.Context, *secretmanagerpb.AccessSecretVersionRequest) (*secretmanagerpb.AccessSecretVersionResponse, error) {
 		return nil, cause
 	}), testProjectID, newRing(t), Options{})
 	if err != nil {
@@ -451,7 +451,7 @@ func TestNew_RejectsMissingArguments_AndProjectIDsThatCouldChangeTheResourcePath
 
 	for _, tc := range []struct {
 		name    string
-		client  Client
+		client  secretClient
 		project string
 		ring    hkdfguard.KeyRing
 	}{
@@ -462,14 +462,14 @@ func TestNew_RejectsMissingArguments_AndProjectIDsThatCouldChangeTheResourcePath
 		{"a space", stub, "my project", ring},
 		{"not ASCII", stub, "projét", ring},
 	} {
-		if _, err := New(tc.client, tc.project, tc.ring, Options{}); !errors.Is(err, ErrInvalidArgument) {
+		if _, err := newCacheWithClient(tc.client, tc.project, tc.ring, Options{}); !errors.Is(err, ErrInvalidArgument) {
 			t.Errorf("%s: got %v; want ErrInvalidArgument", tc.name, err)
 		}
 	}
 
 	// A project number, and a legacy domain-scoped ID, are both fine.
 	for _, project := range []string{"123456789012", "example.com:my-project", "my-project"} {
-		if _, err := New(stub, project, ring, Options{}); err != nil {
+		if _, err := newCacheWithClient(stub, project, ring, Options{}); err != nil {
 			t.Errorf("%s: %v", project, err)
 		}
 	}
@@ -485,7 +485,7 @@ func TestCRC32C_MatchesTheCastagnoliCheckValue(t *testing.T) {
 
 func TestOverTheRealClient_ASecretRoundTrips_AMissingOneIsZero_AndAFailurePropagates(t *testing.T) {
 	fake := newFakeSecretManager().serve(t)
-	for transport, client := range map[string]Client{"gRPC": fake.client(t), "REST": fake.restClient(t)} {
+	for transport, client := range map[string]secretClient{"gRPC": fake.client(t), "REST": fake.restClient(t)} {
 		t.Run(transport, func(t *testing.T) {
 			c := newCacheOver(t, client, Options{})
 			fake.setString("App-Credentials", keyValueSecret)
@@ -537,7 +537,7 @@ func TestOverTheRealClient_AnEndedContext_FailsMatchingTheContextsError(t *testi
 	}
 }
 
-// clientFunc is a Client answering with a function.
+// clientFunc is a secretClient answering with a function.
 type clientFunc func(context.Context, *secretmanagerpb.AccessSecretVersionRequest) (*secretmanagerpb.AccessSecretVersionResponse, error)
 
 func (f clientFunc) AccessSecretVersion(ctx context.Context, request *secretmanagerpb.AccessSecretVersionRequest,

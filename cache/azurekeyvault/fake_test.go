@@ -1,6 +1,7 @@
 package azurekeyvault
 
 import (
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -41,7 +42,7 @@ type fakeVault struct {
 
 	failWith int    // when set, an authorized Get Secret is answered with this status and an error body
 	rawBody  string // when set, an authorized Get Secret is answered with this body as it is
-	okStatus int    // when set, a secret found is answered with this status rather than 200
+	okStatus int    // when set, a secret found, or rawBody, is answered with this status rather than 200
 	onGet    func() // runs inside every authorized Get Secret before it answers, e.g. to hold it open
 }
 
@@ -108,7 +109,7 @@ func (v *fakeVault) Do(req *http.Request) (*http.Response, error) {
 	case failWith != 0:
 		return respond(req, failWith, `{"error":{"code":"Forbidden","message":"Refused in a test."}}`), nil
 	case rawBody != "":
-		return respond(req, http.StatusOK, rawBody), nil
+		return respond(req, cmp.Or(okStatus, http.StatusOK), rawBody), nil
 	case !found:
 		return respond(req, http.StatusNotFound,
 			fmt.Sprintf(`{"error":{"code":"SecretNotFound","message":"A secret with (name/id) %s was not found in this key vault."}}`, name)), nil
@@ -193,16 +194,28 @@ func newTestKey(t *testing.T) *testKey {
 	return &testKey{aead: aead}
 }
 
-func (k *testKey) Encrypt(_ context.Context, plaintext, aad []byte) ([]byte, error) {
-	defer hkdfguard.Wipe(plaintext)
-	return k.aead.Seal(nil, nil, plaintext, aad), nil
+func (k *testKey) Algorithm() hkdfguard.AeadAlgorithm { return hkdfguard.AES256GCM }
+
+func (k *testKey) ValueBufferLength(n int) int { return hkdfguard.AeadValueLength(n) }
+
+func (k *testKey) Encrypt(ctx context.Context, plaintext, aad []byte) ([]byte, error) {
+	value := make([]byte, k.ValueBufferLength(len(plaintext)))
+	n, err := k.EncryptTo(ctx, plaintext, aad, value)
+	return value[:n:n], err
 }
 
-func (k *testKey) Decrypt(_ context.Context, ciphertext, aad, result []byte) (int, error) {
-	if len(ciphertext) < k.aead.Overhead() || len(result) < len(ciphertext)-k.aead.Overhead() {
+func (k *testKey) EncryptTo(_ context.Context, plaintext, aad, value []byte) (int, error) {
+	defer hkdfguard.Wipe(plaintext)
+	return hkdfguard.EncodeValue(k.aead.Seal(nil, nil, plaintext, aad), value), nil
+}
+
+func (k *testKey) Decrypt(_ context.Context, value, aad, result []byte) (int, error) {
+	sealed := make([]byte, len(value))
+	n, ok := hkdfguard.DecodeValue(value, sealed)
+	if !ok || n < k.aead.Overhead() || len(result) < n-k.aead.Overhead() {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}
-	out, err := k.aead.Open(result[:0], nil, ciphertext, aad)
+	out, err := k.aead.Open(result[:0], nil, sealed[:n], aad)
 	if err != nil {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}

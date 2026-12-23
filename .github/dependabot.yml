@@ -20,14 +20,10 @@ updates:
       - /cache/googlesecretmanager
       - /cache/hashicorpvault
       - /cache/jsonsecretsfile
-      - /cryptoprovider/aesgcm256
+      - /cryptoprovider/managed
       - /integration
       - /integration/configurationresolver
-      - /keywrapping/awskms
-      - /keywrapping/azurekeyvault
-      - /keywrapping/googlekms
-      - /keywrapping/hashicorpvault
-      - /keywrapping/nativev1
+      - /native
       - /options/certificate
       - /pipeline
       - /pipeline/awssecretsmanager
@@ -35,7 +31,6 @@ updates:
       - /pipeline/googlesecretmanager
       - /pipeline/hashicorpvault
       - /securefile
-      - /systemdcredentials
     schedule:
       interval: weekly
     ignore:

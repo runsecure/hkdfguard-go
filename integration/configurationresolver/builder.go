@@ -86,6 +86,26 @@ func (b *ConfigurationResolverBuilder) AddProtectedCache(cache hkdfguard.Protect
 	return b.AddValueProvider(provider)
 }
 
+// AddValuesOnlyValueProvider adds valueProvider as AddValueProvider does, wrapped in ValuesOnly:
+// its values are inserted as they are, whatever WithMaxResolutionDepth is.
+func (b *ConfigurationResolverBuilder) AddValuesOnlyValueProvider(valueProvider ValueProvider) *ConfigurationResolverBuilder {
+	if valueProvider == nil {
+		return b.fail(errors.New("configurationresolver: AddValuesOnlyValueProvider was given no value provider"))
+	}
+	return b.AddValueProvider(ValuesOnly(valueProvider))
+}
+
+// AddValuesOnlyProtectedCache adds a ProtectedCacheValueProvider over cache as AddProtectedCache
+// does, wrapped in ValuesOnly: its values are inserted as they are, whatever WithMaxResolutionDepth
+// is.
+func (b *ConfigurationResolverBuilder) AddValuesOnlyProtectedCache(cache hkdfguard.ProtectedReadOnlyCache) *ConfigurationResolverBuilder {
+	provider, err := NewProtectedCacheValueProvider(cache)
+	if err != nil {
+		return b.fail(err)
+	}
+	return b.AddValueProvider(ValuesOnly(provider))
+}
+
 // IgnoreUnresolvablePlaceholders sets whether an allowed key that no value provider has is copied
 // unchanged instead of failing.
 func (b *ConfigurationResolverBuilder) IgnoreUnresolvablePlaceholders(ignore bool) *ConfigurationResolverBuilder {

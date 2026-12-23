@@ -117,3 +117,47 @@ func TestAnUnknownAttribute_IsRenderedByItsOID(t *testing.T) {
 		t.Fatal("a broken subject parsed")
 	}
 }
+
+// Values compare ignoring ASCII case only: under Unicode folding 'ſ' (U+017F) is an 's' and the
+// Kelvin sign a 'k'.
+func TestASubject_IgnoresASCIICaseOnly(t *testing.T) {
+	c := certificateWithSubject(t, pkix.Name{CommonName: "service", Organization: []string{"Kontoso"}})
+	subject, err := subjectOf(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, configured := range []string{"CN=ſervice, O=Kontoso", "CN=service, O=\u212aontoso"} {
+		name, err := parseDistinguishedName(configured)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name.equalFold(subject) {
+			t.Errorf("%q matched %s", configured, subject)
+		}
+	}
+}
+
+// A certificate attribute whose value isn't a string type is rendered for messages, but never
+// matches, whatever the configured text.
+func TestANonTextAttributeValue_NeverMatches(t *testing.T) {
+	raw, err := asn1.Marshal(pkix.RDNSequence{
+		{{Type: asn1.ObjectIdentifier{2, 5, 4, 3}, Value: 42}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject, err := subjectOf(&x509.Certificate{RawSubject: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := subject.String(); got != "CN=42" {
+		t.Fatalf("rendered %q", got)
+	}
+	name, err := parseDistinguishedName("CN=42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name.equalFold(subject) || subject.equalFold(name) {
+		t.Error("an INTEGER value matched text")
+	}
+}

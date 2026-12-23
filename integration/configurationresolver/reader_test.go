@@ -380,3 +380,41 @@ func TestReadAllWiping_ZeroesEveryOutgrownBuffer(t *testing.T) {
 		}
 	}
 }
+
+// endlessReader fills every read and never ends.
+type endlessReader struct{}
+
+func (endlessReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'a'
+	}
+	return len(p), nil
+}
+
+// stalledReader returns no bytes and no error, forever.
+type stalledReader struct{ reads int }
+
+func (r *stalledReader) Read([]byte) (int, error) {
+	r.reads++
+	return 0, nil
+}
+
+// A source that never ends is refused at the cap, and one that stalls - no bytes and no error, read
+// after read - fails with io.ErrNoProgress, instead of either growing the buffer without bound or
+// spinning forever.
+func TestReadAllWiping_RefusesASourceThatNeverEnds_OrStalls(t *testing.T) {
+	got, err := readAllWiping(endlessReader{})
+	if err == nil || cap(got) != maxReadLength {
+		t.Errorf("endless source: %d bytes of %d, %v; want refused at the cap", len(got), cap(got), err)
+	}
+	stalled := &stalledReader{}
+	if _, err := readAllWiping(io.MultiReader(bytes.NewReader([]byte("${a}")), stalled)); !errors.Is(err, io.ErrNoProgress) {
+		t.Errorf("stalled source: %v; want io.ErrNoProgress", err)
+	}
+	if stalled.reads != maxEmptyReads {
+		t.Errorf("stalled source read %d times; want %d", stalled.reads, maxEmptyReads)
+	}
+	if _, err := mustDefaultTokenReader(t).ReadKeysFrom(&stalledReader{}); !errors.Is(err, io.ErrNoProgress) {
+		t.Errorf("ReadKeysFrom of a stalled source: %v; want io.ErrNoProgress", err)
+	}
+}

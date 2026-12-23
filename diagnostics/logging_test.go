@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
-	"time"
 )
 
 // capturingHandler records every slog record it is handed.
@@ -90,41 +89,6 @@ func TestOperationFailed_WritesAnErrorRecordCarryingTheError(t *testing.T) {
 	assertError(t, attrs, failure)
 }
 
-func TestKeyRefreshFailed_WritesAnErrorRecordWithTheCountPolicyAndError(t *testing.T) {
-	logger, h := newCapturingLogger(true)
-	failure := errors.New("KEK unavailable")
-
-	KeyRefreshFailed(context.Background(), logger, 2, "fail closed after 3 consecutive failures", failure)
-
-	r, attrs := single(t, h, slog.LevelError, 3)
-	if r.Message != "Background key refresh failed (2 consecutive). Policy: fail closed after 3 consecutive failures." {
-		t.Errorf("message = %q", r.Message)
-	}
-	assertError(t, attrs, failure)
-}
-
-func TestKeyAccessSuspended_WritesACriticalRecord(t *testing.T) {
-	logger, h := newCapturingLogger(true)
-
-	KeyAccessSuspended(context.Background(), logger, 3)
-
-	r, _ := single(t, h, LevelCritical, 4)
-	if !strings.HasPrefix(r.Message, "Key access suspended after 3 consecutive failed refreshes") {
-		t.Errorf("message = %q", r.Message)
-	}
-}
-
-func TestKeyAccessResumed_WritesAnInfoRecord(t *testing.T) {
-	logger, h := newCapturingLogger(true)
-
-	KeyAccessResumed(context.Background(), logger, 4)
-
-	r, _ := single(t, h, slog.LevelInfo, 5)
-	if r.Message != "Key access resumed: a background refresh succeeded after 4 consecutive failures." {
-		t.Errorf("message = %q", r.Message)
-	}
-}
-
 func TestEphemeralKeyRotated_WritesAnInfoRecordNamingTheNewVersion(t *testing.T) {
 	logger, h := newCapturingLogger(true)
 
@@ -182,7 +146,7 @@ func TestEncryptionBudgetWarning_WritesAWarnRecordWithCountAndLimit(t *testing.T
 	EncryptionBudgetWarning(context.Background(), logger, 100, 200)
 
 	r, attrs := single(t, h, slog.LevelWarn, 10)
-	if r.Message != "This key has performed 100 encryptions of its 200 AES-GCM limit; rotate it before the limit, when it stops encrypting." {
+	if r.Message != "This key has performed 100 encryptions of its 200 limit; rotate it before the limit, when it stops encrypting." {
 		t.Errorf("message = %q", r.Message)
 	}
 	if attrs[string(AttrEncryptionCount)].Int64() != 100 || attrs[string(AttrEncryptionLimit)].Int64() != 200 {
@@ -190,33 +154,41 @@ func TestEncryptionBudgetWarning_WritesAWarnRecordWithCountAndLimit(t *testing.T
 	}
 }
 
-func TestKeyFileAgeWarning_WritesAWarnRecordWithTheVersionPathAndDeadline(t *testing.T) {
+func TestEphemeralKeyRotationStarted_WritesAnInfoRecordNamingTheVersionAndReason(t *testing.T) {
 	logger, h := newCapturingLogger(true)
 
-	KeyFileAgeWarning(context.Background(), logger, 3, "/etc/app/key.v3", time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC))
+	EphemeralKeyRotationStarted(context.Background(), logger, 7, "budget spent")
 
-	r, attrs := single(t, h, slog.LevelWarn, 11)
-	if r.Message != "Key file '/etc/app/key.v3' (version 3) stops encrypting at 2027-01-02T00:00:00.000Z, when it reaches its maximum age; deploy a new key file at a higher version before then." {
+	r, attrs := single(t, h, slog.LevelInfo, 14)
+	if r.Message != "Early ephemeral key rotation started: version 7 can no longer encrypt (budget spent)." {
 		t.Errorf("message = %q", r.Message)
 	}
-	if attrs[LogKeyEventName].String() != "KeyFileAgeWarning" || attrs[string(AttrKeyVersion)].Int64() != 3 || attrs[LogKeyKeyFilePath].String() != "/etc/app/key.v3" {
+	if attrs[string(AttrKeyVersion)].Int64() != 7 {
 		t.Errorf("attributes = %v", attrs)
 	}
 }
 
-func TestKeyFileExpired_WritesACriticalRecordWithTheVersionAndPath(t *testing.T) {
-	logger, h := newCapturingLogger(true)
-
-	KeyFileExpired(context.Background(), logger, 3, "/etc/app/key.v3")
-
-	r, attrs := single(t, h, LevelCritical, 12)
-	if r.Message != "Key file '/etc/app/key.v3' (version 3) has passed its maximum age and no longer encrypts; values under it still decrypt. Deploy a new key file at a higher version." {
-		t.Errorf("message = %q", r.Message)
+func TestNativeKeyEvents_HaveTheirIDsAndLevels(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		log   func(*slog.Logger)
+		level slog.Level
+		id    int64
+		name  string
+	}{
+		{func(l *slog.Logger) { NativeKeyAccessSuspended(ctx, l, "k") }, LevelCritical, 15, "NativeKeyAccessSuspended"},
+		{func(l *slog.Logger) { NativeKeyAccessResumed(ctx, l, "k") }, slog.LevelInfo, 16, "NativeKeyAccessResumed"},
+		{func(l *slog.Logger) { NativeEncryptionLimitReached(ctx, l, "k") }, slog.LevelError, 17, "NativeEncryptionLimitReached"},
+		{func(l *slog.Logger) { NativeKeyRotationRequired(ctx, l, "k", "Rotate.") }, LevelCritical, 18, "NativeKeyRotationRequired"},
+		{func(l *slog.Logger) { NativePayloadExpired(ctx, l, "k") }, LevelCritical, 19, "NativePayloadExpired"},
+	} {
+		logger, h := newCapturingLogger(true)
+		c.log(logger)
+		r, attrs := single(t, h, c.level, c.id)
+		if attrs[LogKeyEventName].String() != c.name || !strings.Contains(r.Message, "k") {
+			t.Errorf("event %d: name %q, message %q", c.id, attrs[LogKeyEventName].String(), r.Message)
+		}
 	}
-	if attrs[LogKeyEventName].String() != "KeyFileExpired" || attrs[string(AttrKeyVersion)].Int64() != 3 || attrs[LogKeyKeyFilePath].String() != "/etc/app/key.v3" {
-		t.Errorf("attributes = %v", attrs)
-	}
-	assertError(t, attrs, nil)
 }
 
 func TestLogHelpers_WhenTheLevelIsDisabledOrTheLoggerIsNil_WriteNothing(t *testing.T) {
@@ -226,16 +198,17 @@ func TestLogHelpers_WhenTheLevelIsDisabledOrTheLoggerIsNil_WriteNothing(t *testi
 	for _, logger := range []*slog.Logger{disabled, nil} {
 		SensitiveOperationLogged(ctx, logger, SpanCacheAdd, "item")
 		OperationFailed(ctx, logger, SpanCacheAdd, errors.New("x"))
-		KeyRefreshFailed(ctx, logger, 1, "fail open", errors.New("x"))
-		KeyAccessSuspended(ctx, logger, 1)
-		KeyAccessResumed(ctx, logger, 1)
+		EphemeralKeyRotationStarted(ctx, logger, 1, "x")
+		NativeKeyAccessSuspended(ctx, logger, "k")
+		NativeKeyAccessResumed(ctx, logger, "k")
+		NativeEncryptionLimitReached(ctx, logger, "k")
+		NativeKeyRotationRequired(ctx, logger, "k", "r")
+		NativePayloadExpired(ctx, logger, "k")
 		EphemeralKeyRotated(ctx, logger, 1)
 		EphemeralKeyRotationFailed(ctx, logger, 1, errors.New("x"))
 		EphemeralKeyRetired(ctx, logger, 1)
 		EphemeralKeyRetirementFailed(ctx, logger, 1, errors.New("x"))
 		EncryptionBudgetWarning(ctx, logger, 1, 2)
-		KeyFileAgeWarning(ctx, logger, 1, "/k", time.Now())
-		KeyFileExpired(ctx, logger, 1, "/k")
 	}
 
 	if len(h.records) != 0 {

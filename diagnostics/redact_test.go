@@ -48,6 +48,26 @@ func TestLoggedError_WithSensitiveLoggingOff_RemovesEveryNameInEverySpelling(t *
 	}
 }
 
+// A wrapped SDK's or service's JSON error may quote a name escaped, and Go's %q may too.
+func TestLoggedError_RemovesJSONEscapedAndGoQuotedSpellings(t *testing.T) {
+	withSensitive(t, Cache, false)
+	for name, messages := range map[string][]string{
+		"prod/orders": {`{"error":"no secret \"prod\/orders\""}`, `{"error":"prod/orders not found"}`},
+		"my secret":   {`{"message":"my\u0020secret is gone"}`, `{"message":"my\u0020secret"}`},
+		"a<b&c":       {`{"m":"a\u003cb\u0026c"}`, `{"m":"a<b&c"}`},
+		"café/tab\t":  {`failed: "caf\u00e9\/tab\t"`, `{"m":"caf\u00e9/tab\t"}`},
+		"line\nbreak": {`lookup "line\nbreak": refused`, `{"m":"line\nbreak"}`, `{"m":"line\u000abreak"}`},
+		"émoji😀":      {`lookup "\u00e9moji\U0001f600" failed`, `{"m":"\u00e9moji\ud83d\ude00"}`, `lookup "émoji😀" failed`},
+	} {
+		for _, message := range messages {
+			got := Cache.LoggedError(errors.New(message), name).Error()
+			if !strings.Contains(got, RedactedName) {
+				t.Errorf("%q in %s: %s", name, message, got)
+			}
+		}
+	}
+}
+
 func TestLoggedError_DoesNotWrapTheOriginal(t *testing.T) {
 	withSensitive(t, Cache, false)
 	got := Cache.LoggedError(errors.New("secret 'name' failed"), "name")

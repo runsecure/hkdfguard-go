@@ -55,35 +55,29 @@ doesn't exist, so a missing secret the identity may not access is an error, not 
 
 The client signs in with Application Default Credentials (ADC): the attached service account
 deployed (Compute Engine, Cloud Run, GKE Workload Identity), Workload Identity Federation outside
-Google Cloud, `gcloud auth application-default login` on a developer machine. See
-[Wrap keys with Google Cloud KMS](use-google-kms.md#3-give-the-process-a-credential).
+Google Cloud, `gcloud auth application-default login` on a developer machine.
 
 ## 3. Create the cache
 
-Add the modules, and the Secret Manager client:
+Add the modules (and `google.golang.org/api`, if you pass client options):
 
 ```sh
-go get github.com/runsecure/hkdfguard-go github.com/runsecure/hkdfguard-go/cache/googlesecretmanager \
-  cloud.google.com/go/secretmanager
+go get github.com/runsecure/hkdfguard-go github.com/runsecure/hkdfguard-go/cache/googlesecretmanager
 ```
 
 > **TODO (maintainer):** confirm these module paths resolve once the modules are tagged. Until
 > then, add `replace` directives pointing at a checkout of `hkdfguard-go` (the root and
 > `cache/googlesecretmanager`).
 
-Build the key ring as usual (see [Wrap keys with Google Cloud KMS](use-google-kms.md), or the
-native wrapper), then:
+Build the key ring as usual (`dek.Build`; see [Getting started](../getting-started.md)), then:
 
 ```go
-client, err := secretmanager.NewClient(ctx) // Application Default Credentials, over gRPC
+// Application Default Credentials, over gRPC.
+secrets, err := googlesecretmanager.New(ctx, "my-project", ring, googlesecretmanager.Options{})
 if err != nil {
 	log.Fatal(err)
 }
-defer client.Close()
-secrets, err := googlesecretmanager.New(client, "my-project", ring, googlesecretmanager.Options{})
-if err != nil {
-	log.Fatal(err)
-}
+defer secrets.Close() // closes the Secret Manager client
 
 n, ok, err := secrets.MaxDecryptedLength(ctx, "Db-Password")
 if err != nil {
@@ -104,18 +98,20 @@ if err != nil {
 - **The project** is its ID (`my-project`), its number, or a legacy domain-scoped ID
   (`example.com:my-project`). It is spliced into every resource name, so anything but ASCII
   letters, digits, `-`, `.` and `:` is refused with `googlesecretmanager.ErrInvalidArgument`.
-- **The client is yours.** `New` takes any value with `AccessSecretVersion`
-  (`googlesecretmanager.Client`, which `*secretmanager.Client` satisfies) and never configures or
-  closes it. Credentials, the endpoint, the transport and retries are set on the client you pass.
-  Close it once nothing uses the cache any more.
-- **Prefer gRPC.** `secretmanager.NewClient` (gRPC) lets the cache zero the buffer the response was
-  received into; `secretmanager.NewRESTClient` works, but its response copies are out of reach (see
+- **The cache makes its own client.** Credentials, the endpoint, the quota project and gRPC
+  settings go in `Options.ClientOptions`, as you would pass them to `secretmanager.NewClient`
+  (for example `option.WithCredentialsFile`). Close the cache once nothing uses it any more: that
+  closes the client.
+- **Prefer gRPC.** The default (gRPC) lets the cache zero the buffer the response was received
+  into. `Options{REST: true}` works, but its response copies are out of reach (see
   [A secret never becomes a Go string](#a-secret-never-becomes-a-go-string)).
 - **Retries and timeouts are the client's.** By default the client retries `UNAVAILABLE` and
   `RESOURCE_EXHAUSTED` for up to 60 seconds before the lookup returns an error. Every lookup also
   takes a `context.Context`, whose cancellation and deadline the client honours.
-- **Keep the client's debug logging off.** Setting `GOOGLE_SDK_GO_LOGGING_LEVEL=debug`, or giving
-  the client a logger, makes it log every response in full - secret payloads included.
+- **The client never logs.** The Secret Manager client's debug log writes every response in full,
+  secret payloads included. The cache gives its client a logger that discards everything, so
+  `GOOGLE_SDK_GO_LOGGING_LEVEL=debug`, and any `option.WithLogger` in `ClientOptions`, have no
+  effect. Use `Options.Logger` for the cache's own records.
 - **The ring is yours.** The cache never closes keys. Keep the ring open for as long as the cache
   is used. A secret cached before the ring rotates still decrypts afterwards.
 - **Logging.** Pass `Options{Logger: ...}` to get an error record for each failed fetch and, while
@@ -180,7 +176,7 @@ one that drops them still works, but the receive buffer is left uncleared.
   decryption buffers, and - if a gRPC compressor such as `google.golang.org/grpc/encoding/gzip` is
   registered in the process, so that Google may compress responses - the compressed bytes gRPC
   frees itself. Over REST: the JSON response body the client reads into a buffer of its own, and the
-  base64 text it decodes from. Those live until garbage-collected. `nativev1.HardenProcess()` keeps
+  base64 text it decodes from. Those live until garbage-collected. `native.HardenProcess()` keeps
   a debugger or crash dump away from them; nothing keeps them out of the process's heap.
 - **No refresh.** A cached value is kept for the life of the cache, always the version that was
   `latest` when it was fetched. A new version is picked up by a new cache.
@@ -202,7 +198,7 @@ or timed out, `errors.Is(err, context.Canceled)` (or `context.DeadlineExceeded`)
 | `googlesecretmanager.ErrInvalidResponse` ... `corrupted in transit` | The payload didn't match its CRC32C | Retry; if it persists, check proxies between the process and Google |
 | `googlesecretmanager.ErrInvalidResponse` ... `answered a request for secret` | The response named another secret | Check anything between the process and Google that rewrites responses |
 | `cache.ErrInvalidSecretData` | The payload is a JSON object naming a member twice | Fix the secret's value |
-| `credentials: could not find default credentials`, from `secretmanager.NewClient` | No credential could be found | Step 2 |
+| `credentials: could not find default credentials`, from `googlesecretmanager.New` | No credential could be found | Step 2 |
 | `UNAUTHENTICATED` | A credential was found but couldn't get a token | Step 2 |
 | `UNAVAILABLE`, or `DEADLINE_EXCEEDED` | Secret Manager couldn't be reached, even after the client's retries | Check the network path to `secretmanager.googleapis.com` |
 | `RESOURCE_EXHAUSTED` | Too many `AccessSecretVersion` calls for the project's quota | Reuse one cache for the life of the process |

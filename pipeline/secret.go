@@ -83,13 +83,28 @@ func (s *Secret) ProtectBodyKeys(ctx context.Context, body []byte, objectPath []
 	i := secretjson.SkipSpace(body, 0)
 	for _, name := range objectPath {
 		next := -1
+		seen := false
+		var err error
 		secretjson.Members(body, i, func(m secretjson.Member) bool {
-			if m.NameIs(name) && secretjson.KindAt(body, m.Start) == secretjson.Object {
-				next = m.Start
+			if !m.NameIs(name) {
+				err = refuseOtherCase(m, name)
+				return err == nil
+			}
+			// A second member on the path makes which one the store meant ambiguous. Path names
+			// aren't secret, so it is named.
+			if seen {
+				err = invalidData("the response body names '%s' more than once", name)
 				return false
+			}
+			seen = true
+			if secretjson.KindAt(body, m.Start) == secretjson.Object {
+				next = m.Start
 			}
 			return true
 		})
+		if err != nil {
+			return err
+		}
 		if next < 0 {
 			return nil
 		}
@@ -116,7 +131,11 @@ func (s *Secret) ProtectBodyValue(ctx context.Context, body []byte, textProperty
 	secretjson.Members(body, secretjson.SkipSpace(body, 0), func(m secretjson.Member) bool {
 		isText := m.NameIs(textProperty)
 		isBinary := !isText && binaryProperty != "" && m.NameIs(binaryProperty)
-		if !(isText || isBinary) || secretjson.KindAt(body, m.Start) != secretjson.String || m.End-m.Start <= 2 {
+		if !(isText || isBinary) {
+			err = refuseOtherCase(m, textProperty, binaryProperty)
+			return err == nil
+		}
+		if secretjson.KindAt(body, m.Start) != secretjson.String || m.End-m.Start <= 2 {
 			return true
 		}
 		switch {
@@ -133,6 +152,17 @@ func (s *Secret) ProtectBodyValue(ctx context.Context, body []byte, textProperty
 		return err == nil
 	})
 	return err
+}
+
+// refuseOtherCase refuses a member named as one of expected in another case ("secretString" for
+// "SecretString"): matched exactly, it would be passed over, and an SDK that matches names ignoring
+// case would read the secret from it. No store sends one, so it means the body isn't what this was
+// written for. Property names aren't secret, so it is named.
+func refuseOtherCase(m secretjson.Member, expected ...string) error {
+	if name, ok := m.OtherCaseOf(expected...); ok {
+		return invalidData("the response body has a property '%s', which differs from '%s' only in case; refusing it rather than leave a secret in it unprotected", m.Name(), name)
+	}
+	return nil
 }
 
 // protectObject encrypts the value of each requested key of the object starting at data[i], a
@@ -174,7 +204,12 @@ func protectString(raw []byte, protect func([]byte) error) error {
 	// Unescaped, a string is never longer than it is escaped.
 	text := make([]byte, len(raw))
 	defer hkdfguard.Wipe(text)
-	return protect(text[:secretjson.Unescape(text, raw)])
+	n, ok := secretjson.UnescapeValue(text, raw)
+	if !ok {
+		// Decoded as U+FFFD, the value protected would not be the secret.
+		return invalidData("a secret value holds a \\u escape for a lone UTF-16 surrogate, which isn't text")
+	}
+	return protect(text[:n])
 }
 
 // protectValue encrypts a key's value, unless it is empty.

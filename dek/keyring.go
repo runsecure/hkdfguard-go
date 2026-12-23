@@ -15,6 +15,7 @@ import (
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -38,14 +39,21 @@ var (
 // range every port shares.
 //
 // The ring owns every key added to it: Close closes each one that is an io.Closer (a Key closes its
-// provider, stopping its refresh and zeroing its DEK).
+// provider: a managed key zeroes its DEK, a native ephemeral key ends its native session).
 //
 // A ring built with ephemeral keys also rotates its encryption key on a schedule (see
 // Config.EphemeralKeyRotation): every interval it creates a fresh ephemeral key and adds it at
-// CurrentVersion + 1, so every later Encrypt uses it. A superseded ephemeral key stays registered
-// for the retention, so values encrypted under it still decrypt for that long; then a later
-// rotation closes and removes it. Keys read from key files are never retired, and Build refuses a
-// rotating ring with a key file above every ephemeral version, which rotation would supersede.
+// CurrentVersion + 1, so every later Encrypt uses it. It also rotates early, with or without the
+// schedule, when an Encrypt under its current ephemeral key fails with
+// hkdfguard.ErrEncryptionLimitReached - the key's budget, or the native policy's
+// encrypt_max_age_seconds: that Encrypt still fails, and one rotation starts in the background, at
+// most once a minute. A superseded ephemeral key stays registered for the retention, so values
+// encrypted under it still decrypt for that long; then a later rotation closes and removes it. Keys
+// from key files never rotate or retire, and Build refuses a rotating ring with a key file above
+// every ephemeral version, which rotation would supersede.
+//
+// AddRotationCallback tells a cache each time a version supersedes the current one, so it can
+// re-encrypt what it holds while the old key still decrypts.
 type KeyRing struct {
 	formatProvider hkdfguard.EncryptedFormatProvider
 
@@ -54,10 +62,17 @@ type KeyRing struct {
 	addMu   sync.Mutex          // serializes Add, retirement and Close
 	closed  bool                // guarded by addMu
 
-	rotation *rotation // nil when this ring doesn't rotate
+	rotation *rotation // nil when this ring has no ephemeral keys
+
+	callbacksMu  sync.Mutex
+	callbacks    map[uint64]func(int)
+	nextCallback uint64
 }
 
-var _ hkdfguard.KeyRing = (*KeyRing)(nil)
+var (
+	_ hkdfguard.KeyRing          = (*KeyRing)(nil)
+	_ hkdfguard.RotationNotifier = (*KeyRing)(nil)
+)
 
 // NewKeyRing returns an empty ring whose protectors format values with formatProvider (a
 // DefaultFormatProvider when nil).
@@ -85,9 +100,8 @@ func (r *KeyRing) Add(ctx context.Context, version int, key hkdfguard.DataEncryp
 	defer span.End()
 
 	r.addMu.Lock()
-	defer r.addMu.Unlock()
-
-	err := r.addLocked(version, key)
+	superseded, err := r.addLocked(version, key)
+	r.addMu.Unlock()
 	if err != nil {
 		diagnostics.RecordError(span, err)
 		return err
@@ -95,25 +109,75 @@ func (r *KeyRing) Add(ctx context.Context, version int, key hkdfguard.DataEncryp
 	current, _ := r.CurrentVersion()
 	telemetry.LogSensitiveOperation(span, diagnostics.SpanDataProtectionKeyRingAdd,
 		diagnostics.AttrKeyVersion.Int(version), diagnostics.AttrKeyRingBecameCurrent.Bool(current == version))
+
+	// Outside the lock, so a callback can use the ring. A rotation retires keys only after its Add
+	// returns, so every callback has finished while the superseded key still decrypts.
+	if superseded {
+		r.notifyRotated(version)
+	}
 	return nil
 }
 
-func (r *KeyRing) addLocked(version int, key hkdfguard.DataEncryptionKey) error {
+// AddRotationCallback registers onRotated, called synchronously with the new current version each
+// time an Add supersedes the current version - a scheduled or early rotation, or a caller adding a
+// higher version - after it is current and before any key is retired. A panicking callback is
+// ignored. The ring holds onRotated until remove is called; a registrant that must stay
+// collectable should capture itself weakly.
+func (r *KeyRing) AddRotationCallback(onRotated func(version int)) (remove func()) {
+	if onRotated == nil {
+		return func() {}
+	}
+	r.callbacksMu.Lock()
+	defer r.callbacksMu.Unlock()
+	if r.callbacks == nil {
+		r.callbacks = map[uint64]func(int){}
+	}
+	id := r.nextCallback
+	r.nextCallback++
+	r.callbacks[id] = onRotated
+	return func() {
+		r.callbacksMu.Lock()
+		defer r.callbacksMu.Unlock()
+		delete(r.callbacks, id)
+	}
+}
+
+func (r *KeyRing) notifyRotated(version int) {
+	r.callbacksMu.Lock()
+	callbacks := make([]func(int), 0, len(r.callbacks))
+	for _, callback := range r.callbacks {
+		callbacks = append(callbacks, callback)
+	}
+	r.callbacksMu.Unlock()
+	for _, callback := range callbacks {
+		quietly(func() { callback(version) })
+	}
+}
+
+// quietly runs code the application supplies - a callback, a logger - so that a panic from it can
+// never stop a rotation or decide what happens to a key.
+func quietly(f func()) {
+	defer func() { _ = recover() }()
+	f()
+}
+
+func (r *KeyRing) addLocked(version int, key hkdfguard.DataEncryptionKey) (superseded bool, err error) {
 	switch {
 	case r.closed:
-		return hkdfguard.ErrClosed
+		return false, hkdfguard.ErrClosed
 	case key == nil:
-		return errors.New("dek: a key is required")
+		return false, errors.New("dek: a key is required")
 	case version < math.MinInt32 || version > math.MaxInt32:
-		return fmt.Errorf("%w: %d is not a 32-bit version", ErrVersionOutOfRange, version)
+		return false, fmt.Errorf("%w: %d is not a 32-bit version", ErrVersionOutOfRange, version)
 	}
 	if _, loaded := r.keys.LoadOrStore(version, key); loaded {
-		return fmt.Errorf("%w: version %d", ErrDuplicateVersion, version)
+		return false, fmt.Errorf("%w: version %d", ErrDuplicateVersion, version)
 	}
 	if current := r.current.Load(); current == nil || version > *current {
 		r.current.Store(&version)
+		return current != nil, nil
 	}
-	return nil
+	return false, nil
 }
 
 // Get returns the key registered for version, or an error wrapping hkdfguard.ErrKeyNotFound: it
@@ -177,9 +241,9 @@ func (r *KeyRing) CreateProtector(name string) (hkdfguard.DataProtector, error) 
 }
 
 // EphemeralKeyRotationInterval is how often this ring adds a fresh ephemeral key, and false when
-// it doesn't rotate.
+// it has no schedule. A ring with ephemeral keys still rotates early without one.
 func (r *KeyRing) EphemeralKeyRotationInterval() (time.Duration, bool) {
-	if r.rotation == nil {
+	if r.rotation == nil || r.rotation.interval == 0 {
 		return 0, false
 	}
 	return r.rotation.interval, true
@@ -234,47 +298,67 @@ func (r *KeyRing) remove(version int) (bool, error) {
 
 // --- Rotation -----------------------------------------------------------------------------------
 
-// rotation is a ring's scheduled ephemeral key rotation. Only the single rotation goroutine (or a
-// test driving one rotation at a time) touches its bookkeeping, so that needs no lock of its own.
+// DefaultEarlyRotationMinimumGap is the least time between two early rotations' starts.
+const DefaultEarlyRotationMinimumGap = time.Minute
+
+// rotation is a ring's ephemeral key rotation: on a schedule (interval > 0), and early, when the
+// current ephemeral key can no longer encrypt. One rotation runs at a time, whatever started it
+// (gate); the retention bookkeeping is the rotation's alone.
 type rotation struct {
 	ring      *KeyRing
-	interval  time.Duration
+	interval  time.Duration // 0: no schedule
 	retention time.Duration // 0: never retire
-	createKey func(context.Context) (hkdfguard.DataEncryptionKey, error)
+	createKey func(context.Context, hkdfguard.AeadAlgorithm) (*Key, error)
+	algorithm hkdfguard.AeadAlgorithm // for a rotation whose current key says none
 	logger    *slog.Logger
 
+	gate         sync.Mutex
 	ephemeral    map[int]bool
 	supersededAt map[int]time.Time // monotonic, so a wall-clock jump can't retire early or never
 
+	// Early rotation: at most one in flight, at most one start per minGap, none once stopped.
+	earlyMu      sync.Mutex
+	stopped      bool
+	earlyRunning bool
+	earlyStarted bool
+	lastEarly    time.Time
+	minGap       time.Duration
+
+	ctx    context.Context
 	cancel context.CancelFunc
-	done   chan struct{}
+	wg     sync.WaitGroup
+
+	afterRotate func() // test hook: called after each rotation attempt
 }
 
-// startRotation begins adding a fresh ephemeral key every interval. ticks, when non-nil, replaces
-// the ticker (tests drive rotations with it); afterRotate is called after each attempt.
-func (r *KeyRing) startRotation(interval, retention time.Duration, ephemeralVersions []int,
-	createKey func(context.Context) (hkdfguard.DataEncryptionKey, error), logger *slog.Logger,
+// configureRotation makes r rotate ephemeral keys: early always, and every interval when interval
+// is positive. ticks, when non-nil, replaces the ticker (tests drive rotations with it).
+func (r *KeyRing) configureRotation(interval, retention time.Duration, ephemeral []int, algorithm hkdfguard.AeadAlgorithm,
+	createKey func(context.Context, hkdfguard.AeadAlgorithm) (*Key, error), logger *slog.Logger,
 	ticks <-chan time.Time, afterRotate func()) {
 
+	ctx, cancel := context.WithCancel(context.Background())
 	rot := &rotation{
-		ring: r, interval: interval, retention: retention, createKey: createKey, logger: logger,
-		ephemeral: map[int]bool{}, supersededAt: map[int]time.Time{}, done: make(chan struct{}),
-	}
-	for _, v := range ephemeralVersions {
-		rot.ephemeral[v] = true
+		ring: r, interval: interval, retention: retention, createKey: createKey, algorithm: algorithm, logger: logger,
+		ephemeral: map[int]bool{}, supersededAt: map[int]time.Time{}, minGap: DefaultEarlyRotationMinimumGap,
+		ctx: ctx, cancel: cancel, afterRotate: afterRotate,
 	}
 	r.rotation = rot
+	for _, v := range ephemeral {
+		rot.track(v)
+	}
+	if interval <= 0 && ticks == nil {
+		return
+	}
 
 	var ticker *time.Ticker
 	if ticks == nil {
 		ticker = time.NewTicker(interval)
 		ticks = ticker.C
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	rot.cancel = cancel
-
+	rot.wg.Add(1)
 	go func() {
-		defer close(rot.done)
+		defer rot.wg.Done()
 		if ticker != nil {
 			defer ticker.Stop()
 		}
@@ -283,59 +367,124 @@ func (r *KeyRing) startRotation(interval, retention time.Duration, ephemeralVers
 			case <-ctx.Done():
 				return
 			case <-ticks:
-				rot.rotate(ctx)
-				if afterRotate != nil {
-					afterRotate()
+				rot.rotate(ctx, diagnostics.TriggerSchedule, nil)
+				if rot.afterRotate != nil {
+					rot.afterRotate()
 				}
 			}
 		}
 	}()
 }
 
-func (rot *rotation) stop() {
-	rot.cancel()
-	<-rot.done
+// track records version as ephemeral and has its key report when it can no longer encrypt.
+func (rot *rotation) track(version int) {
+	rot.ephemeral[version] = true
+	if key, ok := rot.ring.keys.Load(version); ok {
+		if k, ok := key.(*Key); ok {
+			report := func(err error) { rot.reportLimit(version, err) }
+			k.onLimit.Store(&report)
+		}
+	}
 }
 
-// rotate creates a fresh key and adds it at CurrentVersion + 1, then retires every ephemeral key
-// whose retention has run out. A failure - the key wrapper unavailable, the next version taken,
-// versions exhausted - is recorded and logged, the current key stays in use, and the next interval
-// tries again. It reports whether a new key became current.
-func (rot *rotation) rotate(ctx context.Context) bool {
-	ctx, span := diagnostics.DataProtection.Start(ctx, diagnostics.SpanDataProtectionKeyRingRotateEphemeral)
-	defer span.End()
+// reportLimit is an ephemeral key's report that an Encrypt under it failed with
+// hkdfguard.ErrEncryptionLimitReached. If it is still the current version, one early rotation
+// starts in the background - the failing Encrypt never waits for it, since creating a native key
+// is a KEK operation - unless one is running or one started within minGap.
+func (rot *rotation) reportLimit(version int, reason error) {
+	if current, err := rot.ring.CurrentVersion(); err != nil || current != version {
+		return
+	}
+	rot.earlyMu.Lock()
+	defer rot.earlyMu.Unlock()
+	now := time.Now()
+	if rot.stopped || rot.earlyRunning || (rot.earlyStarted && now.Sub(rot.lastEarly) < rot.minGap) {
+		return
+	}
+	rot.earlyRunning, rot.earlyStarted, rot.lastEarly = true, true, now
+	rot.wg.Add(1)
+	go func() {
+		defer rot.wg.Done()
+		defer func() {
+			rot.earlyMu.Lock()
+			rot.earlyRunning = false
+			rot.earlyMu.Unlock()
+		}()
+		rot.rotate(rot.ctx, diagnostics.TriggerLimit, &earlyReport{version: version, reason: reason})
+		if rot.afterRotate != nil {
+			rot.afterRotate()
+		}
+	}()
+}
+
+type earlyReport struct {
+	version int
+	reason  error
+}
+
+func (rot *rotation) stop() {
+	rot.earlyMu.Lock()
+	rot.stopped = true
+	rot.earlyMu.Unlock()
+	rot.cancel()
+	rot.wg.Wait()
+}
+
+// rotate creates a fresh key, with the current key's algorithm, and adds it at CurrentVersion + 1,
+// then retires every ephemeral key whose retention has run out. A failure - the factory failing,
+// the next version taken, versions exhausted - is recorded and logged, the current key stays in
+// use, and the next report or interval tries again. An early rotation for a version no longer
+// current does nothing. It reports whether a new key became current.
+func (rot *rotation) rotate(ctx context.Context, trigger string, early *earlyReport) bool {
+	rot.gate.Lock()
+	defer rot.gate.Unlock()
 
 	current, err := rot.ring.CurrentVersion()
+	if early != nil && (err != nil || current != early.version) {
+		return false
+	}
+
+	ctx, span := diagnostics.DataProtection.Start(ctx, diagnostics.SpanDataProtectionKeyRingRotateEphemeral,
+		trace.WithAttributes(diagnostics.AttrTrigger.String(trigger)))
+	defer span.End()
+
+	if early != nil {
+		quietly(func() { diagnostics.EphemeralKeyRotationStarted(ctx, rot.logger, current, early.reason.Error()) })
+	}
 	if err == nil && current == math.MaxInt32 {
 		err = fmt.Errorf("%w: version %d is current, so there is no higher version to rotate to; the current key stays in use", ErrVersionOutOfRange, current)
 	}
 	if err != nil {
 		diagnostics.RecordError(span, err)
-		diagnostics.EphemeralKeyRotationFailed(ctx, rot.logger, current, err)
+		quietly(func() { diagnostics.EphemeralKeyRotationFailed(ctx, rot.logger, current, err) })
 		return false
 	}
 
+	// The algorithm belongs to the key: a rotation keeps the one its version had.
+	algorithm := rot.algorithm
+	if key, ok := rot.ring.TryGet(ctx, current); ok {
+		algorithm = key.Algorithm()
+	}
+
 	next := current + 1
-	key, err := rot.createKey(ctx)
+	key, err := rot.createKey(ctx, algorithm)
 	if err == nil {
-		err = rot.ring.Add(ctx, next, key)
+		if err = rot.ring.Add(ctx, next, key); err != nil {
+			_ = key.Close() // not added, so not owned by the ring
+		}
 	}
 	if err != nil {
-		// Not added, so not owned by the ring: release its revealed key here.
-		if closer, ok := key.(io.Closer); ok {
-			_ = closer.Close()
-		}
 		if ctx.Err() != nil {
 			return false // shutdown
 		}
 		diagnostics.RecordError(span, err)
-		diagnostics.EphemeralKeyRotationFailed(ctx, rot.logger, current, err)
+		quietly(func() { diagnostics.EphemeralKeyRotationFailed(ctx, rot.logger, current, err) })
 		return false
 	}
 
-	rot.ephemeral[next] = true
+	rot.track(next)
 	span.SetAttributes(diagnostics.AttrKeyVersion.Int(next))
-	diagnostics.EphemeralKeyRotated(ctx, rot.logger, next)
+	quietly(func() { diagnostics.EphemeralKeyRotated(ctx, rot.logger, next) })
 
 	rot.retire(ctx, time.Now())
 	return true
@@ -343,7 +492,8 @@ func (rot *rotation) rotate(ctx context.Context) bool {
 
 // retire removes and closes every ephemeral key that stopped being current at least the retention
 // ago. A key is first seen as superseded by the rotation after the one that replaced it, so it is
-// kept for at least the retention - never less. Key-file versions are never touched.
+// kept for at least the retention - never less. Key-file versions are never touched. Callers hold
+// the gate.
 func (rot *rotation) retire(ctx context.Context, now time.Time) {
 	if rot.retention <= 0 {
 		return
@@ -367,9 +517,9 @@ func (rot *rotation) retire(ctx context.Context, now time.Time) {
 		switch {
 		case err != nil:
 			// Already out of the ring; a failure to release it must not stop the rotation.
-			diagnostics.EphemeralKeyRetirementFailed(ctx, rot.logger, version, err)
+			quietly(func() { diagnostics.EphemeralKeyRetirementFailed(ctx, rot.logger, version, err) })
 		case removed:
-			diagnostics.EphemeralKeyRetired(ctx, rot.logger, version)
+			quietly(func() { diagnostics.EphemeralKeyRetired(ctx, rot.logger, version) })
 		}
 	}
 }

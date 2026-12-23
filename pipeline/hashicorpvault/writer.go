@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -91,10 +92,17 @@ type secretStore struct {
 // The secret never becomes a string: the raw response's body is read off the network into a buffer
 // of the writer's own (pipeline.ReadBody), and each value is unescaped into another and encrypted
 // from there; every buffer that held it is zeroed. What can't be zeroed is below the client: Go's
-// HTTP stack's own buffers, and the token, which the client holds as a Go string.
+// HTTP stack's own buffers, and the token, which the client holds as a Go string. The client reads
+// an error's body whole; bound how long a pull takes with api.Config.Timeout (VAULT_CLIENT_TIMEOUT)
+// or the pull's context. A 404 means the secret is missing only when its body is Vault's own answer
+// for that - an empty error list, or a deleted KV version 2 secret's metadata; any other 404 fails
+// the pull.
 //
 // New refuses, with ErrInvalidArgument, a nil client; a client whose address isn't https, or http
-// on a loopback address (or a Unix socket), or that holds credentials, a query or a fragment; and,
+// on a loopback address (or a Unix socket), or that holds credentials, a query or a fragment; a
+// plain-http client whose transport would send its requests, token included, through a proxy
+// (VAULT_PROXY_ADDR, VAULT_HTTP_PROXY); a client that doesn't verify Vault's certificate, accepts a TLS version below 1.2 (an explicit MinVersion), or whose CA pool or client certificate
+// ConfigureTLS didn't load; and,
 // unless Options.AllowRedirects is set, a client that would follow a redirect - one whose api.Config
 // left DisableRedirects false, or whose HttpClient's CheckRedirect is nil or lets a redirect through
 // - since the redirect would carry X-Vault-Token wherever it points. It also refuses a mount path
@@ -102,7 +110,9 @@ type secretStore struct {
 // too, what pipeline.New refuses - no protector, no secret names, a name that isn't a path (see
 // IsValidSecretName) with a key after '#' if any, one whose file name cache/filepersecret can't
 // read, two with the same file name in any case, or a default key holding '#'. The protector and
-// the client are the caller's: the writer never closes them, and never changes the client.
+// the client are the caller's: the writer never closes them, and never changes the client. The client
+// is checked once, here: don't change it - its address, transport or TLS configuration - once New
+// has returned.
 func New(client *api.Client, protector hkdfguard.PipelineDataProtector, secretNames []string, options Options) (*pipeline.Writer, error) {
 	if client == nil {
 		return nil, invalidArgument("a Vault client is required (an *api.Client).")
@@ -162,8 +172,11 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 
 		// Nothing at the path: Vault answers 404 with an empty error list - or, for a KV version 2
 		// secret whose latest version is deleted or destroyed, with its metadata and none. A 404
-		// naming an error (no such mount) or that isn't Vault's JSON (a proxy's page) is a failure.
-		if refused.StatusCode == http.StatusNotFound && !refused.RawError && len(refused.Errors) == 0 {
+		// naming an error (no such mount), or whose body isn't in either of Vault's shapes (a proxy's
+		// page, a gateway's or another service's JSON), is a failure. The client leaves the body it
+		// read for the error in response.Body.
+		if refused.StatusCode == http.StatusNotFound && !refused.RawError && len(refused.Errors) == 0 &&
+			isMissingSecret(response) {
 			return nil
 		}
 		var listed []string
@@ -191,6 +204,20 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 	}
 	return nil
 }
+
+// isMissingSecret reports whether a 404 response's body is Vault's answer for nothing at the path
+// (see vaultcheck.IsMissingSecretBody).
+func isMissingSecret(response *api.Response) bool {
+	if response == nil || response.Body == nil {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxNotFoundBody))
+	return err == nil && vaultcheck.IsMissingSecretBody(body)
+}
+
+// maxNotFoundBody is the most of a 404 body read to tell whether it is Vault's: a deleted KV
+// version 2 secret's metadata, with its custom metadata, fits well within it.
+const maxNotFoundBody = 64 * 1024
 
 func vaultError(path string, status int, listed []string, cause error) *Error {
 	detail := ""

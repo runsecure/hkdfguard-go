@@ -84,11 +84,21 @@ func (f *fakeSecretManager) serve(t *testing.T) *fakeSecretManager {
 	return f
 }
 
+// grpcOptions are the client options that reach the fake over gRPC, and only the fake.
+func (f *fakeSecretManager) grpcOptions() []option.ClientOption {
+	return []option.ClientOption{option.WithEndpoint(f.grpcAddress), option.WithoutAuthentication(),
+		option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))}
+}
+
+// restOptions are the client options that reach the fake over REST, and only the fake.
+func (f *fakeSecretManager) restOptions() []option.ClientOption {
+	return []option.ClientOption{option.WithEndpoint(f.restURL), option.WithoutAuthentication()}
+}
+
 // client is a real Secret Manager client over gRPC, reaching only the fake.
 func (f *fakeSecretManager) client(t *testing.T, options ...option.ClientOption) *secretmanager.Client {
 	t.Helper()
-	options = append([]option.ClientOption{option.WithEndpoint(f.grpcAddress), option.WithoutAuthentication(),
-		option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))}, options...)
+	options = append(f.grpcOptions(), options...)
 	client, err := secretmanager.NewClient(context.Background(), options...)
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +110,7 @@ func (f *fakeSecretManager) client(t *testing.T, options ...option.ClientOption)
 // restClient is a real Secret Manager client over REST (HTTP/JSON), reaching only the fake.
 func (f *fakeSecretManager) restClient(t *testing.T) *secretmanager.Client {
 	t.Helper()
-	client, err := secretmanager.NewRESTClient(context.Background(), option.WithEndpoint(f.restURL), option.WithoutAuthentication())
+	client, err := secretmanager.NewRESTClient(context.Background(), f.restOptions()...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +251,7 @@ func (f *fakeSecretManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(encoded)
 }
 
-// stubClient is a Client test double that answers in the process, as fake does, keeping every
+// stubClient is a secretClient test double that answers in the process, as fake does, keeping every
 // response exactly as the cache received it - not a copy - so a test can see what the cache did to
 // its payload afterwards, and the call options it was given.
 type stubClient struct {
@@ -295,19 +305,28 @@ func newTestKey(t *testing.T) *testKey {
 	return &testKey{aead: aead}
 }
 
-func (k *testKey) Encrypt(_ context.Context, plaintext, aad []byte) ([]byte, error) {
-	defer hkdfguard.Wipe(plaintext)
-	return k.aead.Seal(nil, nil, plaintext, aad), nil
+func (k *testKey) Algorithm() hkdfguard.AeadAlgorithm { return hkdfguard.AES256GCM }
+
+func (k *testKey) ValueBufferLength(n int) int { return hkdfguard.AeadValueLength(n) }
+
+func (k *testKey) Encrypt(ctx context.Context, plaintext, aad []byte) ([]byte, error) {
+	value := make([]byte, k.ValueBufferLength(len(plaintext)))
+	n, err := k.EncryptTo(ctx, plaintext, aad, value)
+	return value[:n:n], err
 }
 
-func (k *testKey) Decrypt(_ context.Context, ciphertext, aad, result []byte) (int, error) {
-	if len(ciphertext) < k.aead.Overhead() {
+func (k *testKey) EncryptTo(_ context.Context, plaintext, aad, value []byte) (int, error) {
+	defer hkdfguard.Wipe(plaintext)
+	return hkdfguard.EncodeValue(k.aead.Seal(nil, nil, plaintext, aad), value), nil
+}
+
+func (k *testKey) Decrypt(_ context.Context, value, aad, result []byte) (int, error) {
+	sealed := make([]byte, len(value))
+	n, ok := hkdfguard.DecodeValue(value, sealed)
+	if !ok || n < k.aead.Overhead() || len(result) < n-k.aead.Overhead() {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}
-	if len(result) < len(ciphertext)-k.aead.Overhead() {
-		return 0, hkdfguard.ErrInvalidConfigurationKey
-	}
-	out, err := k.aead.Open(result[:0], nil, ciphertext, aad)
+	out, err := k.aead.Open(result[:0], nil, sealed[:n], aad)
 	if err != nil {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}
@@ -333,9 +352,9 @@ func newCache(t *testing.T) (*cache.RemoteCache, *fakeSecretManager, *stubClient
 	return newCacheOver(t, stub, Options{}), fake, stub
 }
 
-func newCacheOver(t *testing.T, client Client, options Options) *cache.RemoteCache {
+func newCacheOver(t *testing.T, client secretClient, options Options) *cache.RemoteCache {
 	t.Helper()
-	c, err := New(client, testProjectID, newRing(t), options)
+	c, err := newCacheWithClient(client, testProjectID, newRing(t), options)
 	if err != nil {
 		t.Fatal(err)
 	}

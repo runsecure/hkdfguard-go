@@ -84,7 +84,8 @@ func (fs *fakeFileSystem) resolve(path string, trust ...KeyFileTrust) (string, e
 	if len(trust) > 0 {
 		t = trust[0]
 	}
-	return resolveTrusted(path, t, fs.getStatus, fs.readLink)
+	resolved, _, err := resolveTrusted(path, t, fs.getStatus, fs.readLink)
+	return resolved, err
 }
 
 func requireResolved(t *testing.T, fs *fakeFileSystem, path, want string, trust ...KeyFileTrust) {
@@ -270,6 +271,19 @@ func TestUnixRules_ReportAMissingFile_AndAPathThroughAFile_AsNotFound(t *testing
 	requireRefused(t, standardFileSystem().file(unixKeyFile), unixKeyFile+"/more", fs.ErrNotExist, "not a directory")
 }
 
+// A trailing separator, "/." or "//" after a file makes the path run through it, as the kernel's
+// ENOTDIR says - also when a symbolic link leads to the file, or its target ends that way.
+func TestUnixRules_RefuseTrailingSeparatorsAfterAFile(t *testing.T) {
+	for _, path := range []string{unixKeyFile + "/", unixKeyFile + "/.", unixKeyFile + "//", unixKeyFile + "/./"} {
+		requireRefused(t, standardFileSystem().file(unixKeyFile), path, fs.ErrNotExist, "not a directory")
+	}
+	linked := standardFileSystem().file(unixKeyFile).link("/etc/hkdfguard/keys/current", "v1.key", 0)
+	requireResolved(t, linked, "/etc/hkdfguard/keys/current", unixKeyFile)
+	requireRefused(t, linked, "/etc/hkdfguard/keys/current/", fs.ErrNotExist, "not a directory")
+	slashed := standardFileSystem().file(unixKeyFile).link("/etc/hkdfguard/keys/current", "v1.key/", 0)
+	requireRefused(t, slashed, "/etc/hkdfguard/keys/current", fs.ErrNotExist, "not a directory")
+}
+
 func TestUnixRules_RefuseADirectoryOrADevice(t *testing.T) {
 	requireRefused(t, standardFileSystem(), "/etc/hkdfguard/keys", ErrUntrusted, "not a regular file")
 	requireRefused(t, standardFileSystem().other(unixKeyFile), unixKeyFile, ErrUntrusted, "not a regular file")
@@ -289,7 +303,7 @@ func TestUnixRules_PassOnAnErrorExaminingAComponent(t *testing.T) {
 		}
 		return files.getStatus(path)
 	}
-	_, err := resolveTrusted(unixKeyFile, AdministratorsOnly(), failing, files.readLink)
+	_, _, err := resolveTrusted(unixKeyFile, AdministratorsOnly(), failing, files.readLink)
 	if !errors.Is(err, failure) {
 		t.Fatalf("got %v; want the lstat failure", err)
 	}
@@ -340,7 +354,7 @@ func TestUnixRules_AllowAUserSpaceFilesystem_OnlyWhenATrustedUserServesIt(t *tes
 }
 
 func TestLinuxFilesystem_KnowsRemoteAndUserSpaceFilesystems_AndTakesTheRestAsLocal(t *testing.T) {
-	for magic, name := range map[uint32]string{0x6969: "nfs", 0xff534d42: "cifs", 0xfe534d42: "smb2", 0x01021997: "9p", 0x00c36400: "ceph", 0x786f4256: "vboxsf", 0x6a656a63: "virtiofs"} {
+	for magic, name := range map[uint32]string{0x6969: "nfs", 0xff534d42: "cifs", 0xfe534d42: "smb2", 0x01021997: "9p", 0x00c36400: "ceph", 0x786f4256: "vboxsf", 0x6a656a63: "fakeowner"} {
 		if got := linuxFilesystem(magic); got.kind != filesystemNetwork || got.name != name {
 			t.Errorf("0x%08x: %+v; want the network filesystem %s", magic, got, name)
 		}

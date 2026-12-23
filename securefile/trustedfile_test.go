@@ -68,9 +68,9 @@ func TestReadBounded_OverTheLimit_IsRefused_ReadingOnlyOneBytePast(t *testing.T)
 }
 
 func TestReadBounded_AppliesNoKeyFileRules(t *testing.T) {
-	// ReadTrustedKeyFile refuses exactly 32 bytes as a probable plaintext key; a trusted file leaves
+	// The native library refuses a key file of exactly 32 bytes as a probable plaintext key; a trusted file leaves
 	// the contents to its caller.
-	contents := random(PlaintextKeyLength)
+	contents := random(32)
 	got, err := readBoundedBytes(&reader{contents: contents}, trustedFileLimit)
 	if err != nil || !bytes.Equal(got, contents) {
 		t.Fatalf("got %x, %v; want the contents", got, err)

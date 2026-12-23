@@ -161,6 +161,13 @@ func TestAVaultError_FailsThePull_WithItsStatusAndErrors(t *testing.T) {
 		{http.StatusForbidden, `{"errors":["permission denied"]}`, ": permission denied"},
 		{http.StatusNotFound, `{"errors":["no handler for route \"secret/data/item\""]}`, `: no handler for route "secret/data/item"`},
 		{http.StatusNotFound, "<html>Not Found</html>", ""},
+		// JSON 404s that aren't Vault's answer for a missing secret: a gateway's, another service's.
+		{http.StatusNotFound, `{}`, ""},
+		{http.StatusNotFound, `null`, ""},
+		{http.StatusNotFound, `{"message":"no route matched","code":404}`, ""},
+		{http.StatusNotFound, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`, ""},
+		{http.StatusNotFound, `{"ERRORS":[]}`, ""},
+		{http.StatusNotFound, `{"data":{"data":null}}`, ""},
 		{http.StatusInternalServerError, "", ""},
 		{http.StatusBadGateway, "<html>Bad Gateway</html>", ""},
 	} {

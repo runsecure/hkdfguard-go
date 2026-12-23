@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/runsecure/hkdfguard-go"
@@ -19,7 +20,8 @@ var bg = context.Background()
 // recordingKey is a real AES-256-GCM hkdfguard.DataEncryptionKey that also records the AAD of
 // every call, so tests can check which name each value is bound to.
 type recordingKey struct {
-	aead cipher.AEAD
+	aead        cipher.AEAD
+	failDecrypt atomic.Bool
 
 	mu          sync.Mutex
 	encryptAADs [][]byte
@@ -38,25 +40,41 @@ func newRecordingKey(t *testing.T) *recordingKey {
 	return &recordingKey{aead: aead}
 }
 
-func (k *recordingKey) Encrypt(_ context.Context, plaintext, aad []byte) ([]byte, error) {
+func (k *recordingKey) Algorithm() hkdfguard.AeadAlgorithm { return hkdfguard.AES256GCM }
+
+func (k *recordingKey) ValueBufferLength(n int) int { return hkdfguard.AeadValueLength(n) }
+
+func (k *recordingKey) Encrypt(ctx context.Context, plaintext, aad []byte) ([]byte, error) {
+	value := make([]byte, k.ValueBufferLength(len(plaintext)))
+	n, err := k.EncryptTo(ctx, plaintext, aad, value)
+	return value[:n:n], err
+}
+
+func (k *recordingKey) EncryptTo(_ context.Context, plaintext, aad, value []byte) (int, error) {
 	defer hkdfguard.Wipe(plaintext)
 	k.mu.Lock()
 	k.encryptAADs = append(k.encryptAADs, bytes.Clone(aad))
 	k.mu.Unlock()
-	return k.aead.Seal(nil, nil, plaintext, aad), nil
+	sealed := k.aead.Seal(nil, nil, plaintext, aad)
+	return hkdfguard.EncodeValue(sealed, value), nil
 }
 
-func (k *recordingKey) Decrypt(_ context.Context, ciphertext, aad, result []byte) (int, error) {
+func (k *recordingKey) Decrypt(_ context.Context, value, aad, result []byte) (int, error) {
 	k.mu.Lock()
 	k.decryptAADs = append(k.decryptAADs, bytes.Clone(aad))
 	k.mu.Unlock()
-	if len(ciphertext) < k.aead.Overhead() {
+	if k.failDecrypt.Load() {
+		return 0, hkdfguard.ErrKeyAccessSuspended
+	}
+	sealed := make([]byte, len(value))
+	n, ok := hkdfguard.DecodeValue(value, sealed)
+	if !ok || n < k.aead.Overhead() {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}
-	if len(result) < len(ciphertext)-k.aead.Overhead() {
+	if len(result) < n-k.aead.Overhead() {
 		return 0, hkdfguard.ErrInvalidConfigurationKey // any error: the result is too small
 	}
-	out, err := k.aead.Open(result[:0], nil, ciphertext, aad)
+	out, err := k.aead.Open(result[:0], nil, sealed[:n], aad)
 	if err != nil {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}

@@ -2,20 +2,20 @@
 // Google Cloud project's Secret Manager - the Go port of the .NET
 // HkdfGuard.Pipeline.GoogleSecretManager library. New returns a *pipeline.Writer that pulls a fixed
 // list of secrets' latest versions with AccessSecretVersion, through a *secretmanager.Client
-// (cloud.google.com/go/secretmanager/apiv1) the application creates and configures, encrypts each
+// (cloud.google.com/go/secretmanager/apiv1) it makes from Options.ClientOptions, with the client's
+// debug log discarded since that log writes every response in full, encrypts each
 // with a hkdfguard.PipelineDataProtector as soon as it is read, and writes them out as one file per
 // secret - the folder layout cache/filepersecret reads at runtime. It is independent of
 // cache/googlesecretmanager's runtime cache, and of any key ring:
 //
-//	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3)
+//	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3, hkdfguard.DefaultAeadAlgorithm)
 //	if err != nil { ... }
 //	defer protector.Close()
-//	client, err := secretmanager.NewClient(ctx) // Application Default Credentials: Workload Identity on GKE
+//	writer, err := googlesecretmanager.New(ctx, "my-project", protector,
+//		[]string{"db-login#username", "db-login#password", "api-key"},
+//		googlesecretmanager.Options{}) // Application Default Credentials: Workload Identity on GKE
 //	if err != nil { ... }
-//	defer client.Close()
-//	writer, err := googlesecretmanager.New(client, "my-project", protector,
-//		[]string{"db-login#username", "db-login#password", "api-key"})
-//	if err != nil { ... }
+//	defer writer.Close() // closes the client
 //	if err := writer.PullSecrets(ctx); err != nil { ... }
 //	if err := writer.WriteProtectedSecretFiles(`C:\HkdfGuardSecrets\myapp`); err != nil { ... }
 //	// Then hand protector.KeyBase64() to the wrap tool, and register the key at version 3.

@@ -16,8 +16,25 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 )
 
+// maxPrivateKeyDER is the longest private key, as DER, that is parsed: an RSA-16384 key's PKCS#8
+// encoding is under 10 KiB. Parsing validates an RSA key with arithmetic quadratic in its size, so
+// a key of hundreds of KiB - which the file's own size cap allows - would take minutes.
+const maxPrivateKeyDER = 16 * 1024
+
+// checkPrivateKeySize refuses a private key too long to be one this loader opens, before it is
+// parsed.
+func checkPrivateKeySize(der []byte) error {
+	if len(der) > maxPrivateKeyDER {
+		return fmt.Errorf("%w: a private key of %d bytes; the longest opened is %d (RSA-16384)", ErrInvalidFile, len(der), maxPrivateKeyDER)
+	}
+	return nil
+}
+
 // parsePKCS8 parses a PrivateKeyInfo into a signer: RSA, ECDSA or Ed25519.
 func parsePKCS8(der []byte) (crypto.Signer, error) {
+	if err := checkPrivateKeySize(der); err != nil {
+		return nil, err
+	}
 	key, err := x509.ParsePKCS8PrivateKey(der)
 	if err != nil {
 		return nil, fmt.Errorf("%w: a private key: %v", ErrInvalidFile, err)
@@ -109,6 +126,9 @@ func parsePEMBlock(block *pem.Block, password []byte, hasPassword bool) (crypto.
 			return nil, true, fmt.Errorf("%w: the key file's key isn't encrypted, but File.PasswordSecretName names a password for it; "+
 				"encrypt it, or leave PasswordSecretName unset and set AllowUnprotectedPrivateKey", ErrInvalidFile)
 		}
+		if err := checkPrivateKeySize(block.Bytes); err != nil {
+			return nil, true, err
+		}
 		var (
 			key any
 			err error
@@ -131,9 +151,10 @@ func parsePEMBlock(block *pem.Block, password []byte, hasPassword bool) (crypto.
 }
 
 // parseCertificates parses every certificate in a PEM file, or the one DER certificate a file
-// holds, in file order.
+// holds, in file order. Every other PEM block - a private key the file holds too - is wiped once
+// decoded; data is the caller's to wipe (a PEM file's, whose certificates hold copies of their own).
 func parseCertificates(data []byte) ([]*x509.Certificate, error) {
-	if !bytes.Contains(data, []byte("-----BEGIN")) {
+	if !isPEM(data) {
 		certificate, err := x509.ParseCertificate(data)
 		if err != nil {
 			return nil, fmt.Errorf("%w: not a PEM or DER certificate: %v", ErrInvalidFile, err)
@@ -148,6 +169,8 @@ func parseCertificates(data []byte) ([]*x509.Certificate, error) {
 			break
 		}
 		if block.Type != "CERTIFICATE" {
+			// A private key in the same file, say: decoded, and not needed here.
+			hkdfguard.Wipe(block.Bytes)
 			continue
 		}
 		certificate, err := x509.ParseCertificate(block.Bytes)
@@ -161,6 +184,9 @@ func parseCertificates(data []byte) ([]*x509.Certificate, error) {
 	}
 	return certificates, nil
 }
+
+// isPEM reports whether data is read as PEM rather than one DER certificate.
+func isPEM(data []byte) bool { return bytes.Contains(data, []byte("-----BEGIN")) }
 
 // publicKeyMatches reports whether key is the private half of certificate's public key.
 func publicKeyMatches(certificate *x509.Certificate, key crypto.Signer) bool {
@@ -186,6 +212,12 @@ func (k *closableKey) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts
 	defer k.mu.RUnlock()
 	if k.closed {
 		return nil, ErrClosed
+	}
+	if opts == nil {
+		return nil, fmt.Errorf("%w: signing without options naming the digest's hash", ErrUnsupported)
+	}
+	if err := refuseWeakSigningHash(opts.HashFunc()); err != nil {
+		return nil, err
 	}
 	return k.sign(rand, digest, opts)
 }

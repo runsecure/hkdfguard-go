@@ -102,6 +102,37 @@ resolver, err := configurationresolver.NewConfigurationResolverBuilder().
 	Build()
 ```
 
+**An empty value is missing.** A provider whose value for a key is empty doesn't have the key, as
+an empty value is missing throughout HkdfGuard's caches: the next provider is asked, and its value
+is used. So a provider can't hold a key as deliberately empty to keep a lower provider's value
+out. If a lower provider must not supply a key, leave the key out of that provider.
+
+### Resolving items inside values
+
+`WithMaxResolutionDepth(2)` (or higher) also resolves the items inside each value, against the
+same keys the template allows, *whichever provider the value came from*. A provider that can set
+`banner` to `${db-password}` then copies that secret wherever the template puts `${banner}`. The
+default depth, 1, inserts every value as it is.
+
+At depth 2 or more, mark each provider you don't trust that far as values-only. Its values are then
+inserted as they are, at any depth, while the items in a trusted provider's values are still
+resolved:
+
+```go
+resolver, err := configurationresolver.NewConfigurationResolverBuilder().
+	WithReader(reader).
+	AddProtectedCache(secrets).                   // trusted: items in its values are resolved
+	AddValuesOnlyValueProvider(settingsProvider). // its values are inserted unchanged
+	WithMaxResolutionDepth(2).
+	Build()
+```
+
+`AddValuesOnlyProtectedCache(cache)` does the same for a cache, and
+`configurationresolver.ValuesOnly(provider)` marks a provider passed anywhere else, including
+inside a `CompositeValueProvider`. Wherever a value comes from, its items can name only keys the
+template already names: the mark limits where a secret can be copied to, not which secrets are
+read.
+
 ## 4. Keep templates in the caches themselves
 
 `ResolvingProtectedCacheCollection` resolves templates for you, on lookup. It works like

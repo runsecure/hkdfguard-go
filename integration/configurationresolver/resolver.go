@@ -115,6 +115,11 @@ func (r *ConfigurationItemResolver) MaxResolutionDepth() int {
 // leads back to itself fails with KeyCycle. An error in a value reports the position of the item
 // in the source that led to it. A value that is resolved is held in a buffer that is wiped
 // afterwards, and is never read as a string.
+//
+// Above 1, a value's items are resolved whichever provider it came from, against the keys the
+// template allows: a provider that can set a value to "${db-password}" can copy that secret
+// wherever its own value is inserted. Wrap each provider you don't trust that far in ValuesOnly,
+// whose values are inserted as they are at any depth.
 func (r *ConfigurationItemResolver) WithMaxResolutionDepth(depth int) (*ConfigurationItemResolver, error) {
 	if depth < 1 {
 		return nil, fmt.Errorf("configurationresolver: the maximum resolution depth must be at least 1, not %d", depth)
@@ -228,7 +233,7 @@ func (run *resolution) tryWriteValue(key string, sourceIndex, depth int) (bool, 
 	}
 
 	room := run.destination[run.written:]
-	valueLength, status, err := run.resolver.valueProvider.TryGetBytes(run.ctx, key, room)
+	valueLength, status, valuesOnly, err := tryGetBytesMarked(run.ctx, run.resolver.valueProvider, key, room)
 	if err != nil {
 		var keyErr *ConfigurationKeyError
 		if errors.As(err, &keyErr) && !keyErr.HasSourceIndex {
@@ -252,7 +257,7 @@ func (run *resolution) tryWriteValue(key string, sourceIndex, depth int) (bool, 
 	}
 
 	value := room[:valueLength]
-	if depth >= run.resolver.maxResolutionDepth || !bytes.Contains(value, run.resolver.start) {
+	if valuesOnly || depth >= run.resolver.maxResolutionDepth || !bytes.Contains(value, run.resolver.start) {
 		run.written += valueLength
 		return true, nil
 	}

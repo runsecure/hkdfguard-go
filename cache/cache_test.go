@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/dek"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -257,7 +260,7 @@ func TestACiphertextMovedUnderAnotherName_FailsAuthentication_AndTheOriginalStil
 
 // --- Key rotation ---------------------------------------------------------------------------
 
-func TestValuesStoredBeforeAndAfterARotation_UseTheirOwnKeys_AndAllDecrypt(t *testing.T) {
+func TestARotation_ReEncryptsEveryValueUnderTheNewKey_AndAllDecrypt(t *testing.T) {
 	ring, keys := newRing(t, 1)
 	c := New(ring)
 	mustAdd(t, c, "before", "old")
@@ -266,8 +269,14 @@ func TestValuesStoredBeforeAndAfterARotation_UseTheirOwnKeys_AndAllDecrypt(t *te
 	_ = ring.Add(bg, 2, keys[2])
 	mustAdd(t, c, "after", "new")
 
-	if len(keys[1].encryptAADs) != 1 || len(keys[2].encryptAADs) != 1 {
-		t.Errorf("v1 encrypted %d values, v2 %d", len(keys[1].encryptAADs), len(keys[2].encryptAADs))
+	// "before" was read under v1 once, on rotation, and written under v2 with "after".
+	if len(keys[1].encryptAADs) != 1 || len(keys[1].decryptAADs) != 1 || len(keys[2].encryptAADs) != 2 {
+		t.Errorf("v1 encrypted %d and decrypted %d values, v2 encrypted %d",
+			len(keys[1].encryptAADs), len(keys[1].decryptAADs), len(keys[2].encryptAADs))
+	}
+	entry, _ := c.store.entries.Load(matchKey("before"))
+	if version := entry.(*hkdfguard.KeyTrackingValue).KeyVersion; version != 2 {
+		t.Errorf("before is under version %d", version)
 	}
 	if before, _ := get(t, c, "before"); before != "old" {
 		t.Errorf("before = %q", before)
@@ -275,6 +284,43 @@ func TestValuesStoredBeforeAndAfterARotation_UseTheirOwnKeys_AndAllDecrypt(t *te
 	if after, _ := get(t, c, "after"); after != "new" {
 		t.Errorf("after = %q", after)
 	}
+}
+
+// countingNotifier counts the rotation callbacks registered with its ring and not yet removed.
+type countingNotifier struct {
+	*dek.KeyRing
+	active atomic.Int32
+}
+
+func (n *countingNotifier) AddRotationCallback(onRotated func(int)) func() {
+	n.active.Add(1)
+	remove := n.KeyRing.AddRotationCallback(onRotated)
+	return func() {
+		n.active.Add(-1)
+		remove()
+	}
+}
+
+func TestACacheThatIsNoLongerReferenced_LeavesTheRingsCallbacks(t *testing.T) {
+	ring, _ := newRing(t, 1)
+	notifier := &countingNotifier{KeyRing: ring}
+	func() {
+		c := New(notifier)
+		mustAdd(t, c, "item", "value")
+	}()
+	if notifier.active.Load() != 1 {
+		t.Fatalf("%d callbacks registered", notifier.active.Load())
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for notifier.active.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the collected cache's callback was never removed")
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond)
+	}
+	_ = ring.Add(bg, 2, newRecordingKey(t))
 }
 
 func TestAddOrUpdate_AfterARotation_ReEncryptsUnderTheNewKey(t *testing.T) {

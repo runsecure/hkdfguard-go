@@ -116,6 +116,16 @@ func (b ValueProviderBase) TryGetValue(ctx context.Context, key string) (string,
 // value doesn't fit in the destination ends the lookup with DestinationTooSmall, rather than
 // falling through to a lower-priority value. An error a provider returns ends the lookup too. Put
 // the provider you trust most first.
+//
+// A provider that reports NotFound hasn't the key, whatever its reason: ProtectedCacheValueProvider
+// reports an empty value so, as an empty value is missing throughout HkdfGuard's caches. So the
+// next provider's value is used, and a source can't hold a key as deliberately empty to keep a
+// lower provider's value out: leave a key a lower provider may set out of that provider instead.
+//
+// With a resolver's WithMaxResolutionDepth above 1, the items in a value are resolved too, whichever
+// provider it came from, so a provider whose values hold an item can copy any value the template
+// allows into its own. Wrap a provider you don't trust that far in ValuesOnly: its values are then
+// inserted as they are, at any depth.
 type CompositeValueProvider struct {
 	providers []ValueProvider
 }
@@ -167,4 +177,67 @@ func (c *CompositeValueProvider) TryGetBytes(ctx context.Context, key string, de
 		}
 	}
 	return 0, NotFound, nil
+}
+
+// valuesOnlyReporter is a provider that can tell a resolver which of its values are not to be
+// resolved further: those from a provider wrapped in ValuesOnly.
+type valuesOnlyReporter interface {
+	tryGetBytesMarked(ctx context.Context, key string, destination []byte) (written int, status ValueStatus, valuesOnly bool, err error)
+}
+
+// tryGetBytesMarked is provider's TryGetBytes, and whether the value found is not to be resolved
+// further.
+func tryGetBytesMarked(ctx context.Context, provider ValueProvider, key string, destination []byte) (int, ValueStatus, bool, error) {
+	if marked, ok := provider.(valuesOnlyReporter); ok {
+		return marked.tryGetBytesMarked(ctx, key, destination)
+	}
+	written, status, err := provider.TryGetBytes(ctx, key, destination)
+	return written, status, false, err
+}
+
+func (c *CompositeValueProvider) tryGetBytesMarked(ctx context.Context, key string, destination []byte) (int, ValueStatus, bool, error) {
+	for _, provider := range c.providers {
+		written, status, valuesOnly, err := tryGetBytesMarked(ctx, provider, key, destination)
+		if err != nil {
+			return 0, NotFound, false, err
+		}
+		if status != NotFound {
+			return written, status, valuesOnly, nil
+		}
+	}
+	return 0, NotFound, false, nil
+}
+
+// ValuesOnly returns a provider that provides provider's values, marked so that a resolver
+// inserts them as they are, never resolving the items in them, whatever its
+// WithMaxResolutionDepth: for a provider whose values someone you trust less than the template's
+// author can set, or that may themselves hold the token's sequences. It is the resolver's
+// counterpart of ResolvingProtectedCacheCollection.AddValuesOnly. The mark holds through a
+// CompositeValueProvider; at depth 1, the default, it changes nothing. It panics when provider is
+// nil.
+func ValuesOnly(provider ValueProvider) ValueProvider {
+	if provider == nil {
+		panic("configurationresolver: ValuesOnly was given a nil value provider")
+	}
+	return valuesOnlyProvider{provider: provider}
+}
+
+// valuesOnlyProvider is ValuesOnly's provider.
+type valuesOnlyProvider struct {
+	provider ValueProvider
+}
+
+var _ valuesOnlyReporter = valuesOnlyProvider{}
+
+func (v valuesOnlyProvider) TryGetValue(ctx context.Context, key string) (string, ValueStatus, error) {
+	return v.provider.TryGetValue(ctx, key)
+}
+
+func (v valuesOnlyProvider) TryGetBytes(ctx context.Context, key string, destination []byte) (int, ValueStatus, error) {
+	return v.provider.TryGetBytes(ctx, key, destination)
+}
+
+func (v valuesOnlyProvider) tryGetBytesMarked(ctx context.Context, key string, destination []byte) (int, ValueStatus, bool, error) {
+	written, status, err := v.provider.TryGetBytes(ctx, key, destination)
+	return written, status, true, err
 }

@@ -12,6 +12,10 @@ const MaxBodyLength = 1024 * 1024
 
 const initialBodyLength = 16 * 1024
 
+// maxEmptyReads is how many reads in a row may return no bytes and no error before ReadBody gives
+// up with io.ErrNoProgress, as bufio does, instead of spinning forever.
+const maxEmptyReads = 100
+
 // ReadBody reads a response body that holds a secret to its end into a buffer of its own - grown by
 // copying and zeroing each smaller one, never through a bytes.Buffer or io.ReadAll, whose discarded
 // arrays would keep the secret - for a store's writer to take it from: the Go port of the .NET
@@ -19,7 +23,8 @@ const initialBodyLength = 16 * 1024
 // closed.
 //
 // It fails with ErrInvalidArgument when body is nil, with ErrInvalidSecretData when the body is
-// MaxBodyLength bytes or more, and with the reader's error when it can't be read; the buffer is
+// MaxBodyLength bytes or more, with io.ErrNoProgress when the body returns no bytes and no error
+// 100 times in a row, and with the reader's error when it can't be read; the buffer is
 // zeroed, and nil returned, on any failure.
 func ReadBody(body io.Reader) ([]byte, error) {
 	if body == nil {
@@ -27,6 +32,7 @@ func ReadBody(body io.Reader) ([]byte, error) {
 	}
 	buffer := make([]byte, initialBodyLength)
 	n := 0
+	empty := 0
 	for {
 		read, err := body.Read(buffer[n:])
 		n += read
@@ -36,6 +42,12 @@ func ReadBody(body io.Reader) ([]byte, error) {
 		if err != nil {
 			hkdfguard.Wipe(buffer)
 			return nil, err
+		}
+		if read > 0 {
+			empty = 0
+		} else if empty++; empty >= maxEmptyReads {
+			hkdfguard.Wipe(buffer)
+			return nil, io.ErrNoProgress
 		}
 		if n < len(buffer) {
 			continue

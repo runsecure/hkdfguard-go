@@ -76,6 +76,8 @@ var alwaysTrusted = []string{sidSystem, sidAdministrators, sidTrustedInstaller}
 // everybody in it, an attacker among them.
 var neverTrusted = []string{
 	"S-1-1-0",      // Everyone
+	"S-1-3-0",      // CREATOR OWNER: whoever creates an item below, in an inheritable entry
+	"S-1-3-4",      // OWNER RIGHTS: whoever owns the item at the time
 	"S-1-2-0",      // LOCAL: anyone signed in at the machine
 	"S-1-2-1",      // CONSOLE LOGON
 	"S-1-5-1",      // DIALUP
@@ -88,7 +90,9 @@ var neverTrusted = []string{
 	"S-1-5-12",     // RESTRICTED: every process running with a restricted token
 	"S-1-5-13",     // TERMINAL SERVER USER
 	"S-1-5-14",     // REMOTE INTERACTIVE LOGON
+	"S-1-5-10",     // SELF: whichever account the object (a user or computer) represents
 	"S-1-5-15",     // This Organization
+	"S-1-5-17",     // IUSR: the account every anonymous IIS request runs as
 	"S-1-5-19",     // LOCAL SERVICE: one account, shared by every service configured to run as it
 	"S-1-5-20",     // NETWORK SERVICE: likewise
 	"S-1-5-33",     // WRITE RESTRICTED: every process running with a write-restricted token
@@ -100,7 +104,9 @@ var neverTrusted = []string{
 	"S-1-5-1000",   // Other Organization
 	"S-1-5-32-545", // BUILTIN\Users
 	"S-1-5-32-546", // BUILTIN\Guests
+	"S-1-5-32-547", // BUILTIN\Power Users: kept for compatibility, any account may be in it
 	"S-1-5-32-554", // BUILTIN\Pre-Windows 2000 Compatible Access
+	"S-1-5-32-568", // BUILTIN\IIS_IUSRS: every IIS application pool
 	"S-1-15-2-1",   // ALL APPLICATION PACKAGES
 	"S-1-15-2-2",   // ALL RESTRICTED APPLICATION PACKAGES
 	"S-1-18-1",     // Authentication authority asserted identity: every account a domain controller vouched for
@@ -200,6 +206,32 @@ type winSecurity struct {
 // accountNameFunc is the account a SID string maps to, or "" - for describing principals in
 // messages.
 type accountNameFunc func(sid string) string
+
+// secretReaders returns who may read a secret file under KeyFileTrust.RequirePrivateSecrets, as
+// canonical SID strings: the trusted principals, the account this process runs as (processUser,
+// "" if it can't be read), and SecretReaderWindowsPrincipals, each of which must be a SID and not
+// one every account is in (ErrInvalidTrust).
+func secretReaders(trust KeyFileTrust, trusted []string, processUser string, canonicalSID func(string) (string, bool), accountName accountNameFunc) ([]string, error) {
+	readers := slices.Clone(trusted)
+	if processUser != "" {
+		readers = append(readers, processUser)
+	}
+	for _, value := range trust.secretReaderWindowsSIDs {
+		sid, ok := "", false
+		if value != "" {
+			sid, ok = canonicalSID(value)
+		}
+		if !ok {
+			return nil, invalidTrust("KeyFileTrust.SecretReaderWindowsPrincipals holds '%s', which is not a security identifier (S-1-...).", value)
+		}
+		if isNeverTrusted(sid) {
+			return nil, invalidTrust("KeyFileTrust.SecretReaderWindowsPrincipals holds %s, which every account (or every signed-in one, or a whole class of them) is in; "+
+				"letting it read a secret file lets anyone read it.", describePrincipal(sid, accountName))
+		}
+		readers = append(readers, sid)
+	}
+	return readers, nil
+}
 
 // trustedPrincipals returns the principals trust trusts, the always-trusted ones included, as
 // canonical SID strings. canonicalSID returns a SID string's canonical form, or false if it isn't
@@ -305,6 +337,50 @@ func verifyTrustedOnly(security winSecurity, fullPath, item string, guarded uint
 		}
 	}
 	return nil
+}
+
+// File read rights (winnt.h): what lets a principal read a file's contents. MAXIMUM_ALLOWED in an
+// ACE grants what the rest of the DACL would.
+const (
+	rightReadData       = 0x0001 // FILE_READ_DATA
+	rightMaximumAllowed = 0x0200_0000
+	rightGenericRead    = 0x8000_0000
+)
+
+// readRights is any right that lets a principal read a file's contents.
+const readRights = rightReadData | rightMaximumAllowed | rightGenericAll | rightGenericRead
+
+// verifyPrivate refuses a secret file, under KeyFileTrust.RequirePrivateSecrets, whose DACL lets
+// anyone but readers (secretReaders) read it: an Allow entry granting any of readRights to another
+// principal. Inherit-only and Deny entries are ignored, and a missing DACL or an entry that can't be
+// evaluated refused, as verifyTrustedOnly does.
+func verifyPrivate(security winSecurity, fullPath string, readers []string, accountName accountNameFunc) error {
+	if security.daclAbsent {
+		return notPrivateWindows(fullPath, "it has no DACL, which lets every user read it")
+	}
+	for _, ace := range security.aces {
+		if ace.flags&inheritOnlyACE != 0 {
+			continue
+		}
+		switch ace.aceType {
+		case aceDenied, aceDeniedObject, aceDeniedCallback, aceDeniedCallbackObject:
+			continue
+		case aceAllowed, aceAllowedCallback:
+			if ace.mask&readRights != 0 && (ace.sid == "" || !slices.Contains(readers, ace.sid)) {
+				return notPrivateWindows(fullPath, "it grants %s to %s", describeRights(ace.mask), describePrincipal(ace.sid, accountName))
+			}
+		default:
+			return notPrivateWindows(fullPath, "it has an access control entry of type 0x%02X, which this check can't evaluate", ace.aceType)
+		}
+	}
+	return nil
+}
+
+// notPrivateWindows is the refusal of a secret file others may read, under
+// KeyFileTrust.RequirePrivateSecrets.
+func notPrivateWindows(path, format string, args ...any) *KeyFileError {
+	return keyFileError(ErrUntrusted, path, "'%s' is not private: %s. Let only administrators, the service's account and "+
+		"KeyFileTrustOptions.SecretReaderWindowsPrincipals read it, or turn off RequirePrivateSecrets.", path, fmt.Sprintf(format, args...))
 }
 
 // rightNames names an access mask's bits, as describeRights does: .NET's FileSystemRights names,

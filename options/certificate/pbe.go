@@ -94,16 +94,22 @@ func prfFor(oid asn1.ObjectIdentifier) (func() hash.Hash, bool) {
 	return nil, false
 }
 
-// iterationBudget counts the key-derivation iterations one file has spent.
+// iterationBudget counts the hash-chain iterations one file has spent: a derivation of iterations
+// that runs chains chains - PBKDF2 one per block of the PRF's output it derives, PKCS#12's one per
+// block of the hash's, and once each for a key and its IV - costs iterations × chains, so the
+// budget bounds the work done, not the count the file states.
 type iterationBudget struct{ spent int }
 
-func (b *iterationBudget) spend(iterations int) error {
-	if iterations < 1 || iterations > maxIterations || b.spent+iterations > maxTotalIterations {
+func (b *iterationBudget) spend(iterations, chains int) error {
+	if iterations < 1 || iterations > maxIterations || chains < 1 || b.spent+iterations*chains > maxTotalIterations {
 		return errIterationsOutOfRange
 	}
-	b.spent += iterations
+	b.spent += iterations * chains
 	return nil
 }
+
+// chainsFor is how many hash chains deriving length bytes runs with a hash of hashSize bytes.
+func chainsFor(length, hashSize int) int { return (length + hashSize - 1) / hashSize }
 
 // macKey is a keyed HMAC whose pads are wiped: the inner and outer hash states after the key's
 // block, marshaled, so each use restores them instead of hashing the key again.
@@ -350,7 +356,12 @@ func decryptPBE(algorithm pkix.AlgorithmIdentifier, password, ciphertext []byte,
 		if err := unmarshalExact(algorithm.Parameters.FullBytes, &params); err != nil {
 			return nil, fmt.Errorf("%w: PKCS#12 PBE parameters: %v", ErrInvalidFile, err)
 		}
-		if err := budget.spend(params.Iterations); err != nil {
+		keyLength := 24
+		if algorithm.Algorithm.Equal(oidPBEWithSHAAnd2DES) {
+			keyLength = 16
+		}
+		// The key and the IV are two derivations, the key's two chains long for three-key 3DES.
+		if err := budget.spend(params.Iterations, chainsFor(keyLength, sha1.Size)+chainsFor(des.BlockSize, sha1.Size)); err != nil {
 			return nil, err
 		}
 		bmp, err := pkcs12Password(password)
@@ -358,10 +369,6 @@ func decryptPBE(algorithm pkix.AlgorithmIdentifier, password, ciphertext []byte,
 			return nil, err
 		}
 		defer hkdfguard.Wipe(bmp)
-		keyLength := 24
-		if algorithm.Algorithm.Equal(oidPBEWithSHAAnd2DES) {
-			keyLength = 16
-		}
 		key := pkcs12KDF(sha1.New, bmp, params.Salt, params.Iterations, pkcs12KeyID, keyLength)
 		if keyLength == 16 { // two-key 3DES is K1 K2 K1
 			expanded := make([]byte, 24)
@@ -424,9 +431,6 @@ func pbes2Cipher(params pbes2Params, password []byte, budget *iterationBudget) (
 	if err := unmarshalExact(params.KeyDerivationFunc.Parameters.FullBytes, &kdf); err != nil {
 		return nil, nil, fmt.Errorf("%w: PBKDF2 parameters: %v", ErrInvalidFile, err)
 	}
-	if err := budget.spend(kdf.IterationCount); err != nil {
-		return nil, nil, err
-	}
 	newHash := sha1.New
 	if len(kdf.PRF.Algorithm) > 0 {
 		var ok bool
@@ -456,6 +460,11 @@ func pbes2Cipher(params pbes2Params, password []byte, budget *iterationBudget) (
 	var iv []byte
 	if err := unmarshalExact(scheme.Parameters.FullBytes, &iv); err != nil {
 		return nil, nil, fmt.Errorf("%w: the cipher's IV: %v", ErrInvalidFile, err)
+	}
+	// Charged once the PRF and key length are known: PBKDF2 runs a chain per block of the PRF's
+	// output it derives.
+	if err := budget.spend(kdf.IterationCount, chainsFor(keyLength, newHash().Size())); err != nil {
+		return nil, nil, err
 	}
 
 	key := pbkdf2Derive(newHash, password, kdf.Salt, kdf.IterationCount, keyLength)

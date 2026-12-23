@@ -9,10 +9,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/runsecure/hkdfguard-go/internal/secretjson"
 )
 
 // ErrDuplicateKey reports two configuration keys that differ only in ASCII case, which would make
-// a case-insensitive lookup ambiguous.
+// a case-insensitive lookup ambiguous, or a JSON member named twice in one object.
 var ErrDuplicateKey = errors.New("encryptedconfig: duplicate configuration key")
 
 // asciiUpper upper-cases a-z and leaves every other byte alone - the same rule
@@ -59,8 +61,8 @@ func EnvLookup(prefix string) Lookup {
 // FlattenJSON flattens a JSON document into configuration keys the way .NET's JSON configuration
 // does: nested object members join with ':' ("ConnectionStrings:Admin"), and array elements use
 // their index ("Hosts:0"). Strings are taken as they are, numbers as written, booleans as "true" or
-// "false", and null as "". Pass the result to NewMapLookup. Keys that differ only in ASCII case
-// are refused with ErrDuplicateKey.
+// "false", and null as "". Pass the result to NewMapLookup. A member named twice in one object, or
+// keys that differ only in ASCII case, are refused with ErrDuplicateKey.
 func FlattenJSON(document []byte) (map[string]string, error) {
 	decoder := json.NewDecoder(bytes.NewReader(document))
 	decoder.UseNumber()
@@ -74,6 +76,11 @@ func FlattenJSON(document []byte) (map[string]string, error) {
 	}
 	if _, ok := root.(map[string]any); !ok {
 		return nil, errors.New("encryptedconfig: invalid JSON: the document must be an object")
+	}
+	// encoding/json keeps the last of two members of one name: refused, as .NET's configuration
+	// refuses it. Configuration keys aren't secret, so it is named.
+	if name, dup := secretjson.DuplicateMember(document); dup {
+		return nil, fmt.Errorf("%w: '%s' appears more than once in one object", ErrDuplicateKey, name)
 	}
 
 	values := map[string]string{}

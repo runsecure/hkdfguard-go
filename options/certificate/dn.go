@@ -21,6 +21,10 @@ type distinguishedName [][]attribute
 type attribute struct {
 	oid   asn1.ObjectIdentifier
 	value string
+
+	// notText marks a certificate's attribute whose value isn't a string type - an OCTET STRING or
+	// BIT STRING, say - and is only rendered (fmt.Sprint) for messages: it never matches.
+	notText bool
 }
 
 // The attribute keywords a configured subject may use, as Windows' CertStrToName and .NET accept
@@ -141,14 +145,14 @@ func parseAttribute(s string) (attribute, string, byte, error) {
 			}
 			after := strings.TrimLeft(rest[i+1:], " ")
 			if after == "" {
-				return attribute{oid, value.String()}, "", 0, nil
+				return attribute{oid: oid, value: value.String()}, "", 0, nil
 			}
 			if after[0] != ',' && after[0] != ';' && after[0] != '+' {
 				return attribute{}, "", 0, errNotADistinguishedName
 			}
-			return attribute{oid, value.String()}, after[1:], after[0], nil
+			return attribute{oid: oid, value: value.String()}, after[1:], after[0], nil
 		case !quoted && (c == ',' || c == ';' || c == '+'):
-			return attribute{oid, value.String()[:trailing]}, rest[i+1:], c, nil
+			return attribute{oid: oid, value: value.String()[:trailing]}, rest[i+1:], c, nil
 		default:
 			value.WriteByte(c)
 			if c != ' ' || quoted {
@@ -159,7 +163,7 @@ func parseAttribute(s string) (attribute, string, byte, error) {
 	if quoted {
 		return attribute{}, "", 0, errNotADistinguishedName // no closing quote
 	}
-	return attribute{oid, value.String()[:trailing]}, "", 0, nil
+	return attribute{oid: oid, value: value.String()[:trailing]}, "", 0, nil
 }
 
 // attributeType is the OID a keyword or dotted OID names.
@@ -210,7 +214,8 @@ func decodeName(raw []byte, which string) (distinguishedName, error) {
 	for i := len(sequence) - 1; i >= 0; i-- {
 		rdn := make([]attribute, 0, len(sequence[i]))
 		for _, atv := range sequence[i] {
-			rdn = append(rdn, attribute{atv.Type, attributeValue(atv.Value)})
+			_, isText := atv.Value.(string)
+			rdn = append(rdn, attribute{oid: atv.Type, value: attributeValue(atv.Value), notText: !isText})
 		}
 		name = append(name, rdn)
 	}
@@ -227,7 +232,8 @@ func attributeValue(value any) string {
 }
 
 // equalFold reports whether two names are the same, attribute by attribute, comparing values
-// ignoring case.
+// ignoring ASCII case only - Unicode folding would let 'ſ' (U+017F) stand for 's', or the Kelvin
+// sign for 'k' - and never matching a value that isn't text.
 func (d distinguishedName) equalFold(other distinguishedName) bool {
 	if len(d) != len(other) {
 		return false
@@ -237,7 +243,8 @@ func (d distinguishedName) equalFold(other distinguishedName) bool {
 			return false
 		}
 		for j := range d[i] {
-			if !d[i][j].oid.Equal(other[i][j].oid) || !strings.EqualFold(d[i][j].value, other[i][j].value) {
+			a, b := d[i][j], other[i][j]
+			if !a.oid.Equal(b.oid) || a.notText || b.notText || !equalFoldASCII(a.value, b.value) {
 				return false
 			}
 		}

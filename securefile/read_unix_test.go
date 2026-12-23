@@ -4,19 +4,20 @@ package securefile
 
 import (
 	"bytes"
-	"encoding/base64"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
-	"time"
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/keyfiledir"
 )
 
-// ReadTrustedKeyFile against real files on Linux and macOS. A key file this user writes must be in
+// ReadTrustedFile against real files on Linux and macOS. A key file this user writes must be in
 // a directory whose whole chain is root's or this user's and writable by neither group nor others
 // - so never under /tmp, /var/tmp or /dev/shm, where t.TempDir() puts its directories on Linux.
 // keyFileDirectory finds one (see keyfiledir.New), or skips the test saying why.
@@ -32,6 +33,20 @@ func trustThisUser() KeyFileTrust {
 
 func isRoot() bool { return os.Geteuid() == 0 }
 
+// requireRootOwnedFileSystem skips a test that relies on this host's / (and so /etc, /tmp) being
+// root's: in a user-namespace sandbox (a Flatpak, bubblewrap or similar), / is a tmpfs the user
+// owns, so every path beneath it is - rightly - refused before the test's own point is reached.
+func requireRootOwnedFileSystem(t *testing.T) {
+	t.Helper()
+	info, err := os.Stat("/")
+	if err != nil {
+		t.Skipf("/: %v", err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+		t.Skipf("/ is owned by uid %d, not root (a user-namespace sandbox?): nothing here is trusted", st.Uid)
+	}
+}
+
 func writeUnixKeyFile(t *testing.T, path string, contents []byte, mode os.FileMode) {
 	t.Helper()
 	if err := os.WriteFile(path, contents, mode); err != nil {
@@ -44,10 +59,11 @@ func writeUnixKeyFile(t *testing.T, path string, contents []byte, mode os.FileMo
 
 func readUnix(t *testing.T, path string, trust KeyFileTrust) ([]byte, error) {
 	t.Helper()
-	return ReadTrustedKeyFile(t.Context(), path, trust)
+	return ReadTrustedFile(t.Context(), path, trust, 4096)
 }
 
 func TestUnixKeyFile_RefusesAFileUnderTheSharedTempDirectory(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	// /tmp is writable by everyone (sticky or not), so nothing beneath it is trusted.
 	directory, err := os.MkdirTemp("/tmp", "hkdfguard-")
 	if err != nil {
@@ -88,11 +104,13 @@ func TestUnixKeyFile_RefusesAFileOwnedByAnAccountTheTrustDoesNotName(t *testing.
 }
 
 func TestUnixKeyFile_ReportsAMissingFileAsNotFound(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	_, err := readUnix(t, fmt.Sprintf("/hkdfguard-missing-%x.key", random(8)), AdministratorsOnly())
 	requireKeyFileError(t, err, fs.ErrNotExist)
 }
 
 func TestUnixKeyFile_PassesARootOwnedSystemFilesLocation(t *testing.T) {
+	requireRootOwnedFileSystem(t)
 	// /etc/hosts: root-owned all the way up, and not a key - so it may be refused for its contents
 	// (or size), never for where it lives.
 	if _, err := os.Stat("/etc/hosts"); err != nil {
@@ -182,13 +200,6 @@ func TestUnixKeyFile_RefusesAWorldWritableFile_WhateverIsTrusted(t *testing.T) {
 	requireKeyFileError(t, err, ErrUntrusted, "writable by every user")
 }
 
-func TestUnixKeyFile_RefusesAPlaintextKeyOnceItsLocationPasses(t *testing.T) {
-	path := filepath.Join(keyFileDirectory(t), "v1.key")
-	writeUnixKeyFile(t, path, []byte(base64.StdEncoding.EncodeToString(random(32))+"\n"), 0o600)
-	_, err := readUnix(t, path, trustThisUser())
-	requireKeyFileError(t, err, hkdfguard.ErrInvalidKeyFile, "unwrapped")
-}
-
 func TestUnixKeyFile_RefusesADirectoryAsNotARegularFile(t *testing.T) {
 	_, err := readUnix(t, keyFileDirectory(t), trustThisUser())
 	requireKeyFileError(t, err, ErrUntrusted, "not a regular file")
@@ -201,33 +212,70 @@ func TestUnixKeyFile_RefusesAFileThisAccountMayNotRead(t *testing.T) {
 	path := filepath.Join(keyFileDirectory(t), "v1.key")
 	writeUnixKeyFile(t, path, wrapped(), 0o200) // write-only
 	_, err := readUnix(t, path, trustThisUser())
-	requireKeyFileError(t, err, fs.ErrPermission, "Could not open key file", "EACCES")
+	requireKeyFileError(t, err, fs.ErrPermission, "Could not open file", "EACCES")
 }
 
-func TestUnixKeyFile_ReportsTheModificationTimeOfTheFileItRead(t *testing.T) {
-	key := wrapped()
+// A real key file named with a trailing separator, "/." or "//" is refused as not found, as the
+// kernel would refuse to open it (ENOTDIR), never read as the file.
+func TestReadUnix_RefusesAKeyFileNamedWithATrailingSeparator(t *testing.T) {
 	path := filepath.Join(keyFileDirectory(t), "v1.key")
-	writeUnixKeyFile(t, path, key, 0o600)
-	written := time.Now().Add(-400 * 24 * time.Hour).Truncate(time.Second)
-	if err := os.Chtimes(path, written, written); err != nil {
+	writeUnixKeyFile(t, path, wrapped(), 0o600)
+	for _, named := range []string{path + "/", path + "/.", path + "//"} {
+		if got, err := readUnix(t, named, trustThisUser()); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: %d bytes, %v; want fs.ErrNotExist", named, len(got), err)
+		}
+	}
+}
+
+// parseSecret reads path as a secret file, through ParseTrustedFile.
+func parseSecret(t *testing.T, path string, trust KeyFileTrust) error {
+	t.Helper()
+	_, err := ParseTrustedFile(t.Context(), path, trust, 4096, func(contents []byte) (int, error) { return len(contents), nil })
+	return err
+}
+
+// privateForThisUser trusts this process's user to have written the file, holds secret files to
+// who may read them, and lets readerGroups read.
+func privateForThisUser(readerGroups ...uint32) KeyFileTrust {
+	return NewKeyFileTrust(KeyFileTrustOptions{
+		UnixUserIDs: []uint32{uint32(os.Geteuid())}, RequirePrivateSecrets: true, SecretReaderUnixGroupIDs: readerGroups,
+	})
+}
+
+// Under RequirePrivateSecrets a secret file others may read is refused, a group-readable one unless
+// its group may read secrets; ReadTrustedFile, for contents that aren't secret, isn't held to it,
+// and neither is a trust that doesn't ask.
+func TestParseUnix_RequirePrivateSecrets_RefusesASecretFileOthersMayRead(t *testing.T) {
+	path := filepath.Join(keyFileDirectory(t), "key.pem")
+	writeUnixKeyFile(t, path, []byte("secret"), 0o600)
+	if err := parseSecret(t, path, privateForThisUser()); err != nil {
+		t.Fatalf("0600: %v", err)
+	}
+
+	writeUnixKeyFile(t, path, []byte("secret"), 0o644)
+	if err := parseSecret(t, path, privateForThisUser()); !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), "readable by every user") {
+		t.Fatalf("0644: %v; want refused as readable by every user", err)
+	}
+	if _, err := ReadTrustedFile(t.Context(), path, privateForThisUser(), 4096); err != nil {
+		t.Fatalf("0644 through ReadTrustedFile: %v", err)
+	}
+	if err := parseSecret(t, path, NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{uint32(os.Geteuid())}})); err != nil {
+		t.Fatalf("0644 without RequirePrivateSecrets: %v", err)
+	}
+
+	writeUnixKeyFile(t, path, []byte("secret"), 0o640)
+	info, err := os.Stat(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	got, modified, err := ReadTrustedKeyFileWithModTime(t.Context(), path, trustThisUser())
-
-	if err != nil || !bytes.Equal(got, key) {
-		t.Fatalf("read %x, %v; want the key", got, err)
+	group := info.Sys().(*syscall.Stat_t).Gid
+	if group == 0 {
+		t.Skip("the key file's group is root's, which may always read")
 	}
-	if !modified.Equal(written) {
-		t.Errorf("modified %v, want %v", modified, written)
+	if err := parseSecret(t, path, privateForThisUser()); !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), fmt.Sprintf("readable by group %d", group)) {
+		t.Fatalf("0640: %v; want refused as readable by group %d", err, group)
 	}
-}
-
-func TestUnixKeyFile_ARefusedFile_ReportsNoModificationTime(t *testing.T) {
-	_, modified, err := ReadTrustedKeyFileWithModTime(t.Context(), "/hkdfguard-missing/v1.key", trustThisUser())
-
-	requireKeyFileError(t, err, fs.ErrNotExist)
-	if !modified.IsZero() {
-		t.Errorf("modified %v for a file that was not read", modified)
+	if err := parseSecret(t, path, privateForThisUser(group)); err != nil {
+		t.Fatalf("0640 with group %d a reader: %v", group, err)
 	}
 }

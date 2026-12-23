@@ -128,3 +128,15 @@ func mustRead(t *testing.T, path string) []byte {
 	}
 	return data
 }
+
+// The hash is checked before the PSS salt length is compared with its size: crypto.Hash.Size panics
+// for a hash that isn't available, and the caller picks it. No call reaches the keychain.
+func TestKeychain_PSSWithAnUnsupportedHash_IsRefused_WithoutPanicking(t *testing.T) {
+	key := &keychainKey{}
+	for _, hash := range []crypto.Hash{0, crypto.MD4, crypto.SHA3_256} {
+		_, err := key.signRSA(make([]byte, 32), &rsa.PSSOptions{SaltLength: 10, Hash: hash})
+		if !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%v: %v; want ErrUnsupported", hash, err)
+		}
+	}
+}

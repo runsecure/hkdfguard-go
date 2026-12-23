@@ -13,7 +13,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 
 	"github.com/runsecure/hkdfguard-go/cache"
-	"github.com/runsecure/hkdfguard-go/internal/kmstest"
+	"github.com/runsecure/hkdfguard-go/internal/testsettings"
 )
 
 // Real calls against a secret the caller provides, named in azure.test.properties at the repository
@@ -49,7 +49,7 @@ func setting(t *testing.T, name string) string {
 	if value := os.Getenv(name); value != "" {
 		return value
 	}
-	return kmstest.Settings(t, settingsFile)[name]
+	return testsettings.Settings(t, settingsFile)[name]
 }
 
 // configuredSecret is the vault URL and secret name of the configured secret identifier; it skips

@@ -12,6 +12,7 @@ import (
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache"
+	"github.com/runsecure/hkdfguard-go/internal/answercheck"
 )
 
 // MaxSecretNameLength is the longest name Secrets Manager accepts for a secret.
@@ -26,6 +27,10 @@ var (
 	// so the SDK, not the cache, parsed the secret. Nothing is cached, and the binary value it
 	// returned, if any, is zeroed; a SecretString it returned is a Go string, beyond reach.
 	ErrNotCaptured = errors.New("awssecretsmanager: GetSecretValue answered without running the cache's capture middleware")
+
+	// ErrInvalidResponse reports a GetSecretValue response for a secret other than the one asked
+	// for. Nothing from it is cached.
+	ErrInvalidResponse = errors.New("awssecretsmanager: invalid Secrets Manager response")
 )
 
 // Client is what the cache needs of a Secrets Manager client: the one call it makes, as the AWS SDK
@@ -62,7 +67,8 @@ type Options struct {
 // missing, and looked up again next time. Any other failure (access denied, a secret scheduled for
 // deletion, AWS unreachable, no credentials) is returned as the SDK's error, so errors.As reaches a
 // *types.InvalidRequestException, a smithy.APIError, and so on; a response body that can't be read
-// as a secret wraps cache.ErrInvalidSecretData. A SecretString is cached as its UTF-8 bytes; a
+// as a secret wraps cache.ErrInvalidSecretData, and one whose Name isn't the secret asked for,
+// exactly, fails with ErrInvalidResponse, with nothing from it cached. A SecretString is cached as its UTF-8 bytes; a
 // SecretBinary as its bytes. A key/value secret - a SecretString holding a JSON object - is cached
 // whole under its name and each member under "name#key" ("prod/app#password"), all from one
 // GetSecretValue (see cache.RemoteCache); a SecretBinary is never split. A cached value isn't
@@ -132,6 +138,11 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 			hkdfguard.Wipe(out.SecretBinary)
 		}
 		return ErrNotCaptured
+	}
+	// The value is already in the sink; failing here discards it, since a fetch's values are kept
+	// only once it returns.
+	if reason := answercheck.SecretsManager(name, out.Name); reason != "" {
+		return fmt.Errorf("%w: %s", ErrInvalidResponse, reason)
 	}
 	return nil
 }

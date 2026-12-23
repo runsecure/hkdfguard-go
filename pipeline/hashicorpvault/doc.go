@@ -6,11 +6,13 @@
 // them out as one file per secret - the folder layout cache/filepersecret reads at runtime. It is
 // independent of cache/hashicorpvault's runtime cache, and of any key ring:
 //
-//	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3)
+//	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3, hkdfguard.DefaultAeadAlgorithm)
 //	if err != nil { ... }
 //	defer protector.Close()
-//	config := api.DefaultConfig()  // VAULT_ADDR, VAULT_CACERT, VAULT_NAMESPACE, ... from the environment
+//	config := api.DefaultConfig() // VAULT_ADDR, VAULT_NAMESPACE, ... from the environment
 //	config.DisableRedirects = true // or VAULT_DISABLE_REDIRECTS=true; New refuses a client that follows redirects
+//	// VAULT_CACERT, VAULT_CLIENT_CERT, ... read again, each only from where no untrusted account could write it
+//	if err := hashicorpvault.ConfigureTLS(ctx, config, hashicorpvault.TLSOptions{FileTrust: deployers}); err != nil { ... }
 //	client, err := api.NewClient(config) // VAULT_TOKEN, or log in with an auth method and SetToken
 //	if err != nil { ... }
 //	writer, err := hashicorpvault.New(client, protector,
@@ -28,8 +30,10 @@
 // The .NET writer speaks Vault's HTTP API itself, so it has its own address, namespace, timeout,
 // retry, TLS and HTTP handler options, and an IVaultTokenSource handing it the token in pinned
 // memory. Here HashiCorp's own client does all of that, as for cache/hashicorpvault: the address
-// (api.Config.Address or VAULT_ADDR, or a local Vault Agent's), TLS (api.Config.ConfigureTLS or
-// VAULT_CACERT and the other VAULT_* TLS variables, client certificates included), the namespace
+// (api.Config.Address or VAULT_ADDR, or a local Vault Agent's), TLS (ConfigureTLS, which reads
+// VAULT_CACERT and the other VAULT_* TLS variables, or TLSOptions, each file through
+// securefile.ReadTrustedFile - New refuses a CA pool or client certificate loaded any other way, as
+// cache/hashicorpvault describes), the namespace
 // (client.SetNamespace or VAULT_NAMESPACE), the token (client.SetToken or VAULT_TOKEN, an auth
 // method, or Vault Agent's auto-auth), the timeout (api.Config.Timeout) and retries
 // (api.Config.MaxRetries, MinRetryWait, MaxRetryWait; by default 412, 429 and 5xx other than 501,
@@ -44,7 +48,9 @@
 // CheckRedirect. The client has no getter for DisableRedirects, so New reads it by reflection,
 // refusing the client when it can't. The client's address must be https, except on a loopback
 // address (a local Vault Agent or dev server) or a Unix socket, and must not hold credentials, a
-// query or a fragment.
+// query or a fragment. A plain-http address is refused when the client's transport would send its
+// requests through a proxy (VAULT_PROXY_ADDR, VAULT_HTTP_PROXY), which would carry the token off the
+// host in the clear.
 //
 // # What is zeroed, and what isn't
 //

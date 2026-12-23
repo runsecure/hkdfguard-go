@@ -243,7 +243,7 @@ func pullBody(t *testing.T, store bodyStore, names ...string) (map[string]string
 }
 
 func TestProtectBodyKeys_FollowsThePath(t *testing.T) {
-	secrets, err := pullBody(t, bodyStore{body: `{"data":"x","x":{"data":{"k":"v"}},"data":{"data":{"k":"v"}}}`, objectPath: []string{"data", "data"}}, "s#k")
+	secrets, err := pullBody(t, bodyStore{body: `{"x":{"data":{"k":"v"}},"data":{"data":{"k":"v"}}}`, objectPath: []string{"data", "data"}}, "s#k")
 	if err != nil || len(secrets) != 1 {
 		t.Fatalf("PullSecrets: %v, kept %d; want s__k", err, len(secrets))
 	}
@@ -252,7 +252,11 @@ func TestProtectBodyKeys_FollowsThePath(t *testing.T) {
 	if !errors.Is(err, pipeline.ErrSecretNotFound) {
 		t.Fatalf("a path leading to no object: %v; want pipeline.ErrSecretNotFound", err)
 	}
-	for _, body := range []string{`[]`, ``, `{"data":`, "{\"data\":\"\xff\"}"} {
+	for _, body := range []string{`[]`, ``, `{"data":`, "{\"data\":\"\xff\"}",
+		// A path step named twice: which one the store meant is ambiguous.
+		`{"data":"x","data":{"k":"v"}}`, `{"data":{"k":"v"},"data":{"k":"w"}}`,
+		// A lone surrogate has no UTF-8 form.
+		`{"data":{"k":"a\ud800b"}}`} {
 		if _, err := pullBody(t, bodyStore{body: body, objectPath: []string{"data"}}, "s#k"); !errors.Is(err, pipeline.ErrInvalidSecretData) {
 			t.Errorf("%q: %v; want pipeline.ErrInvalidSecretData", body, err)
 		}
@@ -280,6 +284,29 @@ func TestProtectBodyValue_TakesTheTextProperty_AndRefusesABinaryOne(t *testing.T
 	}
 }
 
+// A property named as an expected one in another case is refused: matched exactly it would be
+// passed over, and an SDK matching names ignoring case would read the secret from it. Other
+// properties are left alone.
+func TestProtectBody_RefusesAnExpectedPropertyInAnotherCase(t *testing.T) {
+	for _, body := range []string{
+		`{"secretString":"s3cret"}`,
+		`{"SECRETBINARY":"AQID"}`,
+		`{"\u0073ecretString":"s3cret"}`,
+		"{\"Secret\u017Ftring\":\"s3cret\"}", // U+017F, long s, folds to s
+	} {
+		_, err := pullBody(t, bodyStore{body: body, text: "SecretString", bin: "SecretBinary"}, "s")
+		if !errors.Is(err, pipeline.ErrInvalidSecretData) || !strings.Contains(err.Error(), "only in case") || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: %v; want pipeline.ErrInvalidSecretData naming the property", body, err)
+		}
+	}
+	if _, err := pullBody(t, bodyStore{body: `{"DATA":{"data":{"k":"v"}}}`, objectPath: []string{"data", "data"}}, "s#k"); !errors.Is(err, pipeline.ErrInvalidSecretData) {
+		t.Errorf("a path step in another case: %v; want pipeline.ErrInvalidSecretData", err)
+	}
+	if _, err := pullBody(t, bodyStore{body: `{"SecretStrings":"x","SecretString":"v"}`, text: "SecretString", bin: "SecretBinary"}, "s"); err != nil {
+		t.Errorf("another property: %v", err)
+	}
+}
+
 func TestReadBody_ReadsTheWholeBody_GrowingAsNeeded(t *testing.T) {
 	body, _ := json.Marshal(map[string]string{"value": strings.Repeat("x", 100_000)})
 
@@ -300,6 +327,27 @@ func TestReadBody_RefusesABodyOfTheMaximumOrMore_OrNone(t *testing.T) {
 	broken := errors.New("broken")
 	if read, err := pipeline.ReadBody(io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(broken))); !errors.Is(err, broken) || read != nil {
 		t.Errorf("a failing body: %q, %v; want nil and its error", read, err)
+	}
+}
+
+// stalledBody returns no bytes and no error, forever.
+type stalledBody struct{ reads int }
+
+func (b *stalledBody) Read([]byte) (int, error) {
+	b.reads++
+	return 0, nil
+}
+
+// A body that stalls - no bytes and no error, read after read - fails with io.ErrNoProgress
+// instead of spinning forever.
+func TestReadBody_GivesUpOnABodyThatStalls(t *testing.T) {
+	stalled := &stalledBody{}
+	read, err := pipeline.ReadBody(io.MultiReader(strings.NewReader("abc"), stalled))
+	if !errors.Is(err, io.ErrNoProgress) || read != nil {
+		t.Fatalf("ReadBody: %q, %v; want nil, io.ErrNoProgress", read, err)
+	}
+	if stalled.reads != 100 {
+		t.Errorf("the body was read %d times after it stalled; want 100", stalled.reads)
 	}
 }
 
