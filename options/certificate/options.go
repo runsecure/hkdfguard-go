@@ -108,7 +108,7 @@ type StoreOptions struct {
 
 	// Subject is the certificate's subject distinguished name, as the certificate states it:
 	// "CN=api.example.com, O=Contoso". Compared to each certificate's whole subject, decoded,
-	// ignoring case - never as a substring, so "CN=api" doesn't match "CN=api.example.com".
+	// ignoring ASCII case only - never as a substring, so "CN=api" doesn't match "CN=api.example.com".
 	Subject string `json:"Subject,omitempty"`
 
 	// Issuer, when set, is the issuer distinguished name the certificate must also carry, written
@@ -124,9 +124,17 @@ type StoreOptions struct {
 	Thumbprint string `json:"Thumbprint,omitempty"`
 }
 
+// maxThumbprintLength is the longest Thumbprint read at all.
+const maxThumbprintLength = 256
+
 // thumbprint is Thumbprint as lower-case hex digits alone; ok is false when it is set but isn't a
 // SHA-1 or SHA-256 hash in hex. "" when unset.
 func (s *StoreOptions) thumbprint() (string, bool) {
+	// A SHA-256 thumbprint with a separator between every pair of digits is under 130 characters;
+	// anything much longer is refused unread.
+	if len(s.Thumbprint) > maxThumbprintLength {
+		return "", false
+	}
 	var digits []byte
 	for i := 0; i < len(s.Thumbprint); i++ {
 		switch c := s.Thumbprint[i]; {
@@ -225,9 +233,10 @@ type FileOptions struct {
 	KeyPath string `json:"KeyPath,omitempty"`
 
 	// PasswordSecretName is the name of the secret holding the key's password, as a protected
-	// secret source - a filepersecret.Cache, a remote secret cache, systemd credentials - is asked
-	// for it; empty for none. The password is decrypted only while the key is read, into memory
-	// zeroed straight after.
+	// secret source - a native.SecretSource (protected-secret files on Linux), a filepersecret.Cache,
+	// a remote secret cache - is asked for it; empty for none. The password is decrypted only while the key is read, into memory
+	// zeroed straight after. A secret that is empty, or gone by the time it is read, fails with
+	// ErrPasswordNotFound: it is never taken as the empty password.
 	PasswordSecretName string `json:"PasswordSecretName,omitempty"`
 
 	// AllowUnprotectedPrivateKey accepts a key file with no password - a PKCS#12 file without one,

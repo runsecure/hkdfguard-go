@@ -72,11 +72,41 @@ func TestCaptureJSONBody_TheBase64Value_IsHandedOverDecoded_AndWhole(t *testing.
 
 func TestCaptureJSONBody_EscapesAreUnescaped(t *testing.T) {
 	sink, read := newSink(t)
-	if _, err := CaptureJSONBody(strings.NewReader(`{"value":"a\"b\\c\/d\né😀\ud800x"}`), sink, nil, "value", ""); err != nil {
+	if _, err := CaptureJSONBody(strings.NewReader(`{"value":"a\"b\\c\/d\né😀\ud83d\ude00x"}`), sink, nil, "value", ""); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := read(""); got != "a\"b\\c/d\né😀�x" {
+	if got, _ := read(""); got != "a\"b\\c/d\né😀😀x" {
 		t.Errorf("handed over %q", got)
+	}
+}
+
+// A \u escape for a lone surrogate has no UTF-8 form: decoded as U+FFFD, the value cached would not
+// be the secret, so it is refused - as the value, and as a key's value.
+func TestCaptureJSONBody_ALoneSurrogate_IsRefused(t *testing.T) {
+	for _, body := range []string{`{"value":"a\ud800x"}`, `{"value":"\udc00"}`, `{"value":"x\ud83d"}`, `{"value":"{\"k\":\"\\ud800\"}"}`} {
+		sink, _ := newSink(t)
+		if _, err := CaptureJSONBody(strings.NewReader(body), sink, nil, "value", ""); !errors.Is(err, ErrInvalidSecretData) {
+			t.Errorf("%s: %v; want ErrInvalidSecretData", body, err)
+		}
+	}
+	sink, _ := newSink(t)
+	if err := CaptureJSONKeys(strings.NewReader(`{"data":{"k":"\ud800"}}`), sink, []string{"data"}); !errors.Is(err, ErrInvalidSecretData) {
+		t.Errorf("a key's value: %v; want ErrInvalidSecretData", err)
+	}
+}
+
+// A member on the path named twice would have both objects merged: which the store meant is
+// ambiguous.
+func TestCaptureJSONKeys_APathStepNamedTwice_IsRefused(t *testing.T) {
+	for body, path := range map[string][]string{
+		`{"data":{"a":"1"},"data":{"b":"2"}}`:          {"data"},
+		`{"data":"x","data":{"a":"1"}}`:                {"data"},
+		`{"data":{"data":{"a":"1"},"data":{"b":"2"}}}`: {"data", "data"},
+	} {
+		sink, _ := newSink(t)
+		if err := CaptureJSONKeys(strings.NewReader(body), sink, path); !errors.Is(err, ErrInvalidSecretData) {
+			t.Errorf("%s: %v; want ErrInvalidSecretData", body, err)
+		}
 	}
 }
 
@@ -154,6 +184,43 @@ func TestCaptureJSONBody_ABodyThatCantBeTrusted_IsRefused_AndNothingIsHandedOver
 		if err != nil && (strings.Contains(err.Error(), "s3cr") || strings.Contains(err.Error(), "qt")) {
 			t.Errorf("%s: the error quotes the body: %v", c.body, err)
 		}
+	}
+}
+
+// A property named as an expected one in another case is refused, and nothing is handed over:
+// matched exactly it would be passed over, and an SDK matching names ignoring case would read the
+// secret from it into a string. Other properties are left alone.
+func TestCaptureJSONBody_AnExpectedPropertyInAnotherCase_IsRefused(t *testing.T) {
+	for _, c := range []struct {
+		body string
+		path []string
+	}{
+		{`{"secretString":"s3cret"}`, nil},
+		{`{"SecretString":"","secretbinary":"czNjcmV0"}`, nil},
+		{`{"\u0073ecretString":"s3cret"}`, nil},
+		{"{\"Secret\u017Ftring\":\"s3cret\"}", nil}, // U+017F, long s, folds to s
+		{`{"Data":{"SecretString":"s3cret"}}`, []string{"data"}},
+	} {
+		sink, read := newSink(t)
+		_, err := CaptureJSONBody(strings.NewReader(c.body), sink, c.path, "SecretString", "SecretBinary")
+		if !errors.Is(err, ErrInvalidSecretData) || !strings.Contains(err.Error(), "only in case") || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: got %v", c.body, err)
+		}
+		if _, ok := read(""); ok {
+			t.Errorf("%s: handed over", c.body)
+		}
+	}
+	sink, _ := newSink(t)
+	if err := CaptureJSONKeys(strings.NewReader(`{"DATA":{"k":"v"}}`), sink, []string{"data"}); !errors.Is(err, ErrInvalidSecretData) {
+		t.Errorf("keys under a path step in another case: %v", err)
+	}
+
+	sink, read := newSink(t)
+	if _, err := CaptureJSONBody(strings.NewReader(`{"SecretStrings":"x","Name":"n","SecretString":"v"}`), sink, nil, "SecretString", "SecretBinary"); err != nil {
+		t.Fatalf("other properties: %v", err)
+	}
+	if value, _ := read(""); value != "v" {
+		t.Errorf("handed over %q", value)
 	}
 }
 

@@ -60,8 +60,7 @@ doesn't exist, so a missing secret outside the policy's `Resource` is an error, 
 `config.LoadDefaultConfig` finds credentials and a region through the AWS SDK for Go's default
 chain: a task role on ECS or Fargate, EKS Pod Identity, an instance profile on EC2, a Lambda
 execution role, IAM Roles Anywhere outside AWS, or a profile in `~/.aws/credentials` on a developer
-machine. See [Wrap keys with AWS KMS](use-aws-kms.md#3-give-the-process-credentials) for the same
-choices in detail. The client's region must be the secrets' region.
+machine. The client's region must be the secrets' region.
 
 ## 3. Create the cache
 
@@ -76,8 +75,7 @@ go get github.com/runsecure/hkdfguard-go github.com/runsecure/hkdfguard-go/cache
 > then, add `replace` directives pointing at a checkout of `hkdfguard-go` (the root and
 > `cache/awssecretsmanager`).
 
-Build the key ring as usual (see [Wrap keys with AWS KMS](use-aws-kms.md), or the native wrapper),
-then:
+Build the key ring as usual (`dek.Build`; see [Getting started](../getting-started.md)), then:
 
 ```go
 cfg, err := config.LoadDefaultConfig(ctx)
@@ -178,7 +176,7 @@ that doesn't (or a stand-in that answers itself) fails every fetch with
 
 - **Copies the cache can't zero.** What no code above the HTTP client can reach is that client's own
   buffers: TLS decryption, socket reads, and any buffering a custom `HTTPClient` or transport adds.
-  Those live until garbage-collected. `nativev1.HardenProcess()` keeps a debugger or crash dump
+  Those live until garbage-collected. `native.HardenProcess()` keeps a debugger or crash dump
   away from them; nothing keeps them out of the process's heap.
 - **An `HTTPClient` you supply sees the raw response.** The capture runs above the HTTP client, so
   a client that logs or records response bodies records the secret. Don't wrap the client with one.

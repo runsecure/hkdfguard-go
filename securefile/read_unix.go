@@ -3,6 +3,7 @@
 package securefile
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -13,8 +14,9 @@ import (
 // openOnPlatform wires the unixrules.go rules to real files, then hands consume a read function
 // over the open file, the path to name in its messages, and when the open file was last modified
 // (fstat, so it is this file's and no other's); exercised by the Unix-only real-file tests. noun
-// is what the messages call the file ("key file").
-func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(read readFunc, name string, modified time.Time) error) error {
+// is what the messages call the file ("key file"). secret marks contents that are themselves
+// secret, which trust's RequirePrivateSecrets holds to who may read them.
+func openOnPlatform(_ context.Context, path string, trust KeyFileTrust, noun string, secret bool, consume func(read readFunc, name string, modified time.Time) error) error {
 	absolute := path
 	if !strings.HasPrefix(path, "/") {
 		// getcwd(2): already a resolved path (os.Getwd may return $PWD, which can hold links).
@@ -29,7 +31,7 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 			absolute = workingDirectory + "/" + path
 		}
 	}
-	resolved, err := resolveTrusted(absolute, trust, lstatStatus, readLink)
+	resolved, checked, err := resolveTrusted(absolute, trust, lstatStatus, readLink)
 	if err != nil {
 		return err
 	}
@@ -45,14 +47,25 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 	}
 	defer unix.Close(descriptor)
 
-	// The descriptor itself is still a regular file: never a FIFO or device swapped in, which an
-	// untrusted account can't do here anyway.
+	// The descriptor is the file that was checked - a regular file, never a FIFO or device swapped
+	// in - with the owner, group and mode it was checked with, which an untrusted account can't
+	// change here anyway.
 	var status unix.Stat_t
 	if err := unix.Fstat(descriptor, &status); err != nil {
 		return keyFileError(err, path, "Could not examine %s '%s' (%s).", noun, path, errnoName(err))
 	}
-	if uint32(status.Mode)&unix.S_IFMT != unix.S_IFREG {
-		return untrustedUnix(path, "'%s' is no longer a regular file", resolved)
+	opened := statusOf(&status)
+	if err := requireSameFile(checked, opened, resolved, path); err != nil {
+		return err
+	}
+	if secret && trust.requirePrivateSecrets {
+		readers, err := accessACLReaders(resolved, opened.mode)
+		if err != nil {
+			return err
+		}
+		if err := requirePrivate(opened, readers, trust, uint32(unix.Geteuid()), path); err != nil {
+			return err
+		}
 	}
 
 	return consume(func(buffer []byte) (int, error) {
@@ -69,9 +82,12 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, consume func(r
 	}, path, time.Unix(status.Mtim.Unix()))
 }
 
+// openNoFollow opens path to read, never following a symbolic link at its end, and without blocking
+// or taking a controlling terminal should it be a FIFO or device by then (requireSameFile then
+// refuses it). O_NONBLOCK changes nothing for a regular file's reads.
 func openNoFollow(path string) (int, error) {
 	for {
-		descriptor, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		descriptor, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
 		if !errors.Is(err, unix.EINTR) {
 			return descriptor, err
 		}
@@ -93,17 +109,8 @@ func lstatStatus(path string) (unixFileStatus, bool, error) {
 		}
 	}
 
-	mode := uint32(status.Mode)
-	fileType := unixOther
-	switch mode & unix.S_IFMT {
-	case unix.S_IFREG:
-		fileType = unixRegularFile
-	case unix.S_IFDIR:
-		fileType = unixDirectory
-	case unix.S_IFLNK:
-		fileType = unixSymbolicLink
-	}
-	result := unixFileStatus{ownerID: status.Uid, groupID: status.Gid, mode: mode & 0o7777, fileType: fileType}
+	result := statusOf(&status)
+	fileType := result.fileType
 	// A symbolic link is stored in the directory that holds it, which was examined on the way here.
 	if fileType != unixSymbolicLink {
 		filesystem, err := filesystemOf(path, &status)
@@ -122,6 +129,24 @@ func lstatStatus(path string) (unixFileStatus, bool, error) {
 		result.aclWriters = writers
 	}
 	return result, true, nil
+}
+
+// statusOf is the owner, group, permission bits, type and identity a stat_t reports - not the
+// filesystem or ACL, which lstatStatus adds.
+func statusOf(status *unix.Stat_t) unixFileStatus {
+	fileType := unixOther
+	switch uint32(status.Mode) & unix.S_IFMT {
+	case unix.S_IFREG:
+		fileType = unixRegularFile
+	case unix.S_IFDIR:
+		fileType = unixDirectory
+	case unix.S_IFLNK:
+		fileType = unixSymbolicLink
+	}
+	return unixFileStatus{
+		ownerID: status.Uid, groupID: status.Gid, mode: uint32(status.Mode) & 0o7777, fileType: fileType,
+		device: uint64(status.Dev), inode: status.Ino, // st_dev is an int32 on macOS
+	}
 }
 
 // statFilesystem is statfs, retried when interrupted.

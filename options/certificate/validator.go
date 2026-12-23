@@ -110,7 +110,11 @@ func validateStore(source string, store *StoreOptions, fail func(string, ...any)
 		}
 	}
 	if _, ok := store.thumbprint(); !ok {
-		fail("%s.Thumbprint must be the certificate's SHA-256 thumbprint (64 hex digits) or SHA-1 thumbprint (40), not '%s'.", source, store.Thumbprint)
+		given := "'" + store.Thumbprint + "'"
+		if len(store.Thumbprint) > maxThumbprintLength {
+			given = fmt.Sprintf("a value of %d characters", len(store.Thumbprint))
+		}
+		fail("%s.Thumbprint must be the certificate's SHA-256 thumbprint (64 hex digits) or SHA-1 thumbprint (40), not %s.", source, given)
 	}
 }
 

@@ -6,9 +6,10 @@ toolchain go1.27.5
 
 require (
 	github.com/hashicorp/vault/api v1.23.0
-	github.com/runsecure/hkdfguard-go v0.9.2
-	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 v0.9.2
-	github.com/runsecure/hkdfguard-go/pipeline v0.9.2
+	github.com/runsecure/hkdfguard-go v0.9.4
+	github.com/runsecure/hkdfguard-go/cryptoprovider/managed v0.9.4
+	github.com/runsecure/hkdfguard-go/pipeline v0.9.4
+	github.com/runsecure/hkdfguard-go/securefile v0.9.4
 )
 
 require (
@@ -28,14 +29,14 @@ require (
 	github.com/hashicorp/hcl v1.0.1-vault-7 // indirect
 	github.com/mitchellh/go-homedir v1.1.0 // indirect
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
-	github.com/runsecure/hkdfguard-go/cache/filepersecret v0.9.2 // indirect
-	github.com/runsecure/hkdfguard-go/securefile v0.9.2 // indirect
+	github.com/runsecure/hkdfguard-go/cache/filepersecret v0.9.4 // indirect
 	github.com/ryanuber/go-glob v1.0.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/otel v1.48.0 // indirect
 	go.opentelemetry.io/otel/log v1.48.0 // indirect
 	go.opentelemetry.io/otel/metric v1.48.0 // indirect
 	go.opentelemetry.io/otel/trace v1.48.0 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
@@ -45,7 +46,7 @@ require (
 replace (
 	github.com/runsecure/hkdfguard-go => ../..
 	github.com/runsecure/hkdfguard-go/cache/filepersecret => ../../cache/filepersecret
-	github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256 => ../../cryptoprovider/aesgcm256
+	github.com/runsecure/hkdfguard-go/cryptoprovider/managed => ../../cryptoprovider/managed
 	github.com/runsecure/hkdfguard-go/pipeline => ..
 	github.com/runsecure/hkdfguard-go/securefile => ../../securefile
 )

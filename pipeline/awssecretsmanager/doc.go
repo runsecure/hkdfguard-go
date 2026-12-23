@@ -6,7 +6,7 @@
 // file per secret - the folder layout cache/filepersecret reads at runtime. It is independent of
 // cache/awssecretsmanager's runtime cache, and of any key ring:
 //
-//	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3)
+//	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3, hkdfguard.DefaultAeadAlgorithm)
 //	if err != nil { ... }
 //	defer protector.Close()
 //	cfg, err := config.LoadDefaultConfig(ctx) // credentials (IRSA or EKS Pod Identity on EKS), region, retries

@@ -8,8 +8,9 @@
 //   - ConfigurationItemReader: reads a trusted template's keys. A resolver looks up only those.
 //   - ConfigurationItemResolver: copies a template to a destination, replacing each item with its
 //     value, and wipes the destination if it fails. ConfigurationResolverBuilder builds one.
-//   - ValueProvider: where values come from. CompositeValueProvider asks several in order;
-//     ValueProviderBase adds TryGetValue to a provider that only writes bytes.
+//   - ValueProvider: where values come from. CompositeValueProvider asks several in order, an
+//     empty value counting as missing; ValueProviderBase adds TryGetValue to a provider that only
+//     writes bytes; ValuesOnly marks a provider whose values are never resolved further.
 //
 // and HkdfGuard's own part:
 //

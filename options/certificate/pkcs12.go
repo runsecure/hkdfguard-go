@@ -163,7 +163,7 @@ func verifyMAC(mac macData, authSafe []byte, candidates [][]byte, budget *iterat
 		return nil, fmt.Errorf("%w: the PKCS#12 MAC algorithm %v", ErrUnsupported, mac.Mac.Algorithm.Algorithm)
 	}
 	for _, candidate := range candidates {
-		if err := budget.spend(mac.Iterations); err != nil {
+		if err := budget.spend(mac.Iterations, chainsFor(newHash().Size(), newHash().Size())); err != nil {
 			return nil, err
 		}
 		bmp, err := pkcs12Password(candidate)
@@ -383,17 +383,15 @@ func unmarshalBERCloned(der []byte, out any) (cloned bool, err error) {
 	return true, nil
 }
 
-// cloneBytes copies every []byte and asn1.RawValue an unmarshaled value points into, so it no
-// longer aliases the converted buffer about to be wiped.
+// cloneBytes copies every asn1.RawValue an unmarshaled value points into, so it no longer aliases
+// the converted buffer about to be wiped. A []byte needs no copy: encoding/asn1 decodes an OCTET
+// STRING into a slice of its own - and copying it again would leave that first copy, which may be
+// an unprotected file's contents, unwiped.
 func cloneBytes(out any) {
 	switch v := out.(type) {
-	case *[]byte:
-		*v = append([]byte(nil), *v...)
 	case *pfxPDU:
 		v.AuthSafe.Content = cloneRaw(v.AuthSafe.Content)
 		v.MacData.Mac.Algorithm.Parameters = cloneRaw(v.MacData.Mac.Algorithm.Parameters)
-		v.MacData.Mac.Digest = append([]byte(nil), v.MacData.Mac.Digest...)
-		v.MacData.MacSalt = append([]byte(nil), v.MacData.MacSalt...)
 	case *[]contentInfo:
 		for i := range *v {
 			(*v)[i].Content = cloneRaw((*v)[i].Content)
@@ -409,7 +407,6 @@ func cloneBytes(out any) {
 		}
 	case *encryptedPrivateKeyInfo:
 		v.Algorithm.Parameters = cloneRaw(v.Algorithm.Parameters)
-		v.EncryptedData = append([]byte(nil), v.EncryptedData...)
 	}
 }
 

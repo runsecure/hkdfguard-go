@@ -16,7 +16,7 @@ import (
 // These tests set components' shared, package-level sensitive-logging flags and the global
 // OpenTelemetry providers, so none of them run in parallel.
 
-var allComponents = []*Component{Root, Cache, DataProtection, EncryptedConfiguration, CryptoProviderAESGCM256, KeyWrapping}
+var allComponents = []*Component{Root, Cache, DataProtection, EncryptedConfiguration, CryptoProviderManaged}
 
 // useSpanRecorder installs a global TracerProvider that records every span, restoring the
 // previous provider when the test ends.
@@ -173,18 +173,15 @@ func TestSensitiveLogging_RootSharesFlagWithCacheDataProtectionAndEncryptedConfi
 	}
 }
 
-func TestSensitiveLogging_CryptoProviderAndKeyWrapping_AreIndependentFromRootAndEachOther(t *testing.T) {
+func TestSensitiveLogging_CryptoProviderManaged_IsIndependentFromRoot(t *testing.T) {
 	withSensitiveLogging(t, Root, false)
-	withSensitiveLogging(t, CryptoProviderAESGCM256, false)
-	withSensitiveLogging(t, KeyWrapping, false)
+	withSensitiveLogging(t, CryptoProviderManaged, false)
 
 	Root.SetSensitiveLogging(true)
-	if CryptoProviderAESGCM256.SensitiveLoggingEnabled() || KeyWrapping.SensitiveLoggingEnabled() {
-		t.Error("setting Root's flag changed an independent component's flag")
+	if CryptoProviderManaged.SensitiveLoggingEnabled() {
+		t.Error("setting Root's flag changed CryptoProviderManaged's flag")
 	}
-
-	CryptoProviderAESGCM256.SetSensitiveLogging(true)
-	if KeyWrapping.SensitiveLoggingEnabled() {
-		t.Error("setting CryptoProviderAESGCM256's flag changed KeyWrapping's flag")
+	if CryptoProviderManaged.SourceName() != "HkdfGuard.CryptoProvider.Managed" {
+		t.Errorf("SourceName() = %q", CryptoProviderManaged.SourceName())
 	}
 }

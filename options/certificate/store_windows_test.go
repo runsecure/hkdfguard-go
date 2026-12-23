@@ -3,6 +3,7 @@
 package certificate
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
+	"math/big"
 	"os"
 	"os/exec"
 	"strings"
@@ -95,7 +97,10 @@ func TestWindowsStore_AnRSAKey_SignsAndDecryptsThroughCNG(t *testing.T) {
 	public := c.Leaf().PublicKey.(*rsa.PublicKey)
 	key := c.PrivateKey()
 
-	for _, hash := range []crypto.Hash{crypto.SHA256, crypto.SHA384, crypto.SHA512, crypto.SHA1} {
+	if _, err := key.Sign(rand.Reader, make([]byte, 20), crypto.SHA1); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("a SHA-1 signature: %v; want ErrUnsupported", err)
+	}
+	for _, hash := range []crypto.Hash{crypto.SHA256, crypto.SHA384, crypto.SHA512} {
 		h := hash.New()
 		h.Write([]byte("to sign"))
 		digest := h.Sum(nil)
@@ -127,6 +132,18 @@ func TestWindowsStore_AnRSAKey_SignsAndDecryptsThroughCNG(t *testing.T) {
 	session, err := decrypter.Decrypt(rand.Reader, ciphertext, &rsa.PKCS1v15DecryptOptions{SessionKeyLen: 48})
 	if err != nil || len(session) != 48 {
 		t.Fatalf("a session key of the wrong length isn't replaced by a random one: %d bytes, %v", len(session), err)
+	}
+	sessionKey := bytes.Repeat([]byte{0x42}, 48)
+	ciphertext48, _ := rsa.EncryptPKCS1v15(rand.Reader, public, sessionKey)
+	if session, err := decrypter.Decrypt(rand.Reader, ciphertext48, &rsa.PKCS1v15DecryptOptions{SessionKeyLen: 48}); err != nil ||
+		!bytes.Equal(session, sessionKey) {
+		t.Fatalf("a session key of the right length: %x, %v", session, err)
+	}
+	corrupt := bytes.Clone(ciphertext48)
+	corrupt[len(corrupt)-1] ^= 1
+	if session, err := decrypter.Decrypt(rand.Reader, corrupt, &rsa.PKCS1v15DecryptOptions{SessionKeyLen: 48}); err != nil ||
+		len(session) != 48 || bytes.Equal(session, sessionKey) {
+		t.Fatalf("a corrupt ciphertext isn't replaced by a random key: %x, %v", session, err)
 	}
 	ciphertext, _ = rsa.EncryptOAEP(sha256.New(), rand.Reader, public, []byte("secret"), []byte("label"))
 	if plaintext, err := decrypter.Decrypt(rand.Reader, ciphertext, &rsa.OAEPOptions{Hash: crypto.SHA256, Label: []byte("label")}); err != nil ||
@@ -173,4 +190,16 @@ func TestWindowsStore_AnECDSAKey_SignsInASN1(t *testing.T) {
 		}
 	}
 	assertHandshake(t, c)
+}
+
+// A hash value crypto doesn't know is refused before its size is asked for, which would panic. No
+// call reaches CNG.
+func TestCNG_AnUnknownHash_IsRefused_WithoutPanicking(t *testing.T) {
+	key := &ncryptKey{}
+	public := &rsa.PublicKey{N: new(big.Int).Lsh(big.NewInt(1), 2047), E: 65537}
+	for _, opts := range []crypto.SignerOpts{crypto.Hash(99), &rsa.PSSOptions{SaltLength: 10, Hash: crypto.Hash(99)}} {
+		if _, err := key.signRSA(public, 256, make([]byte, 32), opts); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%v: %v; want ErrUnsupported", opts, err)
+		}
+	}
 }

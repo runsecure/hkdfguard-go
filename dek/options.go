@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/secretjson"
 )
 
 // MaxEphemeralKeyRotationHours is the largest Options.EphemeralKeyRotationHours - the .NET port's
@@ -21,24 +22,20 @@ var ErrInvalidOptions = errors.New("dek: invalid options")
 
 // Options is the file-loadable form of Config: plain data, in the units and with the field names
 // of the .NET port's HkdfGuardOptions, so the same "HkdfGuard" section of an appsettings.json
-// configures both ports. It carries no behavior: the KeyWrapper and CryptoProviderFactory a ring
-// needs are supplied to Config, which turns Options into a Config.
+// configures both ports. It carries no behavior: the CryptoProviderFactory a ring needs is supplied
+// to Config, which turns Options into a Config. Refresh, fail-open and key age are the native
+// policy's, not settings here.
 type Options struct {
-	// ServiceName identifies this ring's KEK to the native KMS library. Required.
+	// ServiceName is the service whose KEK protects the ring's key files and native ephemeral keys.
+	// Required with key files, or with EphemeralKeyStorage "Native".
 	ServiceName string `json:"ServiceName"`
 
-	// KeyRefreshInterval is how often, in seconds (1-300), each key is re-revealed through the KEK,
-	// and each reveal's deadline (see Config.KeyRefreshInterval: 10 or more for TPM-backed keys).
-	// Unset here, it must be set on the Config before Build.
-	KeyRefreshInterval *int `json:"KeyRefreshInterval,omitempty"`
+	// Algorithm is the ring's default algorithm, "Aes256Gcm" (when unset) or "ChaCha20Poly1305",
+	// for keys that name none.
+	Algorithm string `json:"Algorithm,omitempty"`
 
-	// MaxRefreshFailures is how many consecutive failed refreshes a key tolerates before failing
-	// closed; 1 to hkdfguard.MaxAllowedRefreshFailures (100). Unset keeps hkdfguard.DefaultMaxRefreshFailures. Can't be combined with
-	// FailOpenOnRefreshFailure.
-	MaxRefreshFailures *int `json:"MaxRefreshFailures,omitempty"`
-
-	// FailOpenOnRefreshFailure keeps the last good key in use however many refreshes fail.
-	FailOpenOnRefreshFailure bool `json:"FailOpenOnRefreshFailure,omitempty"`
+	// EphemeralKeyStorage is "Managed" (when unset) or "Native"; see Config.EphemeralKeyStorage.
+	EphemeralKeyStorage string `json:"EphemeralKeyStorage,omitempty"`
 
 	// EphemeralKeyRotationHours is how many hours (1 to MaxEphemeralKeyRotationHours) between
 	// ephemeral key rotations. Unset keeps DefaultEphemeralKeyRotation. Can't be combined with
@@ -52,10 +49,6 @@ type Options struct {
 	// registered for decryption. Unset keeps DefaultEphemeralKeyRetention.
 	EphemeralKeyRetentionHours *int `json:"EphemeralKeyRetentionHours,omitempty"`
 
-	// KeyFileMaxAgeDays is how many days (1 to MaxKeyFileMaxAgeDays) after a key file was last
-	// written it stops encrypting. Unset keeps DefaultKeyFileMaxAgeDays.
-	KeyFileMaxAgeDays *int `json:"KeyFileMaxAgeDays,omitempty"`
-
 	// KeyFiles are versions whose wrapped DEK is read from a file.
 	KeyFiles []KeyFileOptions `json:"KeyFiles,omitempty"`
 
@@ -63,10 +56,14 @@ type Options struct {
 	EphemeralKeys []int `json:"EphemeralKeys,omitempty"`
 }
 
-// KeyFileOptions pairs a version with the path of its wrapped DEK file.
+// KeyFileOptions pairs a version with the path of its key file, and the algorithm its DEK is used
+// with - the entry a pipeline run emits with the key file it delivers, so the two can't drift apart.
 type KeyFileOptions struct {
 	Version int    `json:"Version"`
 	Path    string `json:"Path"`
+
+	// Algorithm is "Aes256Gcm" or "ChaCha20Poly1305"; unset takes Options.Algorithm.
+	Algorithm string `json:"Algorithm,omitempty"`
 }
 
 // Validate checks every rule Build enforces, plus what can be caught earlier with a clearer
@@ -76,32 +73,38 @@ func (o Options) Validate() error {
 	var failures []string
 	fail := func(format string, args ...any) { failures = append(failures, fmt.Sprintf(format, args...)) }
 
-	if strings.TrimSpace(o.ServiceName) == "" {
-		fail("ServiceName is invalid: A service name is required.")
-	} else if err := hkdfguard.ValidateServiceName(o.ServiceName); err != nil {
-		fail("ServiceName is invalid: %s", strings.TrimPrefix(err.Error(), hkdfguard.ErrInvalidServiceName.Error()+": "))
+	native := false
+	if o.EphemeralKeyStorage != "" {
+		storage, err := hkdfguard.ParseEphemeralKeyStorage(o.EphemeralKeyStorage)
+		if err != nil {
+			fail("EphemeralKeyStorage must be Managed or Native.")
+		}
+		native = storage == hkdfguard.EphemeralKeysNative
+	}
+	switch {
+	case strings.TrimSpace(o.ServiceName) == "" && len(o.KeyFiles) > 0:
+		fail("ServiceName is invalid: A service name is required with key files.")
+	case strings.TrimSpace(o.ServiceName) == "" && native && len(o.EphemeralKeys) > 0:
+		fail("ServiceName is invalid: A service name is required with native ephemeral keys.")
+	case o.ServiceName != "":
+		if err := hkdfguard.ValidateServiceName(o.ServiceName); err != nil {
+			fail("ServiceName is invalid: %s", strings.TrimPrefix(err.Error(), hkdfguard.ErrInvalidServiceName.Error()+": "))
+		}
+	}
+	if o.Algorithm != "" {
+		if _, err := hkdfguard.ParseAeadAlgorithm(o.Algorithm); err != nil {
+			fail("Algorithm must be Aes256Gcm or ChaCha20Poly1305.")
+		}
 	}
 
-	if o.KeyRefreshInterval != nil && (*o.KeyRefreshInterval < 1 || *o.KeyRefreshInterval > 300) {
-		fail("KeyRefreshInterval must be between 1 and 300 seconds.")
-	}
-	if o.MaxRefreshFailures != nil && (*o.MaxRefreshFailures < 1 || *o.MaxRefreshFailures > hkdfguard.MaxAllowedRefreshFailures) {
-		fail("MaxRefreshFailures must be between 1 and %d.", hkdfguard.MaxAllowedRefreshFailures)
-	}
 	if o.EphemeralKeyRotationHours != nil && (*o.EphemeralKeyRotationHours < 1 || *o.EphemeralKeyRotationHours > MaxEphemeralKeyRotationHours) {
 		fail("EphemeralKeyRotationHours must be between 1 and %d.", MaxEphemeralKeyRotationHours)
 	}
 	if o.EphemeralKeyRetentionHours != nil && *o.EphemeralKeyRetentionHours < 1 {
 		fail("EphemeralKeyRetentionHours must be at least 1.")
 	}
-	if o.KeyFileMaxAgeDays != nil && (*o.KeyFileMaxAgeDays < MinKeyFileMaxAgeDays || *o.KeyFileMaxAgeDays > MaxKeyFileMaxAgeDays) {
-		fail("KeyFileMaxAgeDays must be between %d and %d.", MinKeyFileMaxAgeDays, MaxKeyFileMaxAgeDays)
-	}
 	if o.DisableEphemeralKeyRotation && o.EphemeralKeyRotationHours != nil {
 		fail("DisableEphemeralKeyRotation and EphemeralKeyRotationHours can't both be set: one turns rotation off, the other schedules it.")
-	}
-	if o.FailOpenOnRefreshFailure && o.MaxRefreshFailures != nil {
-		fail("FailOpenOnRefreshFailure and MaxRefreshFailures can't both be set: one fails open, the other fails closed.")
 	}
 	if len(o.KeyFiles) == 0 && len(o.EphemeralKeys) == 0 {
 		fail("At least one key file or ephemeral key is required.")
@@ -112,6 +115,11 @@ func (o Options) Validate() error {
 	for _, keyFile := range o.KeyFiles {
 		if strings.TrimSpace(keyFile.Path) == "" {
 			fail("KeyFiles version %d is missing a path.", keyFile.Version)
+		}
+		if keyFile.Algorithm != "" {
+			if _, err := hkdfguard.ParseAeadAlgorithm(keyFile.Algorithm); err != nil {
+				fail("KeyFiles version %d has an unknown algorithm; it must be Aes256Gcm or ChaCha20Poly1305.", keyFile.Version)
+			}
 		}
 		if seen[keyFile.Version]++; seen[keyFile.Version] == 2 {
 			order = append(order, keyFile.Version)
@@ -125,12 +133,9 @@ func (o Options) Validate() error {
 	for _, version := range order {
 		fail("Version %d is registered more than once across KeyFiles/EphemeralKeys.", version)
 	}
-	keyFileVersions := func(yield func(int) bool) {
-		for _, keyFile := range o.KeyFiles {
-			if !yield(keyFile.Version) {
-				return
-			}
-		}
+	keyFileVersions := make([]int, len(o.KeyFiles))
+	for i, keyFile := range o.KeyFiles {
+		keyFileVersions[i] = keyFile.Version
 	}
 	if version, superseded := keyFileSupersededByRotation(keyFileVersions, o.EphemeralKeys, o.DisableEphemeralKeyRotation); superseded {
 		fail("KeyFiles version %d is above every ephemeral version, so the first scheduled rotation would replace it as the current version and new values would be encrypted under a key that does not survive a restart. Configure the ephemeral key at a version above every key file, or set DisableEphemeralKeyRotation.", version)
@@ -142,29 +147,24 @@ func (o Options) Validate() error {
 	return fmt.Errorf("%w:\n  %s", ErrInvalidOptions, strings.Join(failures, "\n  "))
 }
 
-// Config validates o and returns the Config it describes, with keyWrapper and factory - the
-// behavior Options can't carry as data. Settings o leaves unset keep Config's defaults. Further
-// fields (FormatProvider, Logger) can be set on the result before calling Build.
-func (o Options) Config(keyWrapper hkdfguard.KeyWrapper, factory hkdfguard.CryptoProviderFactory) (Config, error) {
+// Config validates o and returns the Config it describes, with factory - the behavior Options
+// can't carry as data. Settings o leaves unset keep Config's defaults. Further fields
+// (FormatProvider, Logger) can be set on the result before calling Build.
+func (o Options) Config(factory hkdfguard.CryptoProviderFactory) (Config, error) {
 	if err := o.Validate(); err != nil {
 		return Config{}, err
 	}
 
 	config := Config{
-		KeyWrapper:                  keyWrapper,
 		CryptoProviderFactory:       factory,
 		ServiceName:                 o.ServiceName,
 		DisableEphemeralKeyRotation: o.DisableEphemeralKeyRotation,
-		EphemeralKeys:               append([]int(nil), o.EphemeralKeys...),
 	}
-	if o.KeyRefreshInterval != nil {
-		config.KeyRefreshInterval = time.Duration(*o.KeyRefreshInterval) * time.Second
+	if o.Algorithm != "" {
+		config.Algorithm, _ = hkdfguard.ParseAeadAlgorithm(o.Algorithm)
 	}
-	switch {
-	case o.FailOpenOnRefreshFailure:
-		config.RefreshFailurePolicy = hkdfguard.FailOpen()
-	case o.MaxRefreshFailures != nil:
-		config.RefreshFailurePolicy = hkdfguard.FailClosedAfter(*o.MaxRefreshFailures)
+	if o.EphemeralKeyStorage != "" {
+		config.EphemeralKeyStorage, _ = hkdfguard.ParseEphemeralKeyStorage(o.EphemeralKeyStorage)
 	}
 	if o.EphemeralKeyRotationHours != nil {
 		config.EphemeralKeyRotation = time.Duration(*o.EphemeralKeyRotationHours) * time.Hour
@@ -172,14 +172,15 @@ func (o Options) Config(keyWrapper hkdfguard.KeyWrapper, factory hkdfguard.Crypt
 	if o.EphemeralKeyRetentionHours != nil {
 		config.EphemeralKeyRetention = time.Duration(*o.EphemeralKeyRetentionHours) * time.Hour
 	}
-	if o.KeyFileMaxAgeDays != nil {
-		config.KeyFileMaxAgeDays = *o.KeyFileMaxAgeDays
-	}
-	if len(o.KeyFiles) > 0 {
-		config.KeyFiles = make(map[int]string, len(o.KeyFiles))
-		for _, keyFile := range o.KeyFiles {
-			config.KeyFiles[keyFile.Version] = keyFile.Path
+	for _, keyFile := range o.KeyFiles {
+		entry := KeyFile{Version: keyFile.Version, Path: keyFile.Path}
+		if keyFile.Algorithm != "" {
+			entry.Algorithm, _ = hkdfguard.ParseAeadAlgorithm(keyFile.Algorithm)
 		}
+		config.KeyFiles = append(config.KeyFiles, entry)
+	}
+	for _, version := range o.EphemeralKeys {
+		config.EphemeralKeys = append(config.EphemeralKeys, EphemeralKey{Version: version})
 	}
 	return config, nil
 }
@@ -187,10 +188,18 @@ func (o Options) Config(keyWrapper hkdfguard.KeyWrapper, factory hkdfguard.Crypt
 // OptionsFromJSON reads Options from section of a JSON document - e.g. the "HkdfGuard" section of
 // an appsettings.json, or a nested path such as "Security:HkdfGuard". Section names match ignoring
 // case, and an empty section reads the whole document. A document with two members matching a
-// section name - "HkdfGuard" and "hkdfguard", say - is refused rather than one chosen. Field names match ignoring case and unknown
+// section name - "HkdfGuard" and "hkdfguard", say - is refused rather than one chosen, and so is a
+// document naming any member twice in one object. Field names match ignoring case and unknown
 // fields are ignored, as .NET's configuration binder does. The result is not validated; Config
 // does that.
 func OptionsFromJSON(document []byte, section string) (Options, error) {
+	// encoding/json keeps the last of two members of one name: refused anywhere in the document, as
+	// .NET's configuration refuses it. Option names aren't secret, so it is named.
+	if json.Valid(document) {
+		if name, dup := secretjson.DuplicateMember(document); dup {
+			return Options{}, fmt.Errorf("dek: the JSON document names '%s' more than once in one object", name)
+		}
+	}
 	raw := json.RawMessage(document)
 	if section != "" {
 		for _, name := range strings.Split(section, ":") {

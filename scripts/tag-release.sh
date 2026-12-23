@@ -12,29 +12,34 @@
 #      open its PR into develop and merge develop into main, then run this again.
 #      (If develop already has the change and only main lacks it, it just says to merge.)
 #   2. main requires VERSION throughout. It switches to main and fast-forwards it to
-#      origin/main, checks each module can be released (scripts/release-tag.sh), and tags every
-#      one on that commit that isn't tagged yet. Then, once you answer y, it pushes each tag that
-#      GitHub doesn't have yet, one per push: GitHub starts no workflow for the tags of a push
-#      that carries more than three, and each tag must start its own release.yml run.
+#      origin/main, checks that CI (ci.yml) has passed on that commit and each module can be
+#      released (scripts/release-tag.sh), and tags every one on that commit that isn't tagged yet,
+#      with an annotated tag signed by your git signing key, which must be one main's
+#      .github/release-signers lists. Then, once you answer y, it pushes each tag that GitHub
+#      doesn't have yet, one per push: GitHub starts no workflow for the tags of a push that
+#      carries more than three, and each tag must start its own release.yml run.
+#
+#      These checks come before the push because a pushed tag is already published: the Go module
+#      proxy serves a tag's source as soon as anyone asks for it, and release.yml's own checks
+#      can only withhold the GitHub Release.
 #   3. Everything is tagged and pushed: it says so and changes nothing.
 #
 # Usage: scripts/tag-release.sh
+#
+# Looking up CI uses the gh CLI when it is installed and signed in, and otherwise GitHub's API with
+# $GITHUB_TOKEN, if set (needed for a private repository).
 
 set -euo pipefail
 
 # The version to release, with the v.
-VERSION="v0.9.2"
+VERSION="v0.9.4"
 
 # Every module release.yml publishes (scripts/release-tag.sh's list); "." is the root module.
 MODULES=(
     .
     securefile
-    cryptoprovider/aesgcm256
-    keywrapping/nativev1
-    keywrapping/awskms
-    keywrapping/azurekeyvault
-    keywrapping/googlekms
-    keywrapping/hashicorpvault
+    cryptoprovider/managed
+    native
     cache/awssecretsmanager
     cache/azurekeyvault
     cache/googlesecretmanager
@@ -48,7 +53,6 @@ MODULES=(
     pipeline/hashicorpvault
     integration/configurationresolver
     options/certificate
-    systemdcredentials
 )
 
 REQUIRES_BRANCH="release/${VERSION}-requires"
@@ -81,6 +85,61 @@ remote_tag_commit() {
     peeled="$(git ls-remote origin "refs/tags/$1^{}" | cut -f1)"
     plain="$(git ls-remote origin "refs/tags/$1" | cut -f1)"
     echo "${peeled:-${plain}}"
+}
+
+# github_repository prints origin's owner/name, from its URL.
+github_repository() {
+    local url
+    url="$(git remote get-url origin)"
+    url="${url%.git}"
+    [[ ${url} =~ github\.com[:/]([^/]+/[^/]+)$ ]] || die "origin (${url}) is not a GitHub repository"
+    echo "${BASH_REMATCH[1]}"
+}
+
+# successful_ci_runs prints how many successful ci.yml runs GitHub has for a commit.
+successful_ci_runs() {
+    local repository query response
+    repository="$(github_repository)"
+    query="repos/${repository}/actions/workflows/ci.yml/runs?head_sha=$1&status=success&per_page=1"
+    if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+        response="$(gh api "${query}")" || die "could not look up CI runs for $1 with gh"
+    else
+        command -v curl >/dev/null || die "neither gh nor curl is installed, so CI can't be checked"
+        local auth=()
+        [[ -z ${GITHUB_TOKEN:-} ]] || auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+        # HTTPS only, redirects included, so the token is never sent in the clear.
+        response="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/${query}")" ||
+            die "could not look up CI runs for $1 (install and sign in to gh, or set GITHUB_TOKEN for a private repository)"
+    fi
+    local count
+    count="$(printf '%s' "${response}" | sed -n 's/^[[:space:]]*"total_count":[[:space:]]*\([0-9][0-9]*\).*/\1/p; s/^{"total_count":\([0-9][0-9]*\).*/\1/p' | head -1)"
+    [[ ${count} =~ ^[0-9]+$ ]] || die "GitHub's answer about CI runs for $1 had no total_count"
+    echo "${count}"
+}
+
+# require_ci_passed refuses a commit with no successful ci.yml run.
+require_ci_passed() {
+    local count
+    count="$(successful_ci_runs "$1")"
+    [[ ${count} -gt 0 ]] || die "CI has not passed on $(git log -1 --format='%h %s' "$1"); wait for ci.yml to succeed on main, then run this again"
+    echo "CI has passed on this commit"
+}
+
+# release_signers writes main's .github/release-signers to a temporary file and prints its path.
+release_signers() {
+    local file
+    file="$(mktemp)"
+    git show origin/main:.github/release-signers > "${file}" || { rm -f "${file}"; die "origin/main has no .github/release-signers"; }
+    echo "${file}"
+}
+
+# require_signed_tag refuses a tag that isn't an annotated tag, for itself, signed by a key in the
+# signers file $2 - what release.yml checks.
+require_signed_tag() {
+    [[ $(git cat-file -t "refs/tags/$1") == tag ]] || die "local tag $1 is not an annotated, signed tag; delete it (git tag -d $1) and run this again"
+    [[ $(git cat-file tag "refs/tags/$1" | sed -n '/^$/q; s/^tag //p') == "$1" ]] || die "local tag $1 is a tag object for another tag; delete it (git tag -d $1)"
+    git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$2" verify-tag "$1" >/dev/null 2>&1 ||
+        die "tag $1 is not signed by a key main's .github/release-signers lists; delete it (git tag -d $1), set git's user.signingkey to a listed key, and run this again"
 }
 
 # checkout_main switches to main and fast-forwards it to origin/main, so tags only ever land on the
@@ -144,25 +203,36 @@ tag_and_push() {
     head="$(git rev-parse HEAD)"
     echo "on main at $(git log -1 --format='%h %s')"
 
+    SIGNERS="$(release_signers)"
+    trap 'rm -f "${SIGNERS}"' EXIT
+
     for dir in "${MODULES[@]}"; do
         tag="$(tag_for "${dir}")"
         remote="$(remote_tag_commit "${tag}")"
         [[ -z ${remote} || ${remote} == "${head}" ]] || die "tag ${tag} is already on GitHub at another commit (${remote:0:7}); release a new version rather than moving it"
         if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             [[ $(git rev-parse "${tag}^{commit}") == "${head}" ]] || die "local tag ${tag} is not on main's HEAD; delete it (git tag -d ${tag}) and run this again"
+            [[ -n ${remote} ]] || require_signed_tag "${tag}" "${SIGNERS}"
         else
             to_create="${to_create} ${tag}"
         fi
         [[ -n ${remote} ]] || to_push="${to_push} ${tag}"
     done
 
+    if [[ -n ${to_push} ]]; then
+        require_ci_passed "${head}"
+    fi
+
     if [[ -n ${to_create} ]]; then
+        [[ -n $(git config --get user.signingkey) ]] ||
+            die "git has no signing key (user.signingkey): release tags must be signed by a key main's .github/release-signers lists"
         # Check every module before creating any tag, so a failure leaves none behind.
         for tag in ${to_create}; do
             scripts/release-tag.sh "${tag}" >/dev/null || die "${tag} can't be released (scripts/release-tag.sh, above)"
         done
         for tag in ${to_create}; do
-            git tag "${tag}"
+            git tag -s -m "${tag}" "${tag}" || die "could not create the signed tag ${tag}"
+            require_signed_tag "${tag}" "${SIGNERS}"
         done
         echo "tagged $(echo ${to_create} | wc -w | tr -d ' ') modules at ${VERSION}"
     fi

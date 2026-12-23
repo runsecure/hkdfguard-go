@@ -188,12 +188,24 @@ func loaderFor(passwords *fakePasswords, platform string, store *fakeStore) *Loa
 	if passwords != nil {
 		source = passwords
 	}
-	return newLoader(source, LoaderOptions{Now: func() time.Time { return testNow }}, newValidatorFor(platform), store.read)
+	return newLoader(source, testOptions(), newValidatorFor(platform), store.read)
 }
 
+// testOptions are a Loader's options for the tests: the test clock, and trust in this account, which
+// writes the files writeFile writes.
+func testOptions() LoaderOptions {
+	return LoaderOptions{Now: func() time.Time { return testNow }, FileTrust: testTrust}
+}
+
+// writeFile writes contents to a file the loader trusts, in a folder of its own.
 func writeFile(t *testing.T, name string, contents []byte) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), name)
+	return writeFileIn(t, trustedFolder(t), name, contents)
+}
+
+func writeFileIn(t *testing.T, directory, name string, contents []byte) string {
+	t.Helper()
+	path := filepath.Join(directory, name)
 	if err := os.WriteFile(path, contents, 0o600); err != nil {
 		t.Fatal(err)
 	}

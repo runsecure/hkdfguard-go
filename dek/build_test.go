@@ -3,8 +3,6 @@ package dek
 import (
 	"context"
 	"errors"
-	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,166 +10,209 @@ import (
 	"time"
 
 	"github.com/runsecure/hkdfguard-go"
-	"github.com/runsecure/hkdfguard-go/diagnostics"
 )
-
-func writeKeyFile(t *testing.T, contents []byte) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "key.bin")
-	if err := os.WriteFile(path, contents, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-func baseConfig(f *recordingFactory) Config {
-	return Config{KeyWrapper: nopKeyWrapper{}, CryptoProviderFactory: f, KeyRefreshInterval: time.Minute}
-}
-
-func mustBuild(t *testing.T, config Config) *KeyRing {
-	t.Helper()
-	ring, err := Build(bg, config)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	t.Cleanup(func() { _ = ring.Close() })
-	return ring
-}
 
 func TestBuild_RefusesAnIncompleteOrOutOfRangeConfig(t *testing.T) {
 	f := &recordingFactory{t: t}
-	valid := baseConfig(f)
-	valid.EphemeralKeys = []int{1}
-
 	cases := map[string]func(*Config){
-		"no key wrapper":          func(c *Config) { c.KeyWrapper = nil },
-		"no factory":              func(c *Config) { c.CryptoProviderFactory = nil },
-		"no keys":                 func(c *Config) { c.EphemeralKeys = nil },
-		"no refresh interval":     func(c *Config) { c.KeyRefreshInterval = 0 },
-		"refresh interval > 300s": func(c *Config) { c.KeyRefreshInterval = 301 * time.Second },
-		"rotation < 1h":           func(c *Config) { c.EphemeralKeyRotation = 59 * time.Minute },
-		"retention < 1m":          func(c *Config) { c.EphemeralKeyRetention = 59 * time.Second },
-		"key file max age < 1":    func(c *Config) { c.KeyFileMaxAgeDays = -1 },
-		"key file max age > 3650": func(c *Config) { c.KeyFileMaxAgeDays = MaxKeyFileMaxAgeDays + 1 },
+		"no factory":                func(c *Config) { c.CryptoProviderFactory = nil },
+		"no keys":                   func(c *Config) { c.EphemeralKeys = nil },
+		"key file, no service":      func(c *Config) { c.ServiceName = ""; c.KeyFiles = []KeyFile{{Version: 1, Path: "/k"}} },
+		"native, no service":        func(c *Config) { c.ServiceName = ""; c.EphemeralKeyStorage = hkdfguard.EphemeralKeysNative },
+		"unknown storage":           func(c *Config) { c.EphemeralKeyStorage = 7 },
+		"unknown default algorithm": func(c *Config) { c.Algorithm = 9 },
+		"unknown key algorithm":     func(c *Config) { c.EphemeralKeys = []EphemeralKey{{Version: 1, Algorithm: 9}} },
+		"rotation too short":        func(c *Config) { c.EphemeralKeyRotation = time.Minute },
+		"retention too short":       func(c *Config) { c.EphemeralKeyRetention = time.Second },
+		"duplicate version":         func(c *Config) { c.KeyFiles = []KeyFile{{Version: 1, Path: "/k"}} },
+		"empty key file path":       func(c *Config) { c.KeyFiles = []KeyFile{{Version: 0, Path: " "}} },
+		"same key file twice": func(c *Config) {
+			c.KeyFiles = []KeyFile{{Version: 0, Path: "/etc/hkdfguard/keys/a/k"}, {Version: -1, Path: "/etc/hkdfguard/keys/a/../a/k"}}
+		},
 	}
 	for name, mutate := range cases {
-		config := valid
+		config := baseConfig(f)
+		config.EphemeralKeys = ephemeral(1)
 		mutate(&config)
 		if _, err := Build(bg, config); !errors.Is(err, ErrInvalidConfig) {
-			t.Errorf("%s: %v", name, err)
+			t.Errorf("%s: error = %v", name, err)
 		}
 	}
-
-	badName := valid
-	badName.ServiceName = "my..service"
-	if _, err := Build(bg, badName); !errors.Is(err, hkdfguard.ErrInvalidServiceName) {
+	config := baseConfig(f)
+	config.ServiceName = "bad..name"
+	config.EphemeralKeys = ephemeral(1)
+	if _, err := Build(bg, config); !errors.Is(err, hkdfguard.ErrInvalidServiceName) {
 		t.Errorf("bad service name: %v", err)
 	}
-	badPolicy := valid
-	for _, limit := range []int{0, hkdfguard.MaxAllowedRefreshFailures + 1} {
-		badPolicy.RefreshFailurePolicy = hkdfguard.FailClosedAfter(limit)
-		if _, err := Build(bg, badPolicy); !errors.Is(err, hkdfguard.ErrInvalidRefreshFailurePolicy) {
-			t.Errorf("bad policy %d: %v", limit, err)
-		}
-	}
 	if len(f.providers()) != 0 {
-		t.Error("an invalid config created providers")
+		t.Errorf("an invalid config created %d providers", len(f.providers()))
 	}
+}
+
+func TestBuild_AManagedEphemeralRing_NeedsNoServiceName(t *testing.T) {
+	f := &recordingFactory{t: t}
+	ring := mustBuild(t, Config{CryptoProviderFactory: f, EphemeralKeys: ephemeral(1)})
+	requireCurrent(t, ring, 1)
 }
 
 func TestBuild_RegistersKeyFilesAndEphemeralKeys_TheHighestBeingCurrent(t *testing.T) {
 	f := &recordingFactory{t: t}
 	config := baseConfig(f)
-	config.KeyFiles = map[int]string{1: writeKeyFile(t, []byte("wrapped one")), 3: writeKeyFile(t, []byte("wrapped three"))}
-	config.EphemeralKeys = []int{5}
-	config.RefreshFailurePolicy = hkdfguard.FailClosedAfter(4)
-
-	ring := mustBuild(t, config)
-
-	requireCurrent(t, ring, 5)
-	for _, version := range []int{1, 3, 5} {
-		if _, ok := ring.TryGet(bg, version); !ok {
-			t.Errorf("version %d is not registered", version)
-		}
-	}
-	if len(f.wrapped) != 2 || string(f.wrapped[0]) != "wrapped one" || string(f.wrapped[1]) != "wrapped three" || f.ephemerals != 1 {
-		t.Errorf("factory saw %q and %d ephemeral", f.wrapped, f.ephemerals)
-	}
-	for i := range f.expiries {
-		if limit, _ := f.policies[i].MaxFailures(); f.expiries[i] != time.Minute || limit != 4 {
-			t.Errorf("provider %d got %v and %v", i, f.expiries[i], f.policies[i])
-		}
-	}
-
-	protector, _ := ring.CreateProtector("built")
-	if got, err := unprotect(protector, protect(t, protector, "hello")); err != nil || got != "hello" {
-		t.Errorf("%q, %v", got, err)
-	}
-}
-
-func TestBuild_AKeyFileAboveEveryEphemeralVersion_IsRefusedWhileRotating_BeforeReadingAnyFile(t *testing.T) {
-	f := &recordingFactory{t: t}
-	config := baseConfig(f)
-	one, three := writeKeyFile(t, []byte("on disk one")), writeKeyFile(t, []byte("on disk three"))
-	wrapper := &keyFileReadingWrapper{contents: map[string][]byte{one: []byte("wrapped one"), three: []byte("wrapped three")}}
-	config.KeyWrapper = wrapper
-	config.KeyFiles = map[int]string{1: one, 3: three}
-	config.EphemeralKeys = []int{2}
-
-	if _, err := Build(bg, config); !errors.Is(err, ErrInvalidConfig) {
-		t.Errorf("error = %v; want ErrInvalidConfig", err)
-	}
-	if len(wrapper.paths) != 0 || len(f.providers()) != 0 {
-		t.Errorf("a refused config read %v and created %d providers", wrapper.paths, len(f.providers()))
-	}
-
-	// The key file stays current when nothing rotates past it.
-	config.DisableEphemeralKeyRotation = true
+	config.KeyFiles = []KeyFile{{Version: 2, Path: "/etc/hkdfguard/keys/svc/v2.key"}, {Version: 1, Path: "/etc/hkdfguard/keys/svc/v1.key"}}
+	config.EphemeralKeys = ephemeral(3)
 	ring := mustBuild(t, config)
 
 	requireCurrent(t, ring, 3)
-	if _, rotates := ring.EphemeralKeyRotationInterval(); rotates {
-		t.Error("the ring rotates")
+	for _, version := range []int{1, 2, 3} {
+		if _, ok := ring.TryGet(bg, version); !ok {
+			t.Errorf("version %d not registered", version)
+		}
+	}
+	// Key files are opened in version order, with the service name.
+	providers := f.providers()
+	want, _ := filepath.Abs("/etc/hkdfguard/keys/svc/v1.key")
+	if providers[0].path != want || providers[0].service != "com.example.orders" {
+		t.Errorf("first opened %q for %q", providers[0].path, providers[0].service)
 	}
 }
 
-func TestBuild_UsesTheConfiguredFormatProvider(t *testing.T) {
+func TestBuild_NeverTouchesAKeyFile_AndHandsTheFactoryAbsolutePaths(t *testing.T) {
+	// A path that doesn't exist, and one in a folder nobody can read: Build passes both on as they
+	// are, absolute, because only the native library looks at key files.
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	if err := os.Mkdir(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
 	f := &recordingFactory{t: t}
 	config := baseConfig(f)
-	config.EphemeralKeys = []int{1}
-	custom, _ := NewDefaultFormatProviderWithLimit(17)
-	config.FormatProvider = custom
+	config.KeyFiles = []KeyFile{
+		{Version: 1, Path: filepath.Join(dir, "missing", "v1.key")},
+		{Version: 2, Path: filepath.Join(locked, "v2.key")},
+		{Version: 3, Path: "relative/v3.key"},
+	}
+	mustBuild(t, config)
 
-	protector, _ := mustBuild(t, config).CreateProtector("custom")
+	providers := f.providers()
+	wd, _ := os.Getwd()
+	for i, want := range []string{filepath.Join(dir, "missing", "v1.key"), filepath.Join(locked, "v2.key"), filepath.Join(wd, "relative", "v3.key")} {
+		if providers[i].path != want {
+			t.Errorf("factory got %q, want %q", providers[i].path, want)
+		}
+	}
+}
 
-	if _, err := protector.Encrypt(bg, []byte("too long for 17 characters")); !errors.Is(err, ErrInvalidFormat) {
+func TestBuild_TheRingDefaultAndEachKeysOverride_ReachTheFactory(t *testing.T) {
+	f := &recordingFactory{t: t}
+	config := baseConfig(f)
+	config.Algorithm = hkdfguard.ChaCha20Poly1305
+	config.KeyFiles = []KeyFile{{Version: 1, Path: "/k1"}, {Version: 2, Path: "/k2", Algorithm: hkdfguard.AES256GCM}}
+	config.EphemeralKeys = []EphemeralKey{{Version: 3}, {Version: 4, Algorithm: hkdfguard.AES256GCM}}
+	ring := mustBuild(t, config)
+
+	want := map[int]hkdfguard.AeadAlgorithm{1: hkdfguard.ChaCha20Poly1305, 2: hkdfguard.AES256GCM, 3: hkdfguard.ChaCha20Poly1305, 4: hkdfguard.AES256GCM}
+	for version, algorithm := range want {
+		key, _ := ring.TryGet(bg, version)
+		if key.Algorithm() != algorithm {
+			t.Errorf("version %d: %v, want %v", version, key.Algorithm(), algorithm)
+		}
+	}
+
+	f2 := &recordingFactory{t: t}
+	ring = mustBuild(t, Config{CryptoProviderFactory: f2, EphemeralKeys: ephemeral(1)})
+	if key, _ := ring.TryGet(bg, 1); key.Algorithm() != hkdfguard.AES256GCM {
+		t.Errorf("the default is %v, want Aes256Gcm", key.Algorithm())
+	}
+}
+
+func TestBuild_ARingWithAnAESKeyAndAChaChaKey_ReadsBoth_AndWritesUnderTheNewer(t *testing.T) {
+	f := &recordingFactory{t: t}
+	config := baseConfig(f)
+	config.KeyFiles = []KeyFile{{Version: 1, Path: "/k1"}, {Version: 2, Path: "/k2", Algorithm: hkdfguard.ChaCha20Poly1305}}
+	ring := mustBuild(t, config)
+	protector, _ := ring.CreateProtector("orders")
+
+	older, _ := ring.TryGet(bg, 1)
+	value, _ := older.Encrypt(bg, []byte("old"), []byte("orders"))
+	formatted, _ := ring.formatProvider.Format(bg, hkdfguard.KeyTrackingValue{KeyVersion: 1, Value: value})
+	if got, err := unprotect(protector, formatted); err != nil || got != "old" {
+		t.Errorf("v1 value: %q, %v", got, err)
+	}
+	newer := protect(t, protector, "new")
+	if !strings.HasPrefix(newer, "enc::v2::") {
+		t.Errorf("wrote %q", newer)
+	}
+	if got, _ := unprotect(protector, newer); got != "new" {
+		t.Errorf("v2 value: %q", got)
+	}
+}
+
+func TestBuild_NativeStorage_CreatesNativeEphemeralKeys_WithTheServiceName(t *testing.T) {
+	f := &recordingFactory{t: t}
+	config := baseConfig(f)
+	config.EphemeralKeyStorage = hkdfguard.EphemeralKeysNative
+	config.EphemeralKeys = ephemeral(1)
+	mustBuild(t, config)
+	if f.natives != 1 || f.ephemerals != 0 || !f.providers()[0].native || f.providers()[0].service != "com.example.orders" {
+		t.Errorf("natives %d, managed %d", f.natives, f.ephemerals)
+	}
+}
+
+func TestBuild_NativeStorageTheFactoryCantDo_FailsTheBuild_WithNoFallback(t *testing.T) {
+	f := &recordingFactory{t: t}
+	f.fail(hkdfguard.ErrUnsupported)
+	config := baseConfig(f)
+	config.EphemeralKeyStorage = hkdfguard.EphemeralKeysNative
+	config.EphemeralKeys = ephemeral(1)
+	if _, err := Build(bg, config); !errors.Is(err, hkdfguard.ErrUnsupported) {
 		t.Errorf("error = %v", err)
+	}
+	if f.ephemerals != 0 {
+		t.Error("fell back to a managed key")
+	}
+}
+
+func TestBuild_AKeyFileAboveEveryEphemeralVersion_IsRefusedWhileRotating_BeforeOpeningAnyFile(t *testing.T) {
+	f := &recordingFactory{t: t}
+	config := baseConfig(f)
+	config.KeyFiles = []KeyFile{{Version: 5, Path: "/k"}}
+	config.EphemeralKeys = ephemeral(1)
+	if _, err := Build(bg, config); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "version 5") {
+		t.Errorf("error = %v", err)
+	}
+	if len(f.providers()) != 0 {
+		t.Error("opened a key file")
+	}
+	config.DisableEphemeralKeyRotation = true
+	mustBuild(t, config)
+}
+
+func TestBuild_UsesTheConfiguredFormatProvider(t *testing.T) {
+	format, _ := NewDefaultFormatProviderWithLimit(100)
+	config := baseConfig(&recordingFactory{t: t})
+	config.EphemeralKeys = ephemeral(1)
+	config.FormatProvider = format
+	if ring := mustBuild(t, config); ring.formatProvider != format {
+		t.Error("the format provider was not used")
 	}
 }
 
 func TestBuild_FailingPartway_ClosesEveryKeyItCreated(t *testing.T) {
-	cases := map[string]func(*Config){
-		"a version registered twice": func(c *Config) {
-			c.KeyFiles = map[int]string{1: writeKeyFile(t, []byte("wrapped"))}
-			c.EphemeralKeys = []int{2, 1}
-		},
-		"an unreadable key file": func(c *Config) {
-			c.EphemeralKeys = []int{4}
-			c.KeyFiles = map[int]string{1: writeKeyFile(t, []byte("wrapped")), 3: filepath.Join(t.TempDir(), "missing")}
-		},
-	}
-	for name, mutate := range cases {
-		f := &recordingFactory{t: t}
-		config := baseConfig(f)
-		mutate(&config)
+	f := &recordingFactory{t: t}
+	config := baseConfig(f)
+	config.KeyFiles = []KeyFile{{Version: 1, Path: "/k1"}}
+	config.EphemeralKeys = ephemeral(2)
+	failure := errors.New("no KEK")
+	f.onCreate = func() { f.fail(failure) }
 
-		if _, err := Build(bg, config); err == nil {
-			t.Fatalf("%s: Build succeeded", name)
-		}
-		for i, p := range f.providers() {
-			if p.closes() != 1 {
-				t.Errorf("%s: provider %d closed %d times", name, i, p.closes())
-			}
+	if _, err := Build(bg, config); !errors.Is(err, failure) {
+		t.Fatalf("error = %v", err)
+	}
+	for _, p := range f.providers() {
+		if p.closes() != 1 {
+			t.Errorf("a provider was closed %d times", p.closes())
 		}
 	}
 }
@@ -179,280 +220,24 @@ func TestBuild_FailingPartway_ClosesEveryKeyItCreated(t *testing.T) {
 func TestBuild_WhenCancelled_CreatesNothing(t *testing.T) {
 	f := &recordingFactory{t: t}
 	config := baseConfig(f)
-	config.KeyFiles = map[int]string{1: writeKeyFile(t, []byte("wrapped"))}
-	config.EphemeralKeys = []int{2}
-	ctx, cancel := context.WithCancel(context.Background())
+	config.EphemeralKeys = ephemeral(1)
+	ctx, cancel := context.WithCancel(bg)
 	cancel()
-
 	if _, err := Build(ctx, config); !errors.Is(err, context.Canceled) {
 		t.Errorf("error = %v", err)
 	}
 	if len(f.providers()) != 0 {
-		t.Error("a cancelled Build created providers")
+		t.Error("created a key")
 	}
 }
 
-// keyFileReadingWrapper is a KeyWrapper whose key-file reads the test controls.
-type keyFileReadingWrapper struct {
-	nopKeyWrapper
-	paths    []string
-	contents map[string][]byte
-	err      error
-}
-
-func (w *keyFileReadingWrapper) ReadKeyFile(_ context.Context, path string) ([]byte, error) {
-	w.paths = append(w.paths, path)
-	if w.err != nil {
-		return nil, w.err
-	}
-	return w.contents[path], nil
-}
-
-func TestBuild_ReadsEachKeyFileThroughTheKeyWrapper(t *testing.T) {
+func TestBuild_AFactoryErrorOpeningAKeyFile_FailsTheBuild_WithThatError(t *testing.T) {
 	f := &recordingFactory{t: t}
+	failure := errors.New("FileOutsideRoots")
+	f.fail(failure)
 	config := baseConfig(f)
-	// Files whose contents differ from what the wrapper returns: only the wrapper can produce the
-	// bytes the factory sees. (Build takes each file's modification time, so the files exist.)
-	one, two := writeKeyFile(t, []byte("on disk one")), writeKeyFile(t, []byte("on disk two"))
-	wrapper := &keyFileReadingWrapper{contents: map[string][]byte{one: []byte("from the wrapper one"), two: []byte("from the wrapper two")}}
-	config.KeyWrapper = wrapper
-	config.KeyFiles = map[int]string{1: one, 2: two}
-
-	ring := mustBuild(t, config)
-
-	requireCurrent(t, ring, 2)
-	if len(wrapper.paths) != 2 || wrapper.paths[0] != one || wrapper.paths[1] != two {
-		t.Errorf("the wrapper was asked for %v", wrapper.paths)
+	config.KeyFiles = []KeyFile{{Version: 1, Path: "/tmp/k"}}
+	if _, err := Build(bg, config); !errors.Is(err, failure) {
+		t.Errorf("error = %v", err)
 	}
-	if len(f.wrapped) != 2 || string(f.wrapped[0]) != "from the wrapper one" || string(f.wrapped[1]) != "from the wrapper two" {
-		t.Errorf("factory saw %q", f.wrapped)
-	}
-}
-
-func TestBuild_AKeyFileTheWrapperRefuses_FailsTheBuild_WithTheWrappersError(t *testing.T) {
-	f := &recordingFactory{t: t}
-	config := baseConfig(f)
-	refusal := fmt.Errorf("%w: refused by the native library", ErrInvalidKeyFile)
-	config.KeyWrapper = &keyFileReadingWrapper{err: refusal}
-	config.KeyFiles = map[int]string{1: writeKeyFile(t, []byte("a perfectly readable file"))}
-	config.EphemeralKeys = []int{2}
-
-	_, err := Build(bg, config)
-
-	if !errors.Is(err, refusal) || !errors.Is(err, hkdfguard.ErrInvalidKeyFile) {
-		t.Errorf("error = %v; want the wrapper's refusal", err)
-	}
-	if len(f.wrapped) != 0 {
-		t.Error("a refused key file reached the factory")
-	}
-}
-
-func TestBuild_ReportsAKeyFileTheWrapperRefusesAsInvalid_WithHkdfguardsSentinel(t *testing.T) {
-	if ErrInvalidKeyFile != hkdfguard.ErrInvalidKeyFile {
-		t.Error("dek.ErrInvalidKeyFile is not hkdfguard.ErrInvalidKeyFile")
-	}
-}
-
-func TestBuild_RefusesAWrappedKeyThatIsEmptyOrOverTheLimit_WhateverTheKeyWrapper(t *testing.T) {
-	for _, size := range []int{0, hkdfguard.MaxWrappedKeyBytes + 1} {
-		factory := &recordingFactory{t: t}
-		config := baseConfig(factory)
-		config.KeyFiles = map[int]string{1: writeKeyFile(t, make([]byte, size))}
-		ring, err := Build(bg, config)
-		if !errors.Is(err, hkdfguard.ErrInvalidKeyFile) {
-			if ring != nil {
-				_ = ring.Close()
-			}
-			t.Errorf("a %d-byte wrapped key: %v; want hkdfguard.ErrInvalidKeyFile", size, err)
-		}
-	}
-}
-
-const day = 24 * time.Hour
-
-// writeAgedKeyFile writes a key file last modified age ago.
-func writeAgedKeyFile(t *testing.T, contents []byte, age time.Duration) string {
-	t.Helper()
-	path := writeKeyFile(t, contents)
-	if age != 0 {
-		written := time.Now().Add(-age)
-		if err := os.Chtimes(path, written, written); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return path
-}
-
-func keyAt(t *testing.T, ring *KeyRing, version int) *Key {
-	t.Helper()
-	key, ok := ring.TryGet(bg, version)
-	if !ok {
-		t.Fatalf("version %d is not registered", version)
-	}
-	return key.(*Key)
-}
-
-func TestBuild_LimitsEachKeyFileByItsModificationTime_365DaysByDefault(t *testing.T) {
-	path := writeKeyFile(t, []byte("wrapped"))
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	written := info.ModTime()
-	for _, c := range []struct{ maxAge, days int }{{0, 365}, {30, 30}} {
-		config := baseConfig(&recordingFactory{t: t})
-		config.KeyFiles = map[int]string{1: path}
-		config.KeyFileMaxAgeDays = c.maxAge
-
-		deadline, ok := keyAt(t, mustBuild(t, config), 1).Deadline()
-
-		maxAge := time.Duration(c.days) * day
-		switch {
-		case !ok:
-			t.Errorf("max age %d: no deadline", c.maxAge)
-		case !deadline.RefuseAt.Equal(written.Add(maxAge)):
-			t.Errorf("max age %d: refuses at %v, want %v", c.maxAge, deadline.RefuseAt, written.Add(maxAge))
-		case !deadline.WarnAt.Equal(written.Add(time.Duration(float64(maxAge) * 0.9))):
-			t.Errorf("max age %d: warns at %v", c.maxAge, deadline.WarnAt)
-		case !strings.Contains(deadline.Reason, fmt.Sprintf("more than %d days ago", c.days)):
-			t.Errorf("max age %d: reason %q", c.maxAge, deadline.Reason)
-		}
-	}
-}
-
-func TestBuild_ACurrentKeyFileNearItsAge_IsReportedAtStartupOnce_AndKeepsEncrypting(t *testing.T) {
-	logger, h := newCapturingLogger()
-	config := baseConfig(&recordingFactory{t: t})
-	config.KeyFiles = map[int]string{1: writeAgedKeyFile(t, []byte("wrapped"), 340*day)}
-	config.Logger = logger
-
-	ring := mustBuild(t, config)
-
-	warnings := h.withEventID(11)
-	if len(warnings) != 1 || warnings[0].Level != slog.LevelWarn {
-		t.Fatalf("warnings at startup: %v", warnings)
-	}
-	protector, _ := ring.CreateProtector("aging")
-	if got, err := unprotect(protector, protect(t, protector, "still fine")); err != nil || got != "still fine" {
-		t.Errorf("%q, %v", got, err)
-	}
-	if len(h.withEventID(11)) != 1 || len(h.withEventID(12)) != 0 {
-		t.Errorf("%d warnings, %d expiries", len(h.withEventID(11)), len(h.withEventID(12)))
-	}
-}
-
-func TestBuild_ACurrentKeyFilePastItsAge_RefusesToEncrypt_IsReportedAtStartup_AndStillDecrypts(t *testing.T) {
-	path := writeAgedKeyFile(t, []byte("wrapped"), 20*day)
-	now := time.Now()
-	clock := func() time.Time { return now }
-	before := baseConfig(&recordingFactory{t: t})
-	before.KeyFiles = map[int]string{1: path}
-	before.KeyFileMaxAgeDays = 30
-	before.now = clock
-	protector, _ := mustBuild(t, before).CreateProtector("expiring")
-	formatted := protect(t, protector, "written in time")
-
-	now = now.Add(15 * day) // the key file is now 35 days old
-	if _, err := protector.Encrypt(bg, []byte("too late")); !errors.Is(err, hkdfguard.ErrEncryptionLimitReached) {
-		t.Errorf("Encrypt after the deadline: %v", err)
-	}
-	if got, err := unprotect(protector, formatted); err != nil || got != "written in time" {
-		t.Errorf("decrypt after the deadline: %q, %v", got, err)
-	}
-
-	logger, h := newCapturingLogger()
-	after := before
-	after.Logger = logger
-	ring := mustBuild(t, after)
-	expiries := h.withEventID(12)
-	if len(expiries) != 1 || expiries[0].Level != diagnostics.LevelCritical {
-		t.Fatalf("expiries at startup: %v", expiries)
-	}
-	protector, _ = ring.CreateProtector("expiring")
-	if _, err := protector.Encrypt(bg, []byte("too late")); !errors.Is(err, hkdfguard.ErrEncryptionLimitReached) || !strings.Contains(err.Error(), path) {
-		t.Errorf("Encrypt on a ring built past the deadline: %v", err)
-	}
-	if len(h.withEventID(12)) != 1 {
-		t.Errorf("%d expiries, want 1", len(h.withEventID(12)))
-	}
-}
-
-func TestBuild_NeverReportsASupersededKeyFile_WhichNeverEncrypts(t *testing.T) {
-	logger, h := newCapturingLogger()
-	config := baseConfig(&recordingFactory{t: t})
-	config.KeyFiles = map[int]string{1: writeAgedKeyFile(t, []byte("old"), 400*day), 2: writeKeyFile(t, []byte("new"))}
-	config.Logger = logger
-
-	ring := mustBuild(t, config)
-
-	requireCurrent(t, ring, 2)
-	if len(h.records) != 0 {
-		t.Errorf("logged %d records", len(h.records))
-	}
-	protector, _ := ring.CreateProtector("rotated")
-	if got, err := unprotect(protector, protect(t, protector, "fine")); err != nil || got != "fine" {
-		t.Errorf("%q, %v", got, err)
-	}
-}
-
-func TestBuild_PutsNoAgeLimitOnEphemeralKeys(t *testing.T) {
-	config := baseConfig(&recordingFactory{t: t})
-	config.EphemeralKeys = []int{1}
-	config.DisableEphemeralKeyRotation = true
-	config.KeyFileMaxAgeDays = 1
-
-	if _, ok := keyAt(t, mustBuild(t, config), 1).Deadline(); ok {
-		t.Error("an ephemeral key has a deadline")
-	}
-}
-
-// modTimeReportingWrapper is a KeyWrapper that also reports each key file's modification time
-// from the file it read (hkdfguard.KeyFileModTimeReader).
-type modTimeReportingWrapper struct {
-	nopKeyWrapper
-	contents   []byte
-	modified   time.Time
-	plainReads int
-}
-
-func (w *modTimeReportingWrapper) ReadKeyFile(context.Context, string) ([]byte, error) {
-	w.plainReads++
-	return w.contents, nil
-}
-
-func (w *modTimeReportingWrapper) ReadKeyFileWithModTime(context.Context, string) ([]byte, time.Time, error) {
-	return w.contents, w.modified, nil
-}
-
-func TestBuild_TakesAKeyFilesAgeFromTheKeyWrappersOwnRead_WhenItReportsOne(t *testing.T) {
-	// The file on disk was written just now; the wrapper says the file it read is 400 days old.
-	// The wrapper's answer is about the bytes Build uses, so it is the one believed.
-	path := writeKeyFile(t, []byte("on disk"))
-	reported := time.Now().Add(-400 * day).Truncate(time.Second)
-	wrapper := &modTimeReportingWrapper{contents: []byte("wrapped"), modified: reported}
-	config := baseConfig(&recordingFactory{t: t})
-	config.KeyWrapper = wrapper
-	config.KeyFiles = map[int]string{1: path}
-
-	deadline, ok := keyAt(t, mustBuild(t, config), 1).Deadline()
-
-	if !ok || !deadline.RefuseAt.Equal(reported.Add(365*day)) {
-		t.Errorf("refuses at %v (%v), want %v", deadline.RefuseAt, ok, reported.Add(365*day))
-	}
-	if wrapper.plainReads != 0 {
-		t.Errorf("the key file was also read %d times without its modification time", wrapper.plainReads)
-	}
-}
-
-func TestBuild_WithAKeyWrapperThatReportsTheAge_NeverLooksThePathUpItself(t *testing.T) {
-	wrapper := &modTimeReportingWrapper{contents: []byte("wrapped"), modified: time.Now()}
-	config := baseConfig(&recordingFactory{t: t})
-	config.KeyWrapper = wrapper
-	config.KeyFiles = map[int]string{1: filepath.Join(t.TempDir(), "only-the-wrapper-can-see-this.key")}
-
-	ring, err := Build(bg, config)
-	if err != nil {
-		t.Fatalf("Build looked the path up itself: %v", err)
-	}
-	_ = ring.Close()
 }

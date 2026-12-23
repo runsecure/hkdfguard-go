@@ -14,7 +14,7 @@
 // pipeline/googlesecretmanager are the stores HkdfGuard ships, and never depend on the runtime
 // caches (cache/...):
 //
-//	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3)
+//	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), 3, hkdfguard.DefaultAeadAlgorithm)
 //	if err != nil { ... }
 //	defer protector.Close()
 //	writer, err := awssecretsmanager.New(secretsmanager.NewFromConfig(cfg), protector,

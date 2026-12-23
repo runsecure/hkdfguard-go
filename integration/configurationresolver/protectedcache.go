@@ -19,6 +19,10 @@ import (
 // copied out. It is never a string: TryGetValue, the one member that returns one, fails with
 // ErrStringValuesNotAllowed unless WithAllowStringValues is set. A resolver never calls it.
 //
+// A key the cache doesn't have, and one whose value is empty, are NotFound: an empty value is
+// missing throughout HkdfGuard's caches, so in a CompositeValueProvider the next provider's value
+// is used.
+//
 // Every lookup passes the caller's context to the cache, so a remote cache's fetch of a value it
 // hasn't cached yet is bounded by it. Prefetch fetches a template's keys up front, so Resolve then
 // reads only from memory. Safe for concurrent use.

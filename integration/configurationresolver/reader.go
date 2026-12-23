@@ -3,6 +3,7 @@ package configurationresolver
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"sync/atomic"
 
@@ -85,11 +86,22 @@ func (r *ConfigurationItemReader) ReadKeysFrom(source io.Reader) ([]string, erro
 	return r.ReadKeys(text), nil
 }
 
+// maxReadLength is the most readAllWiping reads: far beyond any configuration file, so a source
+// that never ends is refused instead of growing the buffer without bound.
+const maxReadLength = 64 * 1024 * 1024
+
+// maxEmptyReads is how many reads in a row may return no bytes and no error before readAllWiping
+// gives up with io.ErrNoProgress, as bufio does, instead of spinning forever.
+const maxEmptyReads = 100
+
 // readAllWiping reads source to its end into a buffer of its own, grown by copying and zeroing
 // the smaller one - never through io.ReadAll or a bytes.Buffer, whose discarded arrays would keep
-// the text, secrets and all. The caller wipes the result to its capacity, even on failure.
+// the text, secrets and all. The caller wipes the result to its capacity, even on failure. It
+// fails when source holds maxReadLength bytes or more, and with io.ErrNoProgress when source
+// returns no bytes and no error maxEmptyReads times in a row.
 func readAllWiping(source io.Reader) ([]byte, error) {
 	buffer := make([]byte, 0, 4096)
+	empty := 0
 	for {
 		read, err := source.Read(buffer[len(buffer):cap(buffer)])
 		buffer = buffer[:len(buffer)+read]
@@ -99,8 +111,16 @@ func readAllWiping(source io.Reader) ([]byte, error) {
 		if err != nil {
 			return buffer, err
 		}
+		if read > 0 {
+			empty = 0
+		} else if empty++; empty >= maxEmptyReads {
+			return buffer, io.ErrNoProgress
+		}
 		if len(buffer) == cap(buffer) {
-			larger := make([]byte, len(buffer), 2*cap(buffer))
+			if cap(buffer) >= maxReadLength {
+				return buffer, fmt.Errorf("configurationresolver: the source is %d bytes or more", maxReadLength)
+			}
+			larger := make([]byte, len(buffer), min(2*cap(buffer), maxReadLength))
 			copy(larger, buffer)
 			hkdfguard.Wipe(buffer)
 			buffer = larger

@@ -5,21 +5,33 @@ import (
 	"io"
 )
 
-// DataEncryptionKey is one data encryption key (DEK): it AEAD-encrypts and decrypts byte payloads
-// under it, bound to optional Additional Authenticated Data (nil means none).
+// DataEncryptionKey is one data encryption key (DEK) and the one AeadAlgorithm it is used with: it
+// AEAD-encrypts and decrypts byte payloads under it, bound to optional Additional Authenticated
+// Data (nil means none). Ciphertexts travel in the value form (see CryptoProvider): the base64
+// text a stored value holds after enc::v<n>::, as ASCII bytes.
 //
 // Encrypt consumes its plaintext. The plaintext slice is zeroed before Encrypt returns, whether or
 // not it succeeds, so a secret handed in is never left behind in the caller's buffer. Callers that
-// still need the value afterwards must pass a copy. Decrypt never modifies its ciphertext.
+// still need the value afterwards must pass a copy. Decrypt never modifies its value.
 type DataEncryptionKey interface {
-	// Encrypt encrypts plaintext under this key, bound to aad, and returns the ciphertext, ready
-	// to be stored. plaintext is zeroed before this returns.
+	// Algorithm is the one algorithm this key is used with.
+	Algorithm() AeadAlgorithm
+
+	// Encrypt encrypts plaintext under this key, bound to aad, and returns its value, sized
+	// exactly. plaintext is zeroed before this returns.
 	Encrypt(ctx context.Context, plaintext, aad []byte) ([]byte, error)
 
-	// Decrypt decrypts and authenticates ciphertext encrypted with the same aad, writing the
-	// plaintext into result and returning the number of bytes written. The caller owns result and
-	// should zero it (Wipe) once done.
-	Decrypt(ctx context.Context, ciphertext, aad, result []byte) (int, error)
+	// EncryptTo is Encrypt into a buffer of the caller's, of at least ValueBufferLength bytes,
+	// returning the value's length - for callers that format straight from a buffer.
+	EncryptTo(ctx context.Context, plaintext, aad, value []byte) (int, error)
+
+	// ValueBufferLength is the buffer EncryptTo needs for plaintextLength bytes of plaintext.
+	ValueBufferLength(plaintextLength int) int
+
+	// Decrypt authenticates and decrypts a value encrypted with the same aad, writing the
+	// plaintext into result - of at least MaxPlaintextLength(len(value)) bytes - and returning
+	// the number of bytes written. The caller owns result and should zero it (Wipe) once done.
+	Decrypt(ctx context.Context, value, aad, result []byte) (int, error)
 }
 
 // KeyRing is a set of data encryption keys tracked by version, one of which is current. Anything
@@ -42,13 +54,27 @@ type KeyRing interface {
 	TryGet(ctx context.Context, version int) (DataEncryptionKey, bool)
 }
 
+// RotationNotifier is implemented by a KeyRing that can say when a newly added version supersedes
+// the current one - a rotation. A ProtectedCache uses it to re-encrypt what it holds under the new
+// key while the old one still decrypts. A ring that doesn't implement it is never asked; caches
+// over it keep their values under the key they were written with.
+type RotationNotifier interface {
+	// AddRotationCallback registers onRotated, called with the new current version each time an
+	// added version supersedes the current one. Callbacks run synchronously, after the version is
+	// current and before the rotation retires any key, so the old key still decrypts throughout.
+	// A callback's panic is recovered and ignored. The ring holds onRotated until remove is
+	// called, so a registrant that must stay collectable captures itself weakly (weak.Pointer).
+	AddRotationCallback(onRotated func(version int)) (remove func())
+}
+
 // KeyTrackingValue is an encrypted value together with the key version it was encrypted under -
 // what an EncryptedFormatProvider formats into, and parses back out of, the stored string.
 type KeyTrackingValue struct {
 	// KeyVersion is the KeyRing version whose key encrypted Value.
 	KeyVersion int
 
-	// Value is the ciphertext.
+	// Value is the ciphertext in the value form: the canonical base64 of nonce ‖ ciphertext ‖ tag,
+	// as ASCII bytes - exactly the text after enc::v<n>::. A key decrypts it as it is.
 	Value []byte
 }
 
@@ -61,9 +87,8 @@ type EncryptedFormatProvider interface {
 	Parse(ctx context.Context, encrypted string) (KeyTrackingValue, error)
 
 	// MaxDecryptedLength computes an upper bound on the decrypted plaintext's length in bytes
-	// from the encoded payload's length alone, without decoding it. AEAD ciphertext is always at
-	// least as long as the plaintext it encloses, so the actual decrypted length is this value or
-	// less - always safe to size a result buffer to.
+	// from the value's length alone, without decoding it (MaxPlaintextLength), so the actual
+	// decrypted length is this value or less - always safe to size a result buffer to.
 	MaxDecryptedLength(ctx context.Context, encrypted string) (int, error)
 }
 
@@ -89,12 +114,19 @@ type DataProtector interface {
 	MaxDecryptedLength(ctx context.Context, encrypted string) (int, error)
 }
 
-// PipelineDataProtector is a short-lived, string-level protector for a pipeline that must encrypt
-// secrets before a durable KEK exists. Unlike DataProtector, it is not bound to one purpose: every
-// Encrypt/Decrypt names the secret it's protecting, so one instance - and therefore one key - can
-// protect many secrets, each bound to its own identifier. It owns a single in-memory key for its
-// whole lifetime, stamps every value with KeyVersion, and exposes that key once the pipeline is
-// done so it can be wrapped under a real KEK. Close zeroes the key.
+// PipelineDataProtector is a short-lived, string-level protector for a pipeline runner, which has
+// no native library. Unlike DataProtector, it is not bound to one purpose: every Encrypt/Decrypt
+// names the secret it's protecting, so one instance - and therefore one key - can protect many
+// secrets, each bound to its own identifier. It generates a single in-memory DEK for its whole
+// lifetime, uses it with one AeadAlgorithm, stamps every value with KeyVersion, and hands the DEK
+// over once the pipeline is done, to the hkdfguard tool that wraps it on the host
+// ("hkdfguard wrap --dek-stdin") or seals it for the host ("hkdfguard seal-dek --dek-stdin").
+// Close zeroes the DEK.
+//
+// The DEK exists in memory only and is persisted only on the host: no API accepts one, so every
+// run makes a new DEK and no DEK is ever shared by two runs. It must never be written to a secret
+// store, a pipeline variable, an artifact, a cache or a log. The host must register the key file
+// at KeyVersion with the same Algorithm: deliver both with the key file, as its KeyFiles entry.
 //
 // The secret identifier is the configuration key the value will be stored under - its full path,
 // e.g. "ConnectionStrings:Admin". It's bound into the value as Additional Authenticated Data via
@@ -109,6 +141,10 @@ type PipelineDataProtector interface {
 	// registered under.
 	KeyVersion() int
 
+	// Algorithm is the one algorithm the DEK is used with - the one the host must configure for
+	// its key file.
+	Algorithm() AeadAlgorithm
+
 	// Encrypt encrypts plaintext bound to secretIdentifier, and formats the result via the
 	// configured EncryptedFormatProvider. plaintext is not zeroed: the caller owns it and should
 	// Wipe it once done. Fails with ErrInvalidConfigurationKey if secretIdentifier is empty.
@@ -122,17 +158,18 @@ type PipelineDataProtector interface {
 	// MaxDecryptedLength returns an upper bound on how many bytes Decrypt will write for encrypted.
 	MaxDecryptedLength(ctx context.Context, encrypted string) (int, error)
 
-	// KeyBase64 returns the key, base64-encoded, for handing to the native platform's wrap
-	// process at the end of the pipeline. The slice is a buffer the protector owns and zeroes on
+	// KeyBase64 returns the DEK, base64-encoded, for handing to the hkdfguard tool at the end of
+	// the pipeline - the DEK, never a key derived from it, whatever the algorithm. The slice is a buffer the protector owns and zeroes on
 	// Close: consume it before closing, and never convert it to a string. Pass it to the wrap tool
 	// on standard input (--dek-stdin), never as a command-line argument or environment variable,
 	// which process listings and logs capture.
 	KeyBase64() []byte
 
-	// WriteDEK writes the key to destination exactly as the wrap tool's --dek-stdin reads it - its
-	// base64 form as ASCII, with no line ending - and then flushes destination if it has a
-	// Flush() error method. For the wrap tool's standard input, local or remote: the stdin of
-	// "hkdfguard wrap ... --dek-stdin", or of "ssh -T host sudo -n hkdfguard wrap ... --dek-stdin".
+	// WriteDEK writes the DEK to destination exactly as the hkdfguard tool's --dek-stdin reads it -
+	// its base64 form as ASCII, with no line ending - and then flushes destination if it has a
+	// Flush() error method. For the tool's standard input, local or remote: the stdin of
+	// "hkdfguard seal-dek ... --dek-stdin" in the pipeline (signed delivery, preferred), or of
+	// "hkdfguard wrap ... --dek-stdin" / "ssh -T host sudo -n hkdfguard wrap ... --dek-stdin".
 	// The bytes are written from a buffer zeroed once the write and flush complete; no string is
 	// ever made of them. Pass the pipe itself - exec.Cmd.StdinPipe's writer, say - and never a
 	// buffering writer such as a *bufio.Writer or bytes.Buffer, which keeps a copy of the key that
@@ -170,9 +207,10 @@ type SecretPipelineWriter interface {
 
 	// WriteProtectedSecretFiles writes every secret in ProtectedSecrets as a file in folderPath -
 	// absolute or relative to the working directory - creating the folder if it doesn't exist: the
-	// file named for it, holding its encrypted, formatted value as UTF-8. It fails when folderPath is
-	// empty or no pull has completed.
-	WriteProtectedSecretFiles(folderPath string) error
+	// file named for it, holding its encrypted, formatted value as UTF-8. By default a file already
+	// there by that name is replaced; with ReplaceExisting(false) nothing is written if any of the
+	// names is already in the folder. It fails when folderPath is empty or no pull has completed.
+	WriteProtectedSecretFiles(folderPath string, options ...WriteFilesOption) error
 
 	// WriteJSONSecrets writes every secret in ProtectedSecrets to one JSON file at filePath -
 	// absolute or relative to the working directory - creating its folder if it doesn't exist: a
@@ -183,7 +221,9 @@ type SecretPipelineWriter interface {
 
 	// WriteProtectedSecretFilesTo writes every secret in ProtectedSecrets to destination as a tar
 	// archive of the files WriteProtectedSecretFiles would write - for a remote tar to unpack, e.g.
-	// the stdin of "ssh -T host sudo -n tar -x --no-same-owner -f - -C folder". destination is
+	// the stdin of "ssh -T host sudo -n tar -x --no-same-owner -f - -C folder". That tar replaces
+	// files itself: to keep a run from replacing another's, unpack into a folder just emptied, or
+	// use GNU tar's --keep-old-files. destination is
 	// flushed (when it has a Flush() error method) and left open: close it afterwards, so tar sees
 	// the end of its input. ctx cancels the write. It fails when destination is nil or no pull has
 	// completed.
@@ -195,4 +235,32 @@ type SecretPipelineWriter interface {
 	// Flush() error method) and left open: close it afterwards. ctx cancels the write. It fails
 	// when destination is nil or no pull has completed.
 	WriteJSONSecretsTo(ctx context.Context, destination io.Writer) error
+}
+
+// WriteFilesOption changes how SecretPipelineWriter.WriteProtectedSecretFiles writes.
+type WriteFilesOption func(*WriteFilesSettings)
+
+// WriteFilesSettings is what WriteFilesOptions resolve to (NewWriteFilesSettings).
+type WriteFilesSettings struct {
+	// ReplaceExisting is whether a file already in the folder by a secret's file name is replaced:
+	// true by default. False writes nothing if any of the names is already there - as a file,
+	// folder, link or anything else, ignoring ASCII case - and never replaces a file that appears
+	// while writing.
+	ReplaceExisting bool
+}
+
+// ReplaceExisting sets WriteFilesSettings.ReplaceExisting.
+func ReplaceExisting(replace bool) WriteFilesOption {
+	return func(s *WriteFilesSettings) { s.ReplaceExisting = replace }
+}
+
+// NewWriteFilesSettings applies options, in order, to the defaults.
+func NewWriteFilesSettings(options ...WriteFilesOption) WriteFilesSettings {
+	settings := WriteFilesSettings{ReplaceExisting: true}
+	for _, option := range options {
+		if option != nil {
+			option(&settings)
+		}
+	}
+	return settings
 }

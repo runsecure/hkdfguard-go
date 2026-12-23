@@ -13,9 +13,9 @@ import (
 )
 
 // ReadTrustedFile reads the file at path, refusing it unless only the operating system's
-// administrators and trust could have written or replaced it - the same symbolic-link, ownership
-// and permission checks ReadTrustedKeyFile makes - or if it is longer than maxBytes, but with none
-// of a key file's rules about its contents: for secret files, certificates and anything else that
+// administrators and trust could have written or replaced it - the symbolic-link, ownership and
+// permission checks in the package documentation - or if it is longer than maxBytes: for secret
+// files, certificates and anything else that
 // must come from where only administrators and the trusted principals could have put it. What the
 // contents must look like is the caller's to check. It is the Go port of the .NET TrustedFile.
 //
@@ -26,18 +26,23 @@ import (
 // trusted; AdministratorsOnly() for no one. maxBytes is the longest file accepted: at most one byte
 // past it is read, whatever the file reports as its length, so a wrong path (a log, a device) can't
 // make it read without end. The read buffer is allocated at that size up front, so keep it close to
-// the largest file expected. ctx is checked before anything is examined, and once the file is read.
+// the largest file expected. ctx is checked before anything is examined, and once the file is read;
+// on Windows it also ends the waits for a file another process holds.
 //
 // It returns the file's contents, which may be empty, in a slice the caller owns. A refusal is a
 // *KeyFileError: fs.ErrNotExist for a file, or a folder on its path, that doesn't exist;
 // fs.ErrPermission (with ErrUntrusted for a location that isn't trusted) for one this account may
-// not read; ErrTooLarge for one longer than maxBytes; ErrBusy for one another process has open for
-// writing (Windows). An empty path, one holding a NUL, or a maxBytes that isn't positive (or is
+// not read; ErrTooLarge for one longer than maxBytes; ErrBusy for one another process holds (Windows):
+// open for writing or without sharing it for reading, still after waits of 25, 50, 100 and 200 ms,
+// or under an opportunistic lock it hasn't released within 5 seconds. Any account that may read a
+// file can hold it either way, so on Windows keep a file the service depends on readable by no
+// untrusted account (or set RequirePrivateSecrets for a secret one). The read is never left waiting
+// on such a lock. An empty path, one holding a NUL, or a maxBytes that isn't positive (or is
 // math.MaxInt) fails with an error wrapping fs.ErrInvalid; a trust naming a Windows principal that
 // can't be trusted, ErrInvalidTrust; a platform other than Windows, Linux or Apple silicon macOS,
 // ErrUnsupportedPlatform.
 func ReadTrustedFile(ctx context.Context, path string, trust KeyFileTrust, maxBytes int) ([]byte, error) {
-	return ParseTrustedFile(ctx, path, trust, maxBytes, func(contents []byte) ([]byte, error) {
+	return parseTrustedFile(ctx, path, trust, maxBytes, false, func(contents []byte) ([]byte, error) {
 		// Copied straight from the read buffer: no intermediate copy outlives its zeroing.
 		result := make([]byte, len(contents))
 		copy(result, contents)
@@ -51,9 +56,19 @@ func ReadTrustedFile(ctx context.Context, path string, trust KeyFileTrust, maxBy
 // the slice, and should zero any copy it makes. Go's collector never moves a heap buffer, so there
 // is no copy of it elsewhere to zero.
 //
+// With trust's RequirePrivateSecrets set, it also refuses - with ErrUntrusted, as a location that
+// isn't trusted - a file that anyone but the administrators, the trusted principals, this process's
+// account and the secret reader groups may read (KeyFileTrustOptions.RequirePrivateSecrets).
+//
 // It fails as ReadTrustedFile does, and with an error wrapping fs.ErrInvalid when parse is nil; an
 // error parse returns is returned as it is. parse isn't called for a file it refuses.
 func ParseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrust, maxBytes int, parse func(contents []byte) (T, error)) (T, error) {
+	return parseTrustedFile(ctx, path, trust, maxBytes, true, parse)
+}
+
+// parseTrustedFile is ParseTrustedFile; secret marks contents that are themselves secret, which
+// trust's RequirePrivateSecrets holds to who may read them.
+func parseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrust, maxBytes int, secret bool, parse func(contents []byte) (T, error)) (T, error) {
 	var result T
 	if err := checkMaxBytes(maxBytes); err != nil {
 		return result, err
@@ -64,7 +79,7 @@ func ParseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrus
 	if err := checkReadable(ctx, path, trustedFileNoun); err != nil {
 		return result, err
 	}
-	err := openOnPlatform(path, trust, trustedFileNoun, func(read readFunc, name string, _ time.Time) error {
+	err := openOnPlatform(ctx, path, trust, trustedFileNoun, secret, func(read readFunc, name string, _ time.Time) error {
 		return readBounded(read, name, maxBytes, func(contents []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err

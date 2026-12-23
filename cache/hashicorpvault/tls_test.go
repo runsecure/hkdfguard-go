@@ -1,0 +1,181 @@
+package hashicorpvault
+
+import (
+	"encoding/pem"
+	"errors"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/hashicorp/vault/api"
+
+	"github.com/runsecure/hkdfguard-go/securefile"
+)
+
+// tlsVault is vault served over TLS, and the PEM of the certificate that verifies it.
+func tlsVault(t *testing.T, vault *fakeVault) (address string, caPEM []byte) {
+	t.Helper()
+	server := httptest.NewTLSServer(http.HandlerFunc(vault.serve))
+	t.Cleanup(server.Close)
+	return server.URL, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+}
+
+// unsetVaultTLSEnvironment keeps a VAULT_* TLS variable the developer set from reaching the test.
+func unsetVaultTLSEnvironment(t *testing.T) {
+	for _, name := range []string{"VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_SKIP_VERIFY"} {
+		t.Setenv(name, "")
+	}
+}
+
+// A client whose TLS settings ConfigureTLS loaded reaches Vault, verifying its certificate.
+func TestConfigureTLS_GivesTheClientItsCA_AndNewAcceptsIt(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	vault := newFakeVault(t)
+	vault.setKV2(t, "secret", "myapp/db", map[string]any{"password": "s3cret"})
+	address, caPEM := tlsVault(t, vault)
+
+	client := newClient(t, address, func(config *api.Config) {
+		if err := ConfigureTLS(t.Context(), config, TLSOptions{CACertPEM: caPEM}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	c, err := New(client, newTestRing(t), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value := decryptString(t, c, "myapp/db#password"); value != "s3cret" {
+		t.Fatalf("read %q", value)
+	}
+}
+
+// TLS settings another call loaded - api.Config.ConfigureTLS, as api.DefaultConfig calls it for
+// VAULT_CACERT - are refused: no one checked who could write the files they came from.
+func TestNew_RefusesAClient_WhoseTLSSettingsConfigureTLSDidntLoad(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	vault := newFakeVault(t)
+	address, caPEM := tlsVault(t, vault)
+
+	for name, configure := range map[string]func(*api.Config){
+		"the SDK's ConfigureTLS": func(config *api.Config) {
+			if err := config.ConfigureTLS(&api.TLSConfig{CACertBytes: caPEM}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"the SDK's ConfigureTLS after ours": func(config *api.Config) {
+			if err := ConfigureTLS(t.Context(), config, TLSOptions{CACertPEM: caPEM}); err != nil {
+				t.Fatal(err)
+			}
+			if err := config.ConfigureTLS(&api.TLSConfig{CACertBytes: caPEM}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		client := newClient(t, address, configure)
+		_, err := New(client, newTestRing(t), Options{})
+		if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "hashicorpvault.ConfigureTLS") {
+			t.Errorf("%s: %v; want ErrInvalidArgument naming ConfigureTLS", name, err)
+		}
+	}
+}
+
+// Every file is read through securefile: a CA file this account wrote is refused under the default
+// trust, which names administrators alone - whether given in the options or by VAULT_CACERT.
+func TestConfigureTLS_RefusesAFileInAnUntrustedLocation(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		t.Skip("Administrators-only trust accepts root's files.")
+	}
+	vault := newFakeVault(t)
+	_, caPEM := tlsVault(t, vault)
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(path, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(name string, options TLSOptions) {
+		t.Helper()
+		config := api.DefaultConfig()
+		before := config.HttpClient.Transport.(*http.Transport).TLSClientConfig
+		err := ConfigureTLS(t.Context(), config, options)
+		if errors.Is(err, securefile.ErrUnsupportedPlatform) {
+			t.Skip("securefile reads no files on this platform.")
+		}
+		var keyFileErr *securefile.KeyFileError
+		if !errors.As(err, &keyFileErr) || !errors.Is(err, securefile.ErrUntrusted) || !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("%s: %v; want securefile.ErrUntrusted", name, err)
+		}
+		if config.HttpClient.Transport.(*http.Transport).TLSClientConfig != before {
+			t.Errorf("%s: the transport was changed", name)
+		}
+	}
+	check("in the options", TLSOptions{CACert: path})
+	t.Setenv("VAULT_CACERT", path)
+	check("in VAULT_CACERT", TLSOptions{})
+}
+
+func TestConfigureTLS_RefusesWhatCantMakeTLSSettings(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	if err := ConfigureTLS(t.Context(), nil, TLSOptions{}); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("no config: %v", err)
+	}
+	if err := ConfigureTLS(t.Context(), api.DefaultConfig(), TLSOptions{CACertPEM: []byte("junk")}); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("junk PEM: %v", err)
+	}
+	if err := ConfigureTLS(t.Context(), api.DefaultConfig(), TLSOptions{ClientCert: "/c.pem"}); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("a certificate without its key: %v", err)
+	}
+	config := api.DefaultConfig()
+	config.HttpClient = &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("unused") })}
+	if err := ConfigureTLS(t.Context(), config, TLSOptions{}); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("another transport: %v", err)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A plain-http loopback address with VAULT_PROXY_ADDR (or VAULT_HTTP_PROXY) set is refused: the
+// client would send every request, X-Vault-Token included, to the proxy in the clear, and take its
+// answer as the secret (review finding M1). The proxy is never contacted.
+func TestNew_RefusesAPlainHTTPClient_ThatWouldSendTheTokenThroughAProxy(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	vault := newFakeVault(t)
+	var proxied atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		http.Error(w, "proxy", http.StatusBadGateway)
+	}))
+	t.Cleanup(proxy.Close)
+
+	for _, variable := range []string{"VAULT_PROXY_ADDR", "VAULT_HTTP_PROXY"} {
+		t.Run(variable, func(t *testing.T) {
+			t.Setenv("VAULT_PROXY_ADDR", "")
+			t.Setenv("VAULT_HTTP_PROXY", "")
+			t.Setenv(variable, proxy.URL)
+			client := newClient(t, vault.server.URL)
+
+			_, err := New(client, newTestRing(t), Options{})
+			if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "proxy") {
+				t.Fatalf("got %v; want ErrInvalidArgument naming the proxy", err)
+			}
+		})
+	}
+	if n := proxied.Load(); n != 0 {
+		t.Errorf("the proxy received %d requests", n)
+	}
+
+	// Without the variable, the same loopback address is accepted.
+	t.Setenv("VAULT_PROXY_ADDR", "")
+	t.Setenv("VAULT_HTTP_PROXY", "")
+	client := newClient(t, vault.server.URL)
+	if _, err := New(client, newTestRing(t), Options{}); err != nil {
+		t.Fatalf("no proxy: %v", err)
+	}
+}

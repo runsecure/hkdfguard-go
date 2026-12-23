@@ -2,9 +2,12 @@
 
 package securefile
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // openOnPlatform is never reached here: platformSupport refuses this platform first.
-func openOnPlatform(string, KeyFileTrust, string, func(readFunc, string, time.Time) error) error {
+func openOnPlatform(context.Context, string, KeyFileTrust, string, bool, func(readFunc, string, time.Time) error) error {
 	return unsupported("Trusted files are read on Windows, Linux and macOS only.")
 }

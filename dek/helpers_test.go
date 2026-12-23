@@ -5,24 +5,32 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"log/slog"
-	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/runsecure/hkdfguard-go"
 )
 
-// testProvider is a real AES-256-GCM hkdfguard.CryptoProvider without any refresh machinery, so
-// these tests exercise this package against working crypto without depending on a cipher module.
+// testProvider is a real AES-256-GCM hkdfguard.CryptoProvider in the value form, so these tests
+// exercise this package against working crypto without depending on a cipher module. Its
+// algorithm is only a label: it lets the tests see which algorithm each key was given.
 type testProvider struct {
+	algorithm  hkdfguard.AeadAlgorithm
 	aead       cipher.AEAD
-	overhead   int // extra bytes EncryptedAllocationLength over-allocates
+	extra      int // working room ValueBufferLength asks for past the value, as the native NUL
+	limitErr   atomic.Pointer[error]
 	closeCount int
 	closeErr   error
 	mu         sync.Mutex
+
+	// What it was made for, when a factory made it.
+	service, path string
+	native        bool
 }
 
 func newTestProvider(t *testing.T) *testProvider {
@@ -34,32 +42,46 @@ func newTestProvider(t *testing.T) *testProvider {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &testProvider{aead: aead}
+	return &testProvider{algorithm: hkdfguard.AES256GCM, aead: aead}
 }
 
-func (p *testProvider) Encrypt(_ context.Context, plaintext, aad, result []byte) (int, error) {
+func (p *testProvider) Algorithm() hkdfguard.AeadAlgorithm { return p.algorithm }
+
+func (p *testProvider) Encrypt(_ context.Context, plaintext, aad, value []byte) (int, error) {
 	defer hkdfguard.Wipe(plaintext)
 	if p.isClosed() {
 		return 0, hkdfguard.ErrClosed
 	}
-	return len(p.aead.Seal(result[:0], nil, plaintext, aad)), nil
+	if err := p.limitErr.Load(); err != nil {
+		return 0, *err
+	}
+	sealed := p.aead.Seal(nil, nil, plaintext, aad)
+	return hkdfguard.EncodeValue(sealed, value), nil
 }
 
-func (p *testProvider) Decrypt(_ context.Context, ciphertext, aad, result []byte) (int, error) {
+func (p *testProvider) Decrypt(_ context.Context, value, aad, result []byte) (int, error) {
 	if p.isClosed() {
 		return 0, hkdfguard.ErrClosed
 	}
-	out, err := p.aead.Open(result[:0], nil, ciphertext, aad)
+	sealed, err := base64.StdEncoding.Strict().DecodeString(string(value))
+	if err != nil {
+		return 0, errors.New("malformed")
+	}
+	out, err := p.aead.Open(result[:0], nil, sealed, aad)
 	if err != nil {
 		return 0, hkdfguard.ErrAuthenticationFailed
 	}
 	return len(out), nil
 }
 
-func (p *testProvider) EncryptedAllocationLength(n int) int {
-	return n + p.aead.Overhead() + p.overhead
+func (p *testProvider) ValueBufferLength(n int) int  { return hkdfguard.AeadValueLength(n) + p.extra }
+func (p *testProvider) MaxPlaintextLength(m int) int { return hkdfguard.MaxPlaintextLength(m) }
+
+// refuseToEncrypt makes every later Encrypt fail with hkdfguard.ErrEncryptionLimitReached.
+func (p *testProvider) refuseToEncrypt() {
+	err := fmt.Errorf("%w: test limit", hkdfguard.ErrEncryptionLimitReached)
+	p.limitErr.Store(&err)
 }
-func (p *testProvider) DecryptedAllocationLength(n int) int { return max(0, n-p.aead.Overhead()) }
 
 func (p *testProvider) Close() error {
 	p.mu.Lock()
@@ -86,21 +108,20 @@ func newTestKey(t *testing.T) (*Key, *testProvider) {
 	return NewKey(provider), provider
 }
 
-// recordingFactory creates testProviders, recording what it was asked for.
+// recordingFactory creates testProviders, recording what it was asked for. It never looks at a
+// key file: only the native library may.
 type recordingFactory struct {
 	t *testing.T
 
 	mu         sync.Mutex
 	created    []*testProvider
-	wrapped    [][]byte
-	expiries   []time.Duration
-	policies   []hkdfguard.RefreshFailurePolicy
 	ephemerals int
+	natives    int
 	failNext   error
-	onCreate   func() // called inside CreateEphemeral, before it returns
+	onCreate   func() // called inside an ephemeral creation, before it returns
 }
 
-func (f *recordingFactory) record(expiry time.Duration, policy hkdfguard.RefreshFailurePolicy) (hkdfguard.CryptoProvider, error) {
+func (f *recordingFactory) record(algorithm hkdfguard.AeadAlgorithm, service, path string, native bool) (hkdfguard.CryptoProvider, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.failNext; err != nil {
@@ -108,26 +129,33 @@ func (f *recordingFactory) record(expiry time.Duration, policy hkdfguard.Refresh
 		return nil, err
 	}
 	provider := newTestProvider(f.t)
+	provider.algorithm, provider.service, provider.path, provider.native = algorithm, service, path, native
 	f.created = append(f.created, provider)
-	f.expiries = append(f.expiries, expiry)
-	f.policies = append(f.policies, policy)
 	return provider, nil
 }
 
-func (f *recordingFactory) Create(ctx context.Context, _ hkdfguard.KeyWrapper, wrapped []byte, expiry time.Duration, policy hkdfguard.RefreshFailurePolicy) (hkdfguard.CryptoProvider, error) {
+func (f *recordingFactory) OpenKeyFile(ctx context.Context, service, path string, algorithm hkdfguard.AeadAlgorithm) (hkdfguard.CryptoProvider, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return f.record(algorithm, service, path, false)
+}
+
+func (f *recordingFactory) CreateNativeEphemeral(ctx context.Context, service string, algorithm hkdfguard.AeadAlgorithm) (hkdfguard.CryptoProvider, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
-	f.wrapped = append(f.wrapped, wrapped)
+	f.natives++
+	onCreate := f.onCreate
 	f.mu.Unlock()
-	return f.record(expiry, policy)
+	if onCreate != nil {
+		onCreate()
+	}
+	return f.record(algorithm, service, "", true)
 }
 
-func (f *recordingFactory) CreateEphemeral(ctx context.Context, _ hkdfguard.KeyWrapper, expiry time.Duration, policy hkdfguard.RefreshFailurePolicy) (hkdfguard.CryptoProvider, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func (f *recordingFactory) CreateEphemeral(algorithm hkdfguard.AeadAlgorithm) (hkdfguard.CryptoProvider, error) {
 	f.mu.Lock()
 	f.ephemerals++
 	onCreate := f.onCreate
@@ -135,7 +163,7 @@ func (f *recordingFactory) CreateEphemeral(ctx context.Context, _ hkdfguard.KeyW
 	if onCreate != nil {
 		onCreate()
 	}
-	return f.record(expiry, policy)
+	return f.record(algorithm, "", "", false)
 }
 
 func (f *recordingFactory) providers() []*testProvider {
@@ -148,25 +176,6 @@ func (f *recordingFactory) fail(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failNext = err
-}
-
-// nopKeyWrapper satisfies Config.KeyWrapper; the recording factory never calls it.
-type nopKeyWrapper struct{}
-
-func (nopKeyWrapper) Wrap(context.Context, []byte, []byte) (int, error) {
-	return 0, errors.New("unused")
-}
-func (nopKeyWrapper) Unwrap(context.Context, []byte, []byte) (int, error) {
-	return 0, errors.New("unused")
-}
-func (nopKeyWrapper) GenerateAndWrap(context.Context, []byte) (int, error) {
-	return 0, errors.New("unused")
-}
-
-// ReadKeyFile reads the file as it is: test key files are written by the test itself, and a real
-// key wrapper's trust checks are its own tests' concern.
-func (nopKeyWrapper) ReadKeyFile(_ context.Context, path string) ([]byte, error) {
-	return os.ReadFile(path)
 }
 
 // capturingHandler records slog records.
@@ -223,4 +232,26 @@ func unprotect(p hkdfguard.DataProtector, formatted string) (string, error) {
 	result := make([]byte, n)
 	n, err = p.Decrypt(context.Background(), formatted, result)
 	return string(result[:n]), err
+}
+
+func baseConfig(f *recordingFactory) Config {
+	return Config{CryptoProviderFactory: f, ServiceName: "com.example.orders"}
+}
+
+func mustBuild(t *testing.T, config Config) *KeyRing {
+	t.Helper()
+	ring, err := Build(context.Background(), config)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	t.Cleanup(func() { _ = ring.Close() })
+	return ring
+}
+
+func ephemeral(versions ...int) []EphemeralKey {
+	keys := make([]EphemeralKey, len(versions))
+	for i, v := range versions {
+		keys[i] = EphemeralKey{Version: v}
+	}
+	return keys
 }

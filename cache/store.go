@@ -21,11 +21,12 @@
 // Every value is encrypted under its KeyRing's current key when stored, and its entry records that
 // key's version, so a cache follows key rotation while earlier values stay readable. A ring that
 // rotates ephemeral keys also retires them (dek.Config.EphemeralKeyRetention), and a value under a
-// retired key can't be read again, so a cache keeps its values off retiring keys: reading a value
-// that is under an earlier key re-encrypts it under the current one, and a value whose key is
-// already gone is fetched again from the cache's Source or secret store. Only a Cache with no
-// Source can lose one - a value added by the application and then not read from one rotation
-// until its key is retired fails with hkdfguard.ErrKeyNotFound until it is added again. Every value
+// retired key can't be read again, so a cache keeps its values off retiring keys: a Cache
+// re-encrypts every value under the new key each time its ring rotates (hkdfguard.RotationNotifier),
+// while the old key still decrypts; reading a value that is under an earlier key re-encrypts it under
+// the current one; and a value whose key is already gone is fetched again from the cache's Source or
+// secret store. A Cache value whose re-encryption failed and that is not read before its key retires
+// fails with hkdfguard.ErrKeyNotFound until it is added again. Every value
 // is bound to its name (see hkdfguard.CacheAAD): a ciphertext that ends up under another name fails
 // authentication rather than decrypting as that name's value. Names match ignoring ASCII case
 // only. Nothing here holds plaintext beyond a single call; only ciphertext is retained.
@@ -88,6 +89,13 @@ type store struct {
 	// names, when set, is every name a failure looking up an entry name could quote (see namesIn).
 	names func(name string) []string
 
+	// added holds the match keys of the names the application stored a value under itself (Add,
+	// AddOrUpdate): such an entry is never dropped to be fetched from the Source - which may hold
+	// another value, or none - even once its key is retired; reading it then fails with
+	// hkdfguard.ErrKeyNotFound, as it would in a cache without a Source. Nothing removes an entry
+	// but that drop, so a name stays here once added.
+	added sync.Map
+
 	// Entries keyed by matchKey(name), each a *hkdfguard.KeyTrackingValue that was encrypted for
 	// that same name. Keying by the ASCII-upper-cased name is exactly the rule CacheAAD applies,
 	// so every spelling that reaches an entry also authenticates against it.
@@ -141,7 +149,7 @@ func (s *store) lookup(ctx context.Context, name string) (entry *hkdfguard.KeyTr
 	key := matchKey(name)
 	if e, ok := s.entries.Load(key); ok {
 		entry := e.(*hkdfguard.KeyTrackingValue)
-		if !s.canRefetch() || !s.retired(ctx, entry) {
+		if !s.canRefetch() || s.isAdded(key) || !s.retired(ctx, entry) {
 			return entry, true, nil
 		}
 		// Its key was retired, so it can never be read again: fetch the value afresh. Only this
@@ -157,6 +165,12 @@ func (s *store) lookup(ctx context.Context, name string) (entry *hkdfguard.KeyTr
 		return nil, false, nil
 	}
 	return e.(*hkdfguard.KeyTrackingValue), true, nil
+}
+
+// isAdded reports whether the application stored the value under key itself (see added).
+func (s *store) isAdded(key string) bool {
+	_, ok := s.added.Load(key)
+	return ok
 }
 
 // canRefetch reports whether a miss is answered from somewhere - populate or a Source - so an entry
@@ -176,7 +190,8 @@ func (s *store) retired(ctx context.Context, entry *hkdfguard.KeyTrackingValue) 
 func (s *store) keep(ctx context.Context, key string, fresh *hkdfguard.KeyTrackingValue) {
 	for {
 		existing, loaded := s.entries.LoadOrStore(key, fresh)
-		if !loaded || !s.retired(ctx, existing.(*hkdfguard.KeyTrackingValue)) || s.entries.CompareAndSwap(key, existing, fresh) {
+		// An entry the application stored is never replaced by a fetched one, retired or not.
+		if !loaded || s.isAdded(key) || !s.retired(ctx, existing.(*hkdfguard.KeyTrackingValue)) || s.entries.CompareAndSwap(key, existing, fresh) {
 			return
 		}
 	}
@@ -197,6 +212,45 @@ func (s *store) moveToCurrentKey(ctx context.Context, name string, entry *hkdfgu
 	}
 	// Only in entry's place: a value stored meanwhile (AddOrUpdate, another read) stays.
 	s.entries.CompareAndSwap(matchKey(name), entry, fresh)
+}
+
+type reEncryptFailure struct {
+	name string // the entry's match key
+	err  error
+}
+
+// reEncryptUnderCurrentKey re-encrypts, under the ring's current key, every entry whose version is
+// older than the current one but still registered, so it outlives that version's retirement. Each
+// entry is replaced only if it is still the one read, so a value stored meanwhile is kept. An entry
+// that fails is left as it was and its failure returned; the rest are still re-encrypted. Each
+// plaintext is zeroed once re-encrypted.
+func (s *store) reEncryptUnderCurrentKey(ctx context.Context) []reEncryptFailure {
+	current, err := s.ring.CurrentVersion()
+	if err != nil {
+		return nil
+	}
+	var failures []reEncryptFailure
+	s.entries.Range(func(k, e any) bool {
+		key, entry := k.(string), e.(*hkdfguard.KeyTrackingValue)
+		if entry.KeyVersion == current || s.retired(ctx, entry) {
+			return true
+		}
+		// The match key authenticates exactly as the name it was stored under (see entries).
+		plaintext := make([]byte, hkdfguard.MaxPlaintextLength(len(entry.Value)))
+		n, err := s.decryptStored(ctx, key, entry, plaintext)
+		var fresh *hkdfguard.KeyTrackingValue
+		if err == nil {
+			fresh, err = s.encrypt(ctx, key, plaintext[:n]) // zeroes plaintext[:n]
+		}
+		hkdfguard.Wipe(plaintext)
+		if err != nil {
+			failures = append(failures, reEncryptFailure{name: key, err: err})
+			return true
+		}
+		s.entries.CompareAndSwap(key, e, fresh)
+		return true
+	})
+	return failures
 }
 
 // populateMiss fills the entry for name - stored under key - from populate or the Source, and
@@ -257,12 +311,23 @@ func (s *store) storeFromSource(ctx context.Context, key, name string) (populate
 	return true, nil
 }
 
+// panicked is the error for a recovered panic in what. The panic's value is quoted only while
+// sensitive logging is on (diagnostics.Cache): a source or store can panic with anything, a secret
+// or a value holding one included, and the error is logged and recorded on spans. Otherwise only its
+// type is named.
+func panicked(what string, r any) error {
+	if diagnostics.Cache.SensitiveLoggingEnabled() {
+		return fmt.Errorf("cache: %s panicked: %v", what, r)
+	}
+	return fmt.Errorf("cache: %s panicked with a %T (its value is quoted only with sensitive logging on)", what, r)
+}
+
 // callSource calls the Source's Fetch, turning a panic into an error so the lookups sharing the
 // fetch are released with it rather than told the name is missing.
 func (s *store) callSource(ctx context.Context, name string) (plaintext []byte, found bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			plaintext, found, err = nil, false, fmt.Errorf("cache: the source's Fetch panicked: %v", r)
+			plaintext, found, err = nil, false, panicked("the source's Fetch", r)
 		}
 	}()
 	return s.source.Fetch(ctx, name)
@@ -337,12 +402,12 @@ func (s *store) decryptStored(ctx context.Context, name string, entry *hkdfguard
 	return key.Decrypt(ctx, entry.Value, aad, result)
 }
 
-// maxDecryptedLength returns the stored ciphertext's length - an upper bound on the plaintext - and
-// false when no value is stored under name.
+// maxDecryptedLength returns an upper bound on the plaintext of the value stored under name, from
+// its value's length, and false when no value is stored under it.
 func (s *store) maxDecryptedLength(ctx context.Context, name string) (int, bool, error) {
 	entry, found, err := s.lookup(ctx, name)
 	if err != nil || !found {
 		return 0, false, err
 	}
-	return len(entry.Value), true, nil
+	return hkdfguard.MaxPlaintextLength(len(entry.Value)), true, nil
 }

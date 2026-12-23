@@ -1,0 +1,623 @@
+<#
+.SYNOPSIS
+    Provisions the KEK the native integration tests use on Windows.
+
+.DESCRIPTION
+    Runs the installed HkdfGuard tool's "provision" command for the test service name, which creates
+    a machine-wide KEK for it in the Platform Crypto Provider (TPM), or re-verifies it if it already
+    exists. Safe to run repeatedly. It never wraps a DEK and never touches a key file.
+
+    It also makes the folder the tests write key files in. The library reads a key file only
+    beneath a key file root (HKLM\Software\Policies\HkdfGuard\KeyRootPaths; by default
+    %SystemDrive%\HkdfGuardKeys), and only an administrator can make a folder there. So the script
+    creates <first root>\<test account>-tests - and the default root itself, writable by SYSTEM and
+    Administrators only, if it does not exist - with an ACL granting SYSTEM, Administrators and the
+    test account full control and nobody else anything. Each is created with that security
+    descriptor in place, never left for a moment with inherited permissions. It never changes
+    KeyRootPaths, the SecurityModel, or an existing root's ACL: it refuses a root it can't trust -
+    one owned by anyone but SYSTEM, Administrators or TrustedInstaller, one anybody else may write
+    (beyond the create-only access the admin guide gives HkdfGuardDeployers),
+    or one reached through a junction or symbolic link - since any user can make a folder at the
+    root of the system drive before an administrator does.
+
+    The test account has full control of its folder, so everything in it is that account's to
+    change. Run elevated, the script never follows a link there: it refuses the folder itself if it
+    is a junction or symbolic link, sets its ACL with icacls /L, and removes it (-Remove) entry by
+    entry through handles: each entry is opened without following a link, checked to resolve to
+    exactly where it should be, and deleted through that handle, a link as a link rather than what
+    it points to - so swapping a folder for a junction mid-removal stops it instead of redirecting it.
+
+    The library trusts the test account's own folders and key files only under the developer
+    security model (SecurityModel = 1), or, under the production model (the default), when the
+    account is a direct member of HkdfGuardDeployers. Under the production model the script offers
+    to add it there, after asking.
+
+    Must run from an elevated PowerShell: creating a machine-wide KEK requires administrator rights.
+
+    Before running the tool, the script checks that it is the signed HkdfGuard tool from the fixed
+    install location - the same publisher, pinned root and Artifact Signing profile the library's
+    own loader requires - so an elevated session never runs an impostor.
+
+    Once provisioned, the native tests in the native and integration modules run automatically on
+    this machine instead of being reported as skipped:
+
+        go test ./...   (in native\ and integration\)
+
+.PARAMETER ServiceName
+    The service whose KEK to provision. Defaults to the name the tests use.
+
+.PARAMETER Remove
+    Retires (deletes) the test KEK instead of provisioning it, and the legacy test KEK
+    com.hkdfguard.native.windows.test too if this machine still has it, removes the test
+    account's key file folder, and takes the test account out of HkdfGuardDeployers if it is a
+    direct member (asking first). It leaves the key file root and HkdfGuardUsers alone. Each KEK is deleted only
+    after "hkdfguard status" reports its fingerprint, which "hkdfguard retire" must match; a key
+    status reports as corrupt is retired with --corrupt. Asks before deleting each one (pass
+    -Confirm:$false to skip the prompt, or -WhatIf to see what would be deleted).
+
+.PARAMETER TestAccount
+    The account that runs the tests, which gets the key file folder. Defaults to the account running
+    this script: from an elevated prompt that is still your own account.
+
+.PARAMETER KeepLegacyKey
+    Leaves the legacy test KEK com.hkdfguard.native.windows.test in place. By default a provisioning
+    run retires it, after asking: every HkdfGuard port now shares com.hkdfguard.integration.test.221,
+    so the old one is no longer used.
+
+.EXAMPLE
+    # From an elevated PowerShell at the repository root:
+    ./scripts/provision-windows-test-key.ps1
+.EXAMPLE
+    # Remove this machine's test KEKs - the current one and, if present, the legacy one:
+    ./provision-windows-test-key.ps1 -Remove
+
+.EXAMPLE
+    # Provision without retiring the legacy test KEK:
+    ./provision-windows-test-key.ps1 -KeepLegacyKey
+#>
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+param(
+    [ValidatePattern('^(?!\.)(?!.*\.\.)[A-Za-z0-9.]{1,128}$')]
+    [string] $ServiceName = 'com.hkdfguard.integration.test.221',
+
+    [switch] $Remove,
+
+    [ValidateNotNullOrEmpty()]
+    [string] $TestAccount = [Security.Principal.WindowsIdentity]::GetCurrent().Name,
+
+    [switch] $KeepLegacyKey
+)
+
+# The per-platform test KEK every port used before they shared com.hkdfguard.integration.test.221.
+$LegacyServiceName = 'com.hkdfguard.native.windows.test'
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# The same publisher, root and Artifact Signing profile WindowsNativeLibraryLoader requires of
+# HkdfGuard.dll (ExpectedPublisher, ExpectedRootSha256, ExpectedProfileEku). Only the root is
+# pinned: Artifact Signing reissues the leaf every few days and rotates its intermediates.
+$ExpectedPublisher = 'CN=Torin Blair, O=Torin Blair, L=Littleton, S=co, C=US'
+$ExpectedRootSha256 = '5367F20C7ADE0E2BCA790915056D086B720C33C1FA2A2661ACF787E3292E1270'
+$ExpectedProfileEku = '1.3.6.1.4.1.311.97.492781510.305179978.413069662.611988563'
+$CodeSigningEku = '1.3.6.1.5.5.7.3.3'
+
+if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
+    throw 'This script provisions a Windows KEK and must run on Windows.'
+}
+
+$principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Creating a machine-wide KEK requires an elevated process. Re-run this script from an elevated PowerShell ("Run as administrator").'
+}
+
+# The known-folder location, not the ProgramFiles environment variable, which any process can change.
+$programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+$tool = Join-Path $programFiles 'HkdfGuard\v1\hkdfguard.exe'
+if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
+    throw "The HkdfGuard provisioning tool is not installed at '$tool'. Install the HkdfGuard native package first."
+}
+
+$signature = Get-AuthenticodeSignature -LiteralPath $tool
+if ($signature.Status -ne 'Valid') {
+    throw "'$tool' does not carry a valid Authenticode signature (status: $($signature.Status)). Refusing to run it elevated."
+}
+if ($signature.SignerCertificate.Subject -ne $ExpectedPublisher) {
+    throw "'$tool' is signed by '$($signature.SignerCertificate.Subject)', not the HkdfGuard publisher. Refusing to run it elevated."
+}
+
+# Get-AuthenticodeSignature has checked the chain is trusted, but any trusted root could issue that
+# subject. Rebuild the chain offline from the certificates embedded in the signature to see which
+# root it ends at. Expiry is ignored: the leaf lives only days, and the signature's timestamp,
+# already verified above, is what keeps it valid.
+$embedded = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+$embedded.Import($tool)
+$chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+try {
+    $policy = $chain.ChainPolicy
+    $policy.RevocationMode = 'NoCheck'
+    $policy.VerificationFlags = 'IgnoreNotTimeValid'
+    $policy.ExtraStore.AddRange($embedded)
+    if ($policy.PSObject.Properties['DisableCertificateDownloads']) {
+        $policy.DisableCertificateDownloads = $true # not in Windows PowerShell's .NET Framework
+    }
+    if (-not $chain.Build($signature.SignerCertificate)) {
+        throw "'$tool' has no complete, trusted certificate chain ($(($chain.ChainStatus | ForEach-Object Status) -join ', ')). Refusing to run it elevated."
+    }
+    $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+    $rootSha256 = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($root.RawData)) -replace '-', ''
+}
+finally {
+    $chain.Dispose()
+}
+if ($rootSha256 -ne $ExpectedRootSha256) {
+    throw "'$tool' chains to '$($root.Subject)' (SHA-256 $rootSha256), not the Artifact Signing root HkdfGuard is signed under. Refusing to run it elevated."
+}
+
+$ekus = @($signature.SignerCertificate.EnhancedKeyUsageList | ForEach-Object ObjectId)
+if ($ekus -cnotcontains $CodeSigningEku -or $ekus -cnotcontains $ExpectedProfileEku) {
+    throw "'$tool' is not signed for code signing under HkdfGuard's Artifact Signing profile (EKUs: $($ekus -join ', ')). Refusing to run it elevated."
+}
+
+# What "hkdfguard status" reports for a service: State is present, absent, corrupt or unusable,
+# and Fingerprint the 64 hex characters retire needs (when the KEK has one). Read-only.
+function Get-KekStatus([string] $Service) {
+    $output = @(& $tool status --service-name $Service 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) {
+        throw "hkdfguard status could not tell whether '$Service' has a KEK (exit code $LASTEXITCODE):`n$($output -join "`n")"
+    }
+    $state = ($output | Where-Object { $_ -match '^kek:\s*(\S+)' } | Select-Object -First 1) -replace '^kek:\s*', ''
+    $fingerprint = ($output | Where-Object { $_ -match '^fingerprint:\s*[0-9a-fA-F]{64}\s*$' } | Select-Object -First 1) -replace '^fingerprint:\s*', ''
+    if (-not $state) {
+        throw "Could not read the KEK state for '$Service' from hkdfguard status:`n$($output -join "`n")"
+    }
+    [pscustomobject]@{ State = $state.Trim(); Fingerprint = "$fingerprint".Trim(); Output = $output }
+}
+
+# Retires a service's KEK after checking which key it is, asking first (ShouldProcess). Returns
+# whether a KEK was deleted.
+function Remove-TestKek([string] $Service) {
+    $status = Get-KekStatus $Service
+    switch ($status.State) {
+        'absent' {
+            Write-Host "Service '$Service' has no KEK; nothing to remove."
+            return $false
+        }
+        'corrupt' {
+            $arguments = @('retire', '--service-name', $Service, '--corrupt')
+            $what = "the corrupt key under '$Service'"
+        }
+        default {
+            if ($status.Fingerprint -notmatch '^[0-9a-fA-F]{64}$') {
+                throw "hkdfguard status reported '$Service' as $($status.State) without a fingerprint; retire it by hand:`n$($status.Output -join "`n")"
+            }
+            $arguments = @('retire', '--service-name', $Service, '--fingerprint', $status.Fingerprint)
+            $what = "the KEK for '$Service' (fingerprint $($status.Fingerprint))"
+        }
+    }
+
+    if (-not $PSCmdlet.ShouldProcess($what, 'Retire (permanently delete)')) {
+        return $false
+    }
+    & $tool @arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "hkdfguard retire failed for '$Service' with exit code $LASTEXITCODE. If both key stores hold a key for it, run hkdfguard status and retire it by hand with --provider tpm or --provider software."
+    }
+    Write-Host "Retired $what."
+    return $true
+}
+
+$PolicyKey = 'HKLM:\Software\Policies\HkdfGuard'
+$DeployersGroup = 'HkdfGuardDeployers'
+$UsersGroup = 'HkdfGuardUsers'
+
+# The key file roots the library reads, by the rule TestDirectories.WindowsKeyFileRoots applies:
+# KeyRootPaths, each entry trimmed, '/' read as '\' and trailing separators dropped; or, when the
+# value is absent, %SystemDrive%\HkdfGuardKeys, the drive taken from the Windows folder.
+function Get-KeyFileRoots {
+    $key = Get-Item -LiteralPath $PolicyKey -ErrorAction SilentlyContinue
+    if ($null -eq $key -or $key.GetValueNames() -notcontains 'KeyRootPaths') {
+        $windows = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
+        return $windows.Substring(0, 3).ToUpperInvariant() + 'HkdfGuardKeys'
+    }
+    if ($key.GetValueKind('KeyRootPaths') -ne [Microsoft.Win32.RegistryValueKind]::MultiString) {
+        throw "$PolicyKey\KeyRootPaths is not a REG_MULTI_SZ, so the library refuses every key file. Fix it first."
+    }
+    $roots = @($key.GetValue('KeyRootPaths', $null, 'DoNotExpandEnvironmentNames') |
+        ForEach-Object { $_.Trim().Replace('/', '\').TrimEnd('\') } | Where-Object { $_ })
+    if ($roots.Count -eq 0) {
+        throw "$PolicyKey\KeyRootPaths lists no folder, so the library refuses every key file. Fix it first."
+    }
+    return $roots
+}
+
+# SYSTEM, Administrators and TrustedInstaller: the principals the library itself always trusts with
+# a key file root, and the only ones the script accepts as a root's owner or writer.
+$TrustedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+
+# Rights that let a principal change a folder or what is in it: add, replace, rename or delete an
+# entry, or change who may. GENERIC_WRITE and GENERIC_ALL, which an inherit-only ACE may hold raw,
+# are counted too.
+$WriteRights = [long][Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x40000000 -bor 0x10000000
+
+# The attributes of the entry at $Path itself - a link, not what it points to - or $null if there is
+# no entry. (Test-Path follows a link, so it calls a junction to nowhere missing.)
+function Get-EntryAttributes([string] $Path) {
+    try { return [IO.File]::GetAttributes($Path) }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $null }
+}
+
+# Refuses $Path if it, or any folder between its drive root and it, is a reparse point (a junction,
+# a symbolic link, a mount point), even one to nowhere: an elevated run must act on the folder
+# named, not on wherever a link points.
+function Assert-NoReparsePoint([string] $Path) {
+    $current = $Path
+    while ($current -and $current -ne [IO.Path]::GetPathRoot($current)) {
+        $attributes = Get-EntryAttributes $current
+        if ($null -ne $attributes) {
+            if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "'$current' is a junction, symbolic link or mount point. Refusing to act through it elevated; remove it, or point $PolicyKey\KeyRootPaths at a real folder."
+            }
+        }
+        $current = [IO.Path]::GetDirectoryName($current)
+    }
+}
+
+# Refuses a key file root the script didn't make unless it can be trusted as one it had: no link on
+# the way to it, owned by SYSTEM, Administrators or TrustedInstaller, and no one else allowed to
+# write it. Anyone may create a folder at the root of the system drive, so finding one there proves
+# nothing.
+function Assert-TrustedKeyRoot([string] $Root) {
+    Assert-NoReparsePoint $Root
+    $acl = Get-Acl -LiteralPath $Root
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($TrustedSids -notcontains $owner) {
+        throw "The key file root '$Root' is owned by $owner, not SYSTEM, Administrators or TrustedInstaller, so whoever made it controls every key file in it. Refusing to use it. Remove it (after checking what is in it) and rerun, or make it as the native library's admin guide describes."
+    }
+    # The admin guide's root lets HkdfGuardDeployers create files and folders in it (WD, AD) but not
+    # delete, rename or re-permission anything; that, and nothing more, is accepted from that group.
+    $deployers = $null
+    try { $deployers = ([Security.Principal.NTAccount]::new($DeployersGroup)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { }
+    $createOnly = [long][Security.AccessControl.FileSystemRights]'ReadAndExecute, WriteData, AppendData, Synchronize'
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $sid = $rule.IdentityReference.Value
+        $rights = [long]$rule.FileSystemRights
+        if ($rule.AccessControlType -ne 'Allow' -or $TrustedSids -contains $sid -or -not ($rights -band $WriteRights)) { continue }
+        if ($sid -eq $deployers -and -not ($rights -band -bnot $createOnly)) { continue }
+        # CREATOR OWNER, inherit-only, gives each new entry's creator rights on that entry; since only
+        # the accounts accepted above can create entries here, that is one of them.
+        if ($sid -eq 'S-1-3-0' -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+        throw "The key file root '$Root' lets $sid write it ($($rule.FileSystemRights)), so that account could replace any key file in it. Refusing to use it. Give write access to SYSTEM and Administrators only (and create-only access to $DeployersGroup, as the admin guide does)."
+    }
+}
+
+# Creates the folder $Path, if it doesn't exist, with its security descriptor in place from the
+# start: owned by Administrators, no inherited permissions, and $Grants (SID = rights, inherited by
+# everything beneath). There is no moment when it has the parent's permissions.
+function New-ProtectedFolder([string] $Path, [hashtable] $Grants) {
+    $security = [Security.AccessControl.DirectorySecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    $security.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    foreach ($sid in $Grants.Keys) {
+        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($sid), [Security.AccessControl.FileSystemRights]$Grants[$sid],
+            [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit', [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow))
+    }
+    if ('System.IO.FileSystemAclExtensions' -as [type]) {
+        # PowerShell 7 (.NET): creates it with the descriptor, or does nothing if it exists.
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $security)
+    }
+    else {
+        # Windows PowerShell (.NET Framework): the same.
+        $null = [IO.Directory]::CreateDirectory($Path, $security)
+    }
+}
+
+# Deletes a folder and everything beneath it without following a link, working through handles
+# rather than paths: the test account has full control of everything in its folder, and could swap
+# a subfolder for a junction - or, through a handle it already holds, turn an empty one into a
+# junction - between any check by path and the act. So each entry is opened without following a
+# link at its end (FILE_FLAG_OPEN_REPARSE_POINT), the handle's final path is checked to be exactly
+# where the entry should be - so no folder above it was redirected - and the entry is deleted
+# through that same handle. A link is deleted as the link, never descended into; an entry that
+# resolves anywhere else stops the removal. (Remove-Item -Recurse in Windows PowerShell follows
+# directory junctions.) Written for C# 5, which Windows PowerShell's Add-Type compiles.
+$treeRemoverSource = @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class HkdfGuardTreeRemover
+{
+    const uint Delete = 0x00010000, ReadAttributes = 0x80, WriteAttributes = 0x100, Synchronize = 0x00100000;
+    const uint ShareAll = 7, OpenExisting = 3;
+    const uint BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
+    const uint AttributeDirectory = 0x10, AttributeReparsePoint = 0x400, AttributeNormal = 0x80;
+    const int FileBasicInfo = 0, FileDispositionInfo = 4, FileAttributeTagInfo = 9, FileDispositionInfoEx = 21;
+    // FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE
+    const uint DispositionFlags = 0x1 | 0x2 | 0x10;
+    const int FileNotFound = 2, PathNotFound = 3;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct AttributeTagInfo { public uint FileAttributes; public uint ReparseTag; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicInfo { public long CreationTime, LastAccessTime, LastWriteTime, ChangeTime; public uint FileAttributes; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out AttributeTagInfo info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, ref uint info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, ref byte info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, ref BasicInfo info, uint size);
+
+    // Deletes the folder path and everything beneath it. path must not itself be a link; every
+    // folder above it must be one the test account can't change (the caller checks).
+    public static void Remove(string path)
+    {
+        using (SafeFileHandle handle = Open(Path.GetFullPath(path), false))
+        {
+            uint attributes = Attributes(handle);
+            if ((attributes & AttributeReparsePoint) != 0 || (attributes & AttributeDirectory) == 0)
+            {
+                throw new IOException("'" + path + "' is not a folder, or is a junction, symbolic link or mount point; refusing to remove it.");
+            }
+            // The folder's own final path is where everything beneath it must resolve.
+            string actual = FinalPath(handle);
+            RemoveChildren(actual);
+            MarkForDeletion(handle, actual);
+        }
+    }
+
+    static void RemoveChildren(string folder)
+    {
+        // Listed by path: if the folder became a link since it was opened, what is listed is
+        // somewhere else, and the first entry opened below fails the final-path check.
+        foreach (string entry in Directory.GetFileSystemEntries(folder))
+        {
+            RemoveEntry(folder + "\\" + Path.GetFileName(entry));
+        }
+    }
+
+    static void RemoveEntry(string expected)
+    {
+        SafeFileHandle opened = Open(expected, true);
+        if (opened == null)
+        {
+            return; // gone since the folder was listed
+        }
+        using (SafeFileHandle handle = opened)
+        {
+            string actual = FinalPath(handle);
+            if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException("'" + expected + "' resolves to '" + actual + "': a folder above it is now a link. Refusing to go on removing through it.");
+            }
+            uint attributes = Attributes(handle);
+            if ((attributes & AttributeReparsePoint) == 0 && (attributes & AttributeDirectory) != 0)
+            {
+                RemoveChildren(expected);
+            }
+            MarkForDeletion(handle, expected);
+        } // deleted as the handle closes
+    }
+
+    // Opens path without following a link at its end; null when missingIsNull and nothing is there.
+    static SafeFileHandle Open(string path, bool missingIsNull)
+    {
+        SafeFileHandle handle = CreateFileW("\\\\?\\" + path, Delete | ReadAttributes | WriteAttributes | Synchronize,
+            ShareAll, IntPtr.Zero, OpenExisting, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (missingIsNull && (error == FileNotFound || error == PathNotFound))
+            {
+                return null;
+            }
+            throw new Win32Exception(error, "Could not open '" + path + "' to remove it");
+        }
+        return handle;
+    }
+
+    static string FinalPath(SafeFileHandle handle)
+    {
+        StringBuilder path = new StringBuilder(512);
+        uint length = GetFinalPathNameByHandleW(handle, path, (uint)path.Capacity, 0);
+        if (length >= path.Capacity)
+        {
+            path = new StringBuilder((int)length + 1);
+            length = GetFinalPathNameByHandleW(handle, path, (uint)path.Capacity, 0);
+        }
+        if (length == 0 || length >= path.Capacity)
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not read where an entry being removed resolves to");
+        }
+        string result = path.ToString();
+        return result.StartsWith("\\\\?\\", StringComparison.Ordinal) ? result.Substring(4) : result;
+    }
+
+    static uint Attributes(SafeFileHandle handle)
+    {
+        AttributeTagInfo info;
+        if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, out info, (uint)Marshal.SizeOf(typeof(AttributeTagInfo))))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not read the attributes of an entry being removed");
+        }
+        return info.FileAttributes;
+    }
+
+    static void MarkForDeletion(SafeFileHandle handle, string path)
+    {
+        // POSIX semantics take the name away at once, even while another handle is open, so the
+        // folder above is empty when its turn comes; read-only entries go too, as with Remove-Item -Force.
+        uint flags = DispositionFlags;
+        if (SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4))
+        {
+            return;
+        }
+        // Before Windows 10 1709, or on a filesystem without them: clear read-only, then delete.
+        BasicInfo basic = new BasicInfo();
+        basic.FileAttributes = AttributeNormal; // zero times are left unchanged
+        byte delete = 1;
+        if (!SetFileInformationByHandle(handle, FileBasicInfo, ref basic, (uint)Marshal.SizeOf(typeof(BasicInfo))) ||
+            !SetFileInformationByHandle(handle, FileDispositionInfo, ref delete, 1))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not delete '" + path + "'");
+        }
+    }
+}
+'@
+
+function Remove-TreeWithoutFollowingLinks([string] $Path) {
+    if (-not ('HkdfGuardTreeRemover' -as [type])) {
+        Add-Type -TypeDefinition $treeRemoverSource -Language CSharp
+    }
+    [HkdfGuardTreeRemover]::Remove($Path)
+}
+
+# Runs icacls, failing on a non-zero exit.
+function Invoke-Icacls {
+    $output = & icacls @args 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls $($args -join ' ') failed with exit code ${LASTEXITCODE}:`n$($output -join "`n")"
+    }
+}
+
+# Whether $Sid is a direct member of the local group $Group (false if the group doesn't exist).
+function Test-DirectMember([string] $Group, [Security.Principal.SecurityIdentifier] $Sid) {
+    try {
+        $members = @(Get-LocalGroupMember -Group $Group -ErrorAction Stop)
+    }
+    catch {
+        return $false
+    }
+    return [bool]($members | Where-Object { $_.SID -eq $Sid })
+}
+
+$testSid = ([Security.Principal.NTAccount] $TestAccount).Translate([Security.Principal.SecurityIdentifier])
+# Environment.UserName, which TestDirectories names the folder after: the name without its domain.
+$testUserName = ($TestAccount -split '\\')[-1]
+# @() keeps a single root a one-element array: PowerShell unrolls what a function returns, and
+# indexing a lone string would give its first character.
+$keyRoots = @(Get-KeyFileRoots)
+# The library accepts only local drive paths; anything else here would make the script create
+# folders relative to the current directory.
+foreach ($keyRoot in $keyRoots) {
+    if ($keyRoot -notmatch '^[A-Za-z]:\\.') {
+        throw "Key file root '$keyRoot' is not a full local path (like C:\HkdfGuardKeys). Fix $PolicyKey\KeyRootPaths first."
+    }
+}
+$testFolder = Join-Path $keyRoots[0] "$testUserName-tests"
+
+if ($Remove) {
+    $null = Remove-TestKek $ServiceName
+    if ($ServiceName -ne $LegacyServiceName) {
+        $null = Remove-TestKek $LegacyServiceName
+    }
+    if ($null -ne (Get-EntryAttributes $testFolder)) {
+        # The folder itself must be the real one under a trusted root; what is in it is the test
+        # account's, and is deleted without following any link.
+        Assert-TrustedKeyRoot $keyRoots[0]
+        Assert-NoReparsePoint $testFolder
+        if ($PSCmdlet.ShouldProcess($testFolder, 'Remove the test key file folder and everything in it')) {
+            Remove-TreeWithoutFollowingLinks $testFolder
+            Write-Host "Removed $testFolder."
+        }
+    }
+    if ((Test-DirectMember $DeployersGroup $testSid) -and
+        $PSCmdlet.ShouldProcess($TestAccount, "Remove from the local group $DeployersGroup (added for the tests under the production security model)")) {
+        Remove-LocalGroupMember -Group $DeployersGroup -Member $testSid.Value
+        Write-Host "Removed $TestAccount from $DeployersGroup."
+    }
+    return
+}
+
+Write-Host "Provisioning the KEK for service '$ServiceName'..."
+& $tool provision --service-name $ServiceName
+if ($LASTEXITCODE -ne 0) {
+    throw "hkdfguard provision failed with exit code $LASTEXITCODE."
+}
+
+# The key file folder. A missing root is made as docs/admin-guide.md of the native library makes
+# one: no inherited permissions (a folder under C:\ would inherit Authenticated Users: Modify),
+# owned by Administrators, writable by SYSTEM and Administrators only, readable by Users. Made or
+# found, it is then checked: if someone else made it first, between the test and the creation,
+# the creation does nothing and the check refuses it.
+$root = $keyRoots[0]
+Assert-NoReparsePoint $root
+if ($null -eq (Get-EntryAttributes $root)) {
+    Write-Host "Creating the key file root $root (SYSTEM and Administrators may write in it)..."
+    New-ProtectedFolder $root @{ 'S-1-5-18' = 'FullControl'; 'S-1-5-32-544' = 'FullControl'; 'S-1-5-32-545' = 'ReadAndExecute' }
+}
+Assert-TrustedKeyRoot $root
+
+# A member of HkdfGuardDeployers - the test account, under the production security model - can
+# create entries in the root, so it could have made its folder a junction to somewhere else before
+# this run. That is refused before anything is done to the folder, and icacls acts on the folder
+# named (/L), never through a link.
+Assert-NoReparsePoint $testFolder
+$testGrants = @{ 'S-1-5-18' = 'FullControl'; 'S-1-5-32-544' = 'FullControl'; $testSid.Value = 'FullControl' }
+if ($null -eq (Get-EntryAttributes $testFolder)) {
+    New-ProtectedFolder $testFolder $testGrants
+}
+# Every run, so a folder from an older run gets the current ACL: SYSTEM, Administrators and the
+# test account, full control, inherited by what the tests create in it; nobody else anything.
+Invoke-Icacls $testFolder /L /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($testSid.Value):(OI)(CI)F"
+Invoke-Icacls $testFolder /L /setowner '*S-1-5-32-544'
+Write-Host "The tests write key files in $testFolder."
+
+# Who the library trusts to own a key file and the folders above it, besides SYSTEM,
+# Administrators and TrustedInstaller: under the developer model the calling account, under the
+# production model only a direct member of a deployer group.
+$securityModel = (Get-ItemProperty -LiteralPath $PolicyKey -Name SecurityModel -ErrorAction SilentlyContinue).SecurityModel
+if ($securityModel -eq 1) {
+    Write-Host 'SecurityModel is 1 (developer): the library trusts the test account''s own key files.'
+}
+elseif (Test-DirectMember $DeployersGroup $testSid) {
+    Write-Host "$TestAccount is a direct member of ${DeployersGroup}: the library trusts its key files under the production security model."
+}
+else {
+    Write-Host ''
+    Write-Host "Under the production security model the library trusts the key files $TestAccount writes only if it is a direct member of $DeployersGroup; otherwise every key file test fails with FILE_UNTRUSTED (-39)."
+    if ($PSCmdlet.ShouldProcess($TestAccount, "Add to the local group $DeployersGroup (it may then wrap under every KEK that grants the group)")) {
+        # The SID as a string: Windows PowerShell 5.1 can't convert a SecurityIdentifier to a
+        # LocalPrincipal, but converts a SID string.
+        Add-LocalGroupMember -Group $DeployersGroup -Member $testSid.Value
+        Write-Host "Added $TestAccount to $DeployersGroup."
+    }
+    else {
+        Write-Warning "Not added. Add it yourself (net localgroup $DeployersGroup `"$TestAccount`" /add), or set $PolicyKey\SecurityModel to 1 on a development machine."
+    }
+}
+
+# Using the KEK from an unelevated test host needs a group the KEK grants.
+if (-not (Test-DirectMember $UsersGroup $testSid) -and -not (Test-DirectMember $DeployersGroup $testSid)) {
+    Write-Warning "$TestAccount is in neither $UsersGroup nor $DeployersGroup, so unelevated tests can't use the KEK: net localgroup $UsersGroup `"$TestAccount`" /add, then sign out and in."
+}
+
+Write-Host ''
+Write-Host "Service '$ServiceName' is provisioned. The native integration tests now run on this machine:"
+Write-Host '    go test ./...   (in native\ and integration\)'
+
+# Every port now shares one test KEK; retire the per-platform one an earlier version of this script
+# provisioned, unless asked to keep it. Nothing is said when it isn't there.
+if (-not $KeepLegacyKey -and $ServiceName -ne $LegacyServiceName -and (Get-KekStatus $LegacyServiceName).State -ne 'absent') {
+    Write-Host ''
+    Write-Host "This machine still has the legacy test KEK '$LegacyServiceName', which no test uses any more."
+    $null = Remove-TestKek $LegacyServiceName
+}

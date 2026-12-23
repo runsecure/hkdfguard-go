@@ -55,8 +55,11 @@ func isASCIILetterOrDigit(c byte) bool {
 // without one is refused too - nothing would show it corrupted; only a response with no payload, or
 // an empty one, may come without.
 func Response(name, responseName string, checksum *int64, payload []byte) string {
-	if secret, ok := SecretOfVersion(responseName); !ok || secret != name {
-		return fmt.Sprintf("Secret Manager answered a request for secret '%s' with '%s'.", name, responseName)
+	// Never quoting the answered resource name: it names a secret this lookup was never about.
+	if secret, ok := SecretOfVersion(responseName); !ok {
+		return fmt.Sprintf("Secret Manager answered a request for secret '%s' with a resource name that isn't a secret version's.", name)
+	} else if secret != name {
+		return fmt.Sprintf("Secret Manager answered a request for secret '%s' with a version of another secret.", name)
 	}
 	if checksum == nil && len(payload) > 0 {
 		return fmt.Sprintf("The payload of secret '%s' came without its CRC32C, so it can't be checked for corruption in transit.", name)

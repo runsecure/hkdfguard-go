@@ -18,7 +18,8 @@ is for any other use of that client:
 | .NET option | Go |
 |---|---|
 | The constructor's `address` | `api.Config.Address` or `VAULT_ADDR`; `AgentAddress` or `VAULT_AGENT_ADDR` for a local Vault Agent |
-| `HttpMessageHandler` (a private CA, a proxy) | `api.Config.ConfigureTLS`, `VAULT_CACERT` and the other `VAULT_*` TLS variables, or `api.Config.HttpClient` |
+| `VaultTlsOptions` (a private CA, a client certificate) and its `FileTrust` | `hashicorpvault.ConfigureTLS` with `TLSOptions` and its `FileTrust`, or `VAULT_CACERT` and the other `VAULT_*` TLS variables, which it reads (see [TLS files](#tls-files)) |
+| `HttpMessageHandler` (a proxy) | `api.Config.HttpClient` |
 | `Namespace` | `client.SetNamespace` or `VAULT_NAMESPACE` |
 | `IVaultTokenProvider`, `StaticVaultToken`, `TokenPurpose` | `client.SetToken` or `VAULT_TOKEN`; an auth method with `client.Auth().Login` and an `api.LifetimeWatcher`; or Vault Agent's `use_auto_auth_token` |
 | `Timeout` | `api.Config.Timeout` or `VAULT_CLIENT_TIMEOUT`, plus the lookup's `context.Context` |
@@ -103,6 +104,11 @@ if config.Error != nil {
 	log.Fatal(config.Error)
 }
 config.DisableRedirects = true // or VAULT_DISABLE_REDIRECTS=true
+// VAULT_CACERT, VAULT_CAPATH, VAULT_CLIENT_CERT and VAULT_CLIENT_KEY, read again through securefile.
+// deployers is a securefile.KeyFileTrust naming the account that deploys them.
+if err := hashicorpvault.ConfigureTLS(ctx, config, hashicorpvault.TLSOptions{FileTrust: deployers}); err != nil {
+	log.Fatal(err)
+}
 client, err := api.NewClient(config) // VAULT_TOKEN, if set
 if err != nil {
 	log.Fatal(err)
@@ -139,11 +145,46 @@ when a value may be long.
   names, and verifies the server's certificate against that name. Give the address its port, or
   turn SRV lookup off.
 - **An address that would expose the token.** It must be https, except on a loopback address (a
-  local Vault Agent or dev server), and must not hold credentials, a query or a fragment. A Unix
+  local Vault Agent or dev server), and must not hold credentials, a query or a fragment. A
+  loopback address is a loopback IP address, or `localhost` only when every address it resolves to
+  is loopback; prefer the IP address, since the name is resolved again when the client connects.
+  The refusal names the address by scheme, host and path only, never quoting credentials,
+  a query or a fragment it may hold. A Unix
   socket (`unix:///run/vault-agent.sock`, a Vault Agent listener) is accepted: the token never
   leaves the host, and the socket's file permissions decide who can listen on it.
 - A mount path that isn't a Vault path, a default key that isn't a key, or a KV version that
   isn't `V1` or `V2`.
+
+
+### TLS files
+
+A CA certificate the client trusts decides who it sends the token to: whoever could add one could
+intercept the token and every secret read. So the CA file or folder, the client certificate and
+its key are read only through `hashicorpvault.ConfigureTLS`, which reads each through
+`securefile.ReadTrustedFile` (at most 1 MiB) and refuses one that anyone but administrators and
+the principals `TLSOptions.FileTrust` names could have written or replaced - the file, and every
+folder above it.
+
+- It reads `TLSOptions.CACert`, `CACertPEM` (in memory, no file) or `CAPath`, in that order, and
+  `ClientCert` with `ClientKey`; any left empty come from `VAULT_CACERT`, `VAULT_CACERT_BYTES`,
+  `VAULT_CAPATH`, `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`. With no CA, the system's roots verify
+  Vault.
+- `CACertPEM` and `VAULT_CACERT_BYTES` are trusted as given: no file is read, so there is nothing
+  for `FileTrust` to check, and whoever can set them already controls the process. Prefer
+  `CACert` where the CA lives in a file, so its location is checked.
+- It raises the transport's minimum TLS version to 1.2 if it is lower or unset, and keeps a higher
+  one. `hashicorpvault.New` refuses a client with an explicit minimum below TLS 1.2.
+- Call it after `api.DefaultConfig()` and anything else that sets TLS, and before
+  `api.NewClient`. `api.DefaultConfig()` has already read the same variables with plain file
+  reads; `ConfigureTLS` replaces what it loaded.
+- `hashicorpvault.New` checks the client once. Don't change its address, transport or TLS
+  configuration after `New` returns.
+- `hashicorpvault.New` refuses a client whose CA pool or client certificate `ConfigureTLS` didn't
+  load: from `api.Config.ConfigureTLS`, say, or set on the transport by hand.
+- A file refused for its location fails with a `*securefile.KeyFileError` matching
+  `securefile.ErrUntrusted` and `fs.ErrPermission`. Add the account that deploys the files to
+  `FileTrust`, never the one the service runs as.
+
 
 ## 5. Put it behind your other sources
 
@@ -172,7 +213,7 @@ What can't be zeroed:
 - **The HTTP stack's own buffers.** TLS decryption and socket reads, below the client, as in every
   language.
 
-`nativev1.HardenProcess` keeps a debugger or crash dump away from such copies.
+`native.HardenProcess` keeps a debugger or crash dump away from such copies.
 
 ## Limitations
 
@@ -180,6 +221,12 @@ What can't be zeroed:
 - **A secret that's missing, or a key it doesn't hold, is read again on every lookup.** Neither is
   remembered, so a secret created later is found.
 - **Only KV.** Dynamic secrets (database credentials, leases) aren't read.
+- **An error response's body is read whole by the Vault client.** The cache can't cap it without
+  changing your client, so reach Vault over a path you trust and bound each lookup with
+  `api.Config.Timeout` or the lookup's context.
+- **Only Vault's own 404 means "missing".** A 404 whose body isn't Vault's answer for an empty path
+  (`{"errors":[]}`, or a deleted KV version 2 secret's metadata) - a gateway's, or another
+  service's - fails the lookup instead, so a later source in a `cache.Collection` doesn't answer.
 
 ## If something goes wrong
 
@@ -202,6 +249,7 @@ policy retries (by default 412, 429, 5xx other than 501, and lost connections).
 | `307 Temporary Redirect` | A standby or proxy redirected the read, which isn't followed | Point the address at the active node or a load balancer |
 | `follows a redirect itself` (`ErrInvalidArgument`) | `DisableRedirects` isn't set | Step 4 |
 | `must be https` (`ErrInvalidArgument`) | The address is http on a host that isn't loopback | Use https |
+| `sends it through a proxy` (`ErrInvalidArgument`) | The address is plain http, and `VAULT_PROXY_ADDR`, `VAULT_HTTP_PROXY` or the client's own `Transport.Proxy` would send its requests, token included, through a proxy | Unset the proxy for this client, or use https or a Unix socket |
 | `looks its host up in DNS SRV records` (`ErrInvalidArgument`) | `VAULT_SRV_LOOKUP` is set and the address has no port | Add the port to the address, or unset `VAULT_SRV_LOOKUP` |
 | `couldn't read ... from Vault` | Vault couldn't be reached, even after the client's retries | Check the network path, and `api.Config.Timeout` |
 | A value you expected returns 0 | The path or key differs in case, the key holds `null`, an object or an array, or the name isn't a Vault path | Step 1 |

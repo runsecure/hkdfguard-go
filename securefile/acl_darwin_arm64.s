@@ -30,15 +30,15 @@ TEXT libc_acl_get_flag_np_trampoline<>(SB),NOSPLIT,$0-0
 GLOBL	·libc_acl_get_flag_np_trampoline_addr(SB), RODATA, $8
 DATA	·libc_acl_get_flag_np_trampoline_addr(SB)/8, $libc_acl_get_flag_np_trampoline<>(SB)
 
-TEXT libc_acl_get_permset_trampoline<>(SB),NOSPLIT,$0-0
-	JMP	libc_acl_get_permset(SB)
-GLOBL	·libc_acl_get_permset_trampoline_addr(SB), RODATA, $8
-DATA	·libc_acl_get_permset_trampoline_addr(SB)/8, $libc_acl_get_permset_trampoline<>(SB)
+TEXT libc_acl_size_trampoline<>(SB),NOSPLIT,$0-0
+	JMP	libc_acl_size(SB)
+GLOBL	·libc_acl_size_trampoline_addr(SB), RODATA, $8
+DATA	·libc_acl_size_trampoline_addr(SB)/8, $libc_acl_size_trampoline<>(SB)
 
-TEXT libc_acl_get_perm_np_trampoline<>(SB),NOSPLIT,$0-0
-	JMP	libc_acl_get_perm_np(SB)
-GLOBL	·libc_acl_get_perm_np_trampoline_addr(SB), RODATA, $8
-DATA	·libc_acl_get_perm_np_trampoline_addr(SB)/8, $libc_acl_get_perm_np_trampoline<>(SB)
+TEXT libc_acl_copy_ext_native_trampoline<>(SB),NOSPLIT,$0-0
+	JMP	libc_acl_copy_ext_native(SB)
+GLOBL	·libc_acl_copy_ext_native_trampoline_addr(SB), RODATA, $8
+DATA	·libc_acl_copy_ext_native_trampoline_addr(SB)/8, $libc_acl_copy_ext_native_trampoline<>(SB)
 
 TEXT libc_acl_get_qualifier_trampoline<>(SB),NOSPLIT,$0-0
 	JMP	libc_acl_get_qualifier(SB)

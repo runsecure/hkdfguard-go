@@ -10,6 +10,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/answercheck"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -20,6 +21,10 @@ type captureKey struct{}
 type capture struct {
 	ctx    context.Context
 	secret *pipeline.Secret
+
+	// answered is the body's id, naming the secret it answers for, read before the SDK is handed
+	// the empty object; nil when it has none.
+	answered *string
 }
 
 // emptyObject is the body the SDK is handed in place of a captured one: nothing the writer needs is
@@ -82,7 +87,12 @@ func (c *capture) protect(body io.Reader) error {
 	}
 	defer hkdfguard.Wipe(buffer)
 	c.secret.Reset()
-	return c.secret.ProtectBodyValue(c.ctx, buffer, "value", "")
+	c.answered = nil
+	if err := c.secret.ProtectBodyValue(c.ctx, buffer, "value", ""); err != nil {
+		return err
+	}
+	c.answered = answercheck.TopLevelString(buffer, "id")
+	return nil
 }
 
 // captureError is a failure to take the value out of a Get Secret response; azcore's retry policy

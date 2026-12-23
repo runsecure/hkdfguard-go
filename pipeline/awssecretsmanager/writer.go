@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager/types"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/answercheck"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -27,6 +28,10 @@ var (
 	// so the SDK, not the writer, parsed the secret. Nothing is kept, and the binary value it
 	// returned, if any, is zeroed; a SecretString it returned is a Go string, beyond reach.
 	ErrNotCaptured = errors.New("awssecretsmanager: GetSecretValue answered without running the writer's capture middleware")
+
+	// ErrInvalidResponse reports a GetSecretValue response for a secret other than the one asked
+	// for. Nothing from it is written.
+	ErrInvalidResponse = errors.New("awssecretsmanager: invalid Secrets Manager response")
 )
 
 // Client is what the writer needs of a Secrets Manager client: the one call it makes, as the AWS SDK
@@ -56,7 +61,9 @@ var _ Client = (*secretsmanager.Client)(nil)
 // A secret that doesn't exist (ResourceNotFoundException) or whose SecretString is empty is
 // reported missing (pipeline.ErrSecretNotFound). A SecretBinary fails the pull with
 // pipeline.ErrInvalidSecretData - the protector encrypts text - as does a response body that isn't
-// Secrets Manager's JSON, or a key/value secret holding a key twice. Any other failure (access
+// Secrets Manager's JSON, or a key/value secret holding a key twice. A response whose Name isn't the
+// secret asked for, exactly, fails the pull with ErrInvalidResponse, and nothing from it is written.
+// Any other failure (access
 // denied, a secret scheduled for deletion, AWS unreachable, no credentials) is returned as the
 // SDK's error, so errors.As reaches a smithy.APIError, and so on.
 //
@@ -132,6 +139,11 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 			hkdfguard.Wipe(out.SecretBinary)
 		}
 		return ErrNotCaptured
+	}
+	// The values are protected already; dropping them keeps them from being written under name.
+	if reason := answercheck.SecretsManager(name, capture.answered); reason != "" {
+		secret.Reset()
+		return fmt.Errorf("%w: %s", ErrInvalidResponse, reason)
 	}
 	return nil
 }

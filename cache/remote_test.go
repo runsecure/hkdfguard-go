@@ -470,3 +470,56 @@ func TestSecretSink_AnInvalidKeysError_NamesItOnlyWithSensitiveLogging(t *testin
 		}
 	}
 }
+
+// closingStore is a store that owns a client, closed with it.
+type closingStore struct {
+	storeFunc
+	closes int
+	err    error
+}
+
+func (s *closingStore) Close() error { s.closes++; return s.err }
+
+func TestRemoteCache_Close_ClosesAStoreThatIsACloserOnce_AndRefusesLookups(t *testing.T) {
+	failed := errors.New("close failed")
+	store := &closingStore{storeFunc: func(_ context.Context, _ string, sink *SecretSink) error {
+		return sink.SetBytes([]byte("v"))
+	}, err: failed}
+	c := newRemote(t, store, RemoteOptions{})
+	if n, err := c.Decrypt(t.Context(), "s", make([]byte, 8)); err != nil || n != 1 {
+		t.Fatalf("before Close: %d, %v", n, err)
+	}
+
+	if err := c.Close(); !errors.Is(err, failed) {
+		t.Fatalf("Close = %v; want the store's error", err)
+	}
+	if err := c.Close(); err != nil || store.closes != 1 {
+		t.Fatalf("second Close = %v, store closed %d times; want nil and once", err, store.closes)
+	}
+	if _, err := c.Decrypt(t.Context(), "s", make([]byte, 8)); !errors.Is(err, hkdfguard.ErrClosed) {
+		t.Errorf("Decrypt after Close = %v; want hkdfguard.ErrClosed", err)
+	}
+	if _, _, err := c.MaxDecryptedLength(t.Context(), "s"); !errors.Is(err, hkdfguard.ErrClosed) {
+		t.Errorf("MaxDecryptedLength after Close = %v; want hkdfguard.ErrClosed", err)
+	}
+
+	plain := newRemote(t, storeFunc(func(context.Context, string, *SecretSink) error { return nil }), RemoteOptions{})
+	if err := plain.Close(); err != nil {
+		t.Errorf("a store that isn't a Closer: %v", err)
+	}
+}
+
+// A panic's value can be anything, a secret included: the error names its type only, unless
+// sensitive logging is on.
+func TestAPanickingStore_ErrorQuotesThePanicValue_OnlyWithSensitiveLogging(t *testing.T) {
+	original := diagnostics.Cache.SensitiveLoggingEnabled()
+	t.Cleanup(func() { diagnostics.Cache.SetSensitiveLogging(original) })
+	for _, sensitive := range []bool{false, true} {
+		diagnostics.Cache.SetSensitiveLogging(sensitive)
+		c := newRemote(t, storeFunc(func(context.Context, string, *SecretSink) error { panic("s3cret-in-panic") }), RemoteOptions{})
+		_, err := c.Decrypt(bg, "s", make([]byte, 8))
+		if err == nil || !strings.Contains(err.Error(), "panicked") || strings.Contains(err.Error(), "s3cret-in-panic") != sensitive {
+			t.Errorf("sensitive %v: %v", sensitive, err)
+		}
+	}
+}

@@ -43,7 +43,7 @@ func TestWindowsTrustedFile_ReadsTheFileThroughEitherFunction_WithTheUserTrusted
 
 func TestWindowsTrustedFile_AcceptsAnEmptyFile_AndWhatAKeyFileWouldRefuse(t *testing.T) {
 	directory := windowsKeyDirectory(t)
-	for name, contents := range map[string][]byte{"empty.enc": {}, "raw-key.bin": random(PlaintextKeyLength)} {
+	for name, contents := range map[string][]byte{"empty.enc": {}, "raw-key.bin": random(32)} {
 		path := filepath.Join(directory, name)
 		writeKeyFile(t, path, contents)
 		got, err := ReadTrustedFile(t.Context(), path, trustCurrentUser(t), trustedFileLimit)

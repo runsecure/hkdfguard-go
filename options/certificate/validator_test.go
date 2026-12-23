@@ -350,3 +350,24 @@ func TestTheDefaults_AreTheSafeOnes(t *testing.T) {
 		t.Fatal("a default isn't the safe one")
 	}
 }
+
+func TestAThumbprintOver256Characters_IsRefusedUnread_AndNotEchoed(t *testing.T) {
+	options := windowsStore(testSubject)
+	options.Windows.Thumbprint = strings.Repeat("ab", 1<<20)
+
+	failure := single(t, failures(t, options, platformWindows))
+
+	if !strings.Contains(failure, "a value of 2097152 characters") || len(failure) > 300 {
+		t.Errorf("failure = %.300q", failure)
+	}
+
+	// A SHA-256 thumbprint with a separator between every pair of digits still fits.
+	pairs := make([]string, 32)
+	for i := range pairs {
+		pairs[i] = "AB"
+	}
+	options.Windows.Thumbprint = strings.Join(pairs, ":")
+	if failures := failures(t, options, platformWindows); len(failures) != 0 {
+		t.Errorf("failures = %q", failures)
+	}
+}

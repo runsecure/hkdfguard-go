@@ -3,33 +3,26 @@
 # Turns a release tag into the module it releases, and checks that module can be released. Prints
 # key=value lines (what the release workflow writes to $GITHUB_OUTPUT):
 #
-#   module_dir    the module's directory: ".", securefile, cryptoprovider/aesgcm256,
-#                 keywrapping/nativev1, keywrapping/awskms, keywrapping/azurekeyvault,
-#                 keywrapping/googlekms, keywrapping/hashicorpvault, cache/awssecretsmanager,
-#                 cache/azurekeyvault, cache/googlesecretmanager, cache/hashicorpvault,
-#                 cache/filepersecret, cache/jsonsecretsfile, pipeline, pipeline/awssecretsmanager,
-#                 pipeline/azurekeyvault, pipeline/googlesecretmanager, pipeline/hashicorpvault,
-#                 integration/configurationresolver, options/certificate or systemdcredentials
+#   module_dir    the module's directory: ".", securefile, cryptoprovider/managed, native,
+#                 cache/awssecretsmanager, cache/azurekeyvault, cache/googlesecretmanager,
+#                 cache/hashicorpvault, cache/filepersecret, cache/jsonsecretsfile, pipeline,
+#                 pipeline/awssecretsmanager, pipeline/azurekeyvault, pipeline/googlesecretmanager,
+#                 pipeline/hashicorpvault, integration/configurationresolver or options/certificate
 #   module_path   its module path
-#   artifact      the name of its source archive: hkdfguard-go, hkdfguard-go-aesgcm256, ...; a
-#                 cache module's carries "cache-" (hkdfguard-go-cache-azurekeyvault), so it never
-#                 shares a name with the key wrapper for the same service, a pipeline module's is
+#   artifact      the name of its source archive: hkdfguard-go, hkdfguard-go-managed,
+#                 hkdfguard-go-native, ...; a cache module's carries "cache-"
+#                 (hkdfguard-go-cache-azurekeyvault), a pipeline module's is
 #                 hkdfguard-go-pipeline or carries "pipeline-" (hkdfguard-go-pipeline-azurekeyvault),
 #                 integration/configurationresolver's is hkdfguard-go-integration-configurationresolver,
-#                 options/certificate's hkdfguard-go-options-certificate, and systemdcredentials'
-#                 hkdfguard-go-systemdcredentials
+#                 and options/certificate's hkdfguard-go-options-certificate
 #   version       the tag's version, with the v
 #   prerelease    true for a 0.x version or one with a pre-release suffix
 #
 # Go modules are released by tag alone - the module proxy serves the tagged source - so a tag is:
 #
 #   vMAJOR.MINOR.PATCH[-suffix]                          the root module
-#   cryptoprovider/aesgcm256/vMAJOR.MINOR.PATCH[-suffix] that nested module
-#   keywrapping/nativev1/vMAJOR.MINOR.PATCH[-suffix]     that nested module
-#   keywrapping/awskms/vMAJOR.MINOR.PATCH[-suffix]       that nested module
-#   keywrapping/azurekeyvault/vMAJOR.MINOR.PATCH[-suffix] that nested module
-#   keywrapping/googlekms/vMAJOR.MINOR.PATCH[-suffix]    that nested module
-#   keywrapping/hashicorpvault/vMAJOR.MINOR.PATCH[-suffix] that nested module
+#   cryptoprovider/managed/vMAJOR.MINOR.PATCH[-suffix]   that nested module
+#   native/vMAJOR.MINOR.PATCH[-suffix]                   that nested module
 #   cache/<store>/vMAJOR.MINOR.PATCH[-suffix]            that nested module: awssecretsmanager,
 #                                                        azurekeyvault, googlesecretmanager,
 #                                                        hashicorpvault, filepersecret or
@@ -40,7 +33,6 @@
 #                                                        hashicorpvault
 #   integration/configurationresolver/vMAJOR.MINOR.PATCH[-suffix] that nested module
 #   options/certificate/vMAJOR.MINOR.PATCH[-suffix]      that nested module
-#   systemdcredentials/vMAJOR.MINOR.PATCH[-suffix]       that nested module
 #   securefile/vMAJOR.MINOR.PATCH[-suffix]               that nested module
 #
 # A nested module is refused while its go.mod requires a placeholder version of the root module or
@@ -63,7 +55,7 @@ readonly SEMVER='v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?'
 if [[ ${tag} =~ ^${SEMVER}$ ]]; then
     module_dir="."
     artifact="hkdfguard-go"
-elif [[ ${tag} =~ ^(securefile|systemdcredentials|cryptoprovider/aesgcm256|keywrapping/nativev1|keywrapping/awskms|keywrapping/azurekeyvault|keywrapping/googlekms|keywrapping/hashicorpvault)/${SEMVER}$ ]]; then
+elif [[ ${tag} =~ ^(securefile|cryptoprovider/managed|native)/${SEMVER}$ ]]; then
     module_dir="${BASH_REMATCH[1]}"
     artifact="hkdfguard-go-$(basename "${module_dir}")"
 elif [[ ${tag} =~ ^(cache/(awssecretsmanager|azurekeyvault|googlesecretmanager|hashicorpvault|filepersecret|jsonsecretsfile))/${SEMVER}$ ]]; then
@@ -79,7 +71,7 @@ elif [[ ${tag} =~ ^(options/certificate)/${SEMVER}$ ]]; then
     module_dir="${BASH_REMATCH[1]}"
     artifact="hkdfguard-go-options-certificate"
 else
-    die "tag '${tag}' is not vMAJOR.MINOR.PATCH (optionally -suffix), on its own or under securefile/, cryptoprovider/aesgcm256/, keywrapping/nativev1/, keywrapping/awskms/, keywrapping/azurekeyvault/, keywrapping/googlekms/, keywrapping/hashicorpvault/, cache/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault,filepersecret,jsonsecretsfile}/, pipeline/, pipeline/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault}/, integration/configurationresolver/, options/certificate/ or systemdcredentials/"
+    die "tag '${tag}' is not vMAJOR.MINOR.PATCH (optionally -suffix), on its own or under securefile/, cryptoprovider/managed/, native/, cache/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault,filepersecret,jsonsecretsfile}/, pipeline/, pipeline/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault}/, integration/configurationresolver/ or options/certificate/"
 fi
 version="${tag##*/}"
 

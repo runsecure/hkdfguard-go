@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,7 +23,7 @@ import (
 	"testing"
 
 	"github.com/runsecure/hkdfguard-go"
-	"github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256"
+	"github.com/runsecure/hkdfguard-go/cryptoprovider/managed"
 	"github.com/runsecure/hkdfguard-go/dek"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
@@ -53,9 +54,9 @@ type Store interface {
 }
 
 // NewProtector is the only key in a pipeline - no key ring anywhere - closed when the test ends.
-func NewProtector(t testing.TB) *aesgcm256.PipelineDataProtector {
+func NewProtector(t testing.TB) *managed.PipelineDataProtector {
 	t.Helper()
-	protector, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), KeyVersion)
+	protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), KeyVersion, hkdfguard.DefaultAeadAlgorithm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +174,7 @@ func (f *flushRecorder) Close() error { f.closed = true; return nil }
 type scenario struct {
 	t         *testing.T
 	store     Store
-	protector *aesgcm256.PipelineDataProtector
+	protector *managed.PipelineDataProtector
 	folder    string // doesn't exist until a test makes it
 }
 
@@ -402,6 +403,34 @@ var contract = []struct {
 		}
 		if unrelated, _ := os.ReadFile(filepath.Join(s.folder, "unrelated")); string(unrelated) != "untouched" {
 			s.t.Fatalf("unrelated holds %q; want it untouched", unrelated)
+		}
+	}},
+
+	{"WriteProtectedSecretFiles_WithoutReplace_WritesNothingIntoAFolderHoldingOneOfItsFiles", func(s *scenario) {
+		if err := os.MkdirAll(s.folder, 0o700); err != nil {
+			s.t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s.folder, "ITEM"), []byte("theirs"), 0o600); err != nil {
+			s.t.Fatal(err)
+		}
+		s.store.SetText("item", "new")
+		s.store.SetText("api-key", "key")
+		w := s.writer("api-key", "item")
+		s.pull(w)
+
+		if err := w.WriteProtectedSecretFiles(s.folder, hkdfguard.ReplaceExisting(false)); !errors.Is(err, fs.ErrExist) {
+			s.t.Fatalf("WriteProtectedSecretFiles: %v; want fs.ErrExist", err)
+		}
+		if got := FileNames(s.t, s.folder); !slices.Equal(got, []string{"ITEM"}) {
+			s.t.Fatalf("the folder holds %q; want ITEM alone", got)
+		}
+
+		empty := filepath.Join(s.t.TempDir(), "empty")
+		if err := w.WriteProtectedSecretFiles(empty, hkdfguard.ReplaceExisting(false)); err != nil {
+			s.t.Fatal(err)
+		}
+		if got := FileNames(s.t, empty); !slices.Equal(got, []string{"api-key", "item"}) {
+			s.t.Fatalf("the empty folder got %q", got)
 		}
 	}},
 

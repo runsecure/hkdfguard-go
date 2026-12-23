@@ -12,6 +12,7 @@ package secretjson
 
 import (
 	"encoding/json"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -83,6 +84,28 @@ func (m Member) NameIs(name string) bool {
 	return m.Name() == name
 }
 
+// OtherCaseOf returns the one of names that the member's name equals ignoring case - with
+// strings.EqualFold's Unicode folding - but not exactly, if any. Such a name would be passed over by
+// an exact match, yet an SDK that matches names ignoring case would read a secret from it. Only a
+// name short enough to fold to one of names is decoded.
+func (m Member) OtherCaseOf(names ...string) (string, bool) {
+	longest := 0
+	for _, name := range names {
+		longest = max(longest, len(name))
+	}
+	// A rune folds to one of at most 4 bytes, and an escape is at most 6 bytes for 1 to 3.
+	if len(m.RawName) > 6*longest {
+		return "", false
+	}
+	actual := m.Name()
+	for _, name := range names {
+		if name != "" && actual != name && strings.EqualFold(actual, name) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 // Name is the member's name, unescaped.
 func (m Member) Name() string {
 	if !hasEscape(m.RawName) {
@@ -115,6 +138,39 @@ func Members(data []byte, i int, visit func(Member) bool) int {
 		}
 		i = SkipSpace(data, i+1) // past ','
 	}
+}
+
+// DuplicateMember returns a member name that some object in data names more than once, exactly
+// (unescaped, case and all), and true; "" and false when no object does. data must be one JSON
+// value, as json.Valid accepts it. encoding/json keeps the last of duplicates silently, and .NET's
+// configuration refuses them, so a document holding one is ambiguous.
+func DuplicateMember(data []byte) (string, bool) {
+	duplicate, found := "", false
+	var walk func(i int)
+	walk = func(i int) {
+		switch KindAt(data, i) {
+		case Object:
+			seen := map[string]struct{}{}
+			Members(data, i, func(m Member) bool {
+				name := m.Name()
+				if _, dup := seen[name]; dup {
+					duplicate, found = name, true
+					return false
+				}
+				seen[name] = struct{}{}
+				walk(m.Start)
+				return !found
+			})
+		case Array:
+			Elements(data, i, func(start, _ int) {
+				if !found {
+					walk(start)
+				}
+			})
+		}
+	}
+	walk(SkipSpace(data, 0))
+	return duplicate, found
 }
 
 // Elements calls visit with the offsets of each element of the array starting at data[i], and
@@ -197,6 +253,18 @@ func hasEscape(raw []byte) bool {
 // string is never longer than it is escaped. A \u escape naming a lone surrogate becomes U+FFFD, as
 // encoding/json decodes it. Nothing else is written or allocated.
 func Unescape(dst, raw []byte) int {
+	n, _ := unescape(dst, raw)
+	return n
+}
+
+// UnescapeValue is Unescape for a secret's value, or anything else that must come through exactly:
+// ok is false when raw holds a \u escape naming a lone surrogate, which has no UTF-8 form - Unescape
+// and encoding/json would silently make it U+FFFD, a different value. dst may then hold part of the
+// value, for the caller to zero.
+func UnescapeValue(dst, raw []byte) (n int, ok bool) { return unescape(dst, raw) }
+
+func unescape(dst, raw []byte) (int, bool) {
+	ok := true
 	n := 0
 	for i := 0; i < len(raw); {
 		c := raw[i]
@@ -232,6 +300,7 @@ func Unescape(dst, raw []byte) int {
 					i += 6
 				} else {
 					r = utf8.RuneError
+					ok = false
 				}
 			}
 			n += utf8.EncodeRune(dst[n:], r)
@@ -240,7 +309,7 @@ func Unescape(dst, raw []byte) int {
 		n++
 		i += 2
 	}
-	return n
+	return n, ok
 }
 
 func hex4(b []byte) rune {

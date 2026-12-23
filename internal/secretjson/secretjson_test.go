@@ -21,6 +21,22 @@ func TestUnescape_MatchesEncodingJSON(t *testing.T) {
 	}
 }
 
+func TestUnescapeValue_RefusesALoneSurrogate_AndAcceptsAPair(t *testing.T) {
+	for s, want := range map[string]bool{
+		`plain`: true, `\ud83d\ude00`: true, `😀`: true, `\u00e9`: true,
+		`\ud800`: false, `\ud800x`: false, `\udc00`: false, `\ud800A`: false, `😀\ud83d`: false, `\ud83d\u0041`: false, `\ude00\ud83d`: false,
+	} {
+		dst := make([]byte, len(s))
+		n, ok := UnescapeValue(dst, []byte(s))
+		if ok != want {
+			t.Errorf("%s: ok = %v; want %v", s, ok, want)
+		}
+		if n != Unescape(make([]byte, len(s)), []byte(s)) {
+			t.Errorf("%s: wrote %d bytes, unlike Unescape", s, n)
+		}
+	}
+}
+
 func TestMembers_WalksEveryKindOfValue(t *testing.T) {
 	data := []byte(` { "s" : "a\"}" , "n":-1.5e3,"t":true,"f":false,"z":null,"o":{"x":[1,{"y":"]"}]},"a":[ ],"e":{}} `)
 	if !IsObject(data) {
@@ -92,4 +108,22 @@ func FuzzMembers(f *testing.F) {
 			return true
 		})
 	})
+}
+
+func TestDuplicateMember_FindsAnExactDuplicateAtAnyDepth(t *testing.T) {
+	for doc, want := range map[string]string{
+		`{"a":1,"a":2}`:                            "a",
+		`{"x":{"b":1,"c":{"d":1,"d":2}}}`:          "d",
+		`{"x":[{"e":1},{"f":1,"f":2}]}`:            "f",
+		`[{"g":1,"g\u0000":2},{"h":1,"\u0068":2}]`: "h",
+		`{"a":1,"A":2}`:                            "",
+		`{"a":{"b":1},"b":{"a":1}}`:                "",
+		`[1,"a",{"a":[]}]`:                         "",
+		`"just a string"`:                          "",
+	} {
+		got, found := DuplicateMember([]byte(doc))
+		if found != (want != "") || got != want {
+			t.Errorf("%s: %q, %v; want %q", doc, got, found, want)
+		}
+	}
 }

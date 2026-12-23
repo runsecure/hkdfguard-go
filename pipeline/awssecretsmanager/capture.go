@@ -12,6 +12,7 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/answercheck"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -30,6 +31,10 @@ type captureMiddleware struct {
 	ctx    context.Context
 	secret *pipeline.Secret
 	ran    bool // a 2xx body was read: the output holds nothing the SDK could have parsed
+
+	// answered is the body's Name, the secret it answers for, read before the SDK is handed the
+	// empty object; nil when it has none.
+	answered *string
 }
 
 // apply is the per-call optFn: it turns response-body logging off and adds the middleware at the
@@ -80,5 +85,10 @@ func (m *captureMiddleware) capture(body io.Reader) error {
 	}
 	defer hkdfguard.Wipe(buffer)
 	m.secret.Reset()
-	return m.secret.ProtectBodyValue(m.ctx, buffer, "SecretString", "SecretBinary")
+	m.answered = nil
+	if err := m.secret.ProtectBodyValue(m.ctx, buffer, "SecretString", "SecretBinary"); err != nil {
+		return err
+	}
+	m.answered = answercheck.TopLevelString(buffer, "Name")
+	return nil
 }

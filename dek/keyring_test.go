@@ -148,6 +148,11 @@ type notACloser struct{}
 
 func (notACloser) Encrypt(context.Context, []byte, []byte) ([]byte, error)      { return nil, nil }
 func (notACloser) Decrypt(context.Context, []byte, []byte, []byte) (int, error) { return 0, nil }
+func (notACloser) Algorithm() hkdfguard.AeadAlgorithm                           { return hkdfguard.AES256GCM }
+func (notACloser) ValueBufferLength(int) int                                    { return 0 }
+func (notACloser) EncryptTo(context.Context, []byte, []byte, []byte) (int, error) {
+	return 0, nil
+}
 
 // --- Protectors -----------------------------------------------------------------------------
 

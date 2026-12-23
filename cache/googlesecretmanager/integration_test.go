@@ -9,11 +9,9 @@ import (
 	"strconv"
 	"testing"
 
-	secretmanager "cloud.google.com/go/secretmanager/apiv1"
-
 	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/internal/gsmcheck"
-	"github.com/runsecure/hkdfguard-go/internal/kmstest"
+	"github.com/runsecure/hkdfguard-go/internal/testsettings"
 )
 
 // Real calls against a secret the caller provides, named in google.test.properties at the
@@ -39,13 +37,13 @@ const (
 )
 
 // setting is name's value from the environment, else from the settings file at the repository root
-// (shared with keywrapping/googlekms's integration tests); "" if neither sets it.
+// (shared with the other Google integration tests); "" if neither sets it.
 func setting(t *testing.T, name string) string {
 	t.Helper()
 	if value := os.Getenv(name); value != "" {
 		return value
 	}
-	return kmstest.Settings(t, settingsFile)[name]
+	return testsettings.Settings(t, settingsFile)[name]
 }
 
 // configuredSecret is the real secret's project and ID, from its resource name,
@@ -98,21 +96,17 @@ func expected(t *testing.T) (members map[string]string, whole map[string]json.Ra
 	return members, whole
 }
 
-// integrationCache is a cache over the configured secret's project, through a client the test
-// creates as an application would and closes when it ends; it skips the test when no secret is
-// configured.
+// integrationCache is a cache over the configured secret's project, made as an application would
+// make it (Application Default Credentials) and closed when the test ends; it skips the test when no
+// secret is configured.
 func integrationCache(t *testing.T) (*cache.RemoteCache, string) {
 	t.Helper()
 	project, secretID := configuredSecret(t)
-	client, err := secretmanager.NewClient(t.Context())
+	c, err := New(t.Context(), project, newRing(t), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = client.Close() })
-	c, err := New(client, project, newRing(t), Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { _ = c.Close() })
 	return c, secretID
 }
 
