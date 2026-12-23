@@ -48,12 +48,23 @@ func loadPlatformLibrary() (kmsLibrary, error) {
 	}
 
 	// The file carries no version of its own; the package manager's record says which release it
-	// is (linuxversion.go).
+	// is (linuxversion.go): dpkg's, or where dpkg has none, rpm's.
 	packages, err := linuxReadPackageStatus()
 	if err != nil {
 		return nil, err
 	}
-	if err := linuxRequireMinimumVersion(path, linuxPackageArchitecture(runtime.GOARCH), packages); err != nil {
+	architecture := linuxPackageArchitecture(runtime.GOARCH)
+	version, found := linuxInstalledPackageVersion(packages, linuxPackageName, architecture)
+	if !found {
+		paths := []string{path}
+		if chosen != path {
+			paths = append(paths, chosen)
+		}
+		if version, found, err = linuxRPMVersion(linuxRPMPath, paths, linuxRPMPackageNames); err != nil {
+			return nil, err
+		}
+	}
+	if err := linuxRequirePackageVersion(path, architecture, version, found); err != nil {
 		return nil, err
 	}
 

@@ -67,7 +67,7 @@ Each batch is about one pull request. The batch is noted against each finding in
 | --- | --- | --- |
 | I, release pipeline | L7 | Check that a tagged commit is on `main` and passed CI; sign tags; attest the module zip the proxy serves; add a tag ruleset in the repository settings, which needs an administrator. **Done in code; the settings are not.** `release.yml`'s `version` job requires the tagged commit on `main`, an annotated tag signed by a key in `main`'s `.github/release-signers` (as in the .NET port, with the same key), and a successful `ci.yml` run on the commit. `publish` runs in a `release` environment and attests the zip `go mod download` builds from git, with its `h1:` hash. That zip was checked byte for byte against proxy.golang.org's for `securefile/v0.9.2`. `tag-release.sh` checks CI before tagging and creates and verifies signed tags. The scripts were tested in a scratch repository: a good key, an unlisted key, a lightweight tag, and a reused tag object. actionlint is clean. The comments are corrected. Still to do in the repository settings: the `v*` and `*/v*` tag ruleset, and optionally reviewers on the `release` environment. These are documented in the README and the workflow header. |
 | J, test-host scripts | L15, L16 | The Linux script refuses symlinks and uses `chgrp -h`; the Windows `-Remove` takes ownership before recursing. **Done**, with the Windows fix through handles instead: taking ownership doesn't revoke a handle the test account already holds, through which it could still turn an empty subfolder into a junction. Each entry is opened without following a link, its final path checked, and deleted through that handle. Not yet run on a Windows host. |
-| K, documentation and certificate algorithms | L12, I1, I3, I12, I19, L22, I24 | Trusted-file paths must be chosen by an administrator; the RPM version source, or drop the lib64 candidate; the ELF walk's limits; multi-file writes aren't atomic as a set; keep the test helper out of production. Code (decision D4): constant-time PKCS#1 v1.5 session-key decryption in the Windows store, and refuse MD5 and SHA-1 digests for signing. Then one more fuzz pass on the ELF, Mach-O and dpkg parsers. |
+| K, documentation and certificate algorithms | L12, I1, I3, I12, I19, L22, I24 | Trusted-file paths must be chosen by an administrator; the RPM version source, or drop the lib64 candidate; the ELF walk's limits; multi-file writes aren't atomic as a set; keep the test helper out of production. Code (decision D4): constant-time PKCS#1 v1.5 session-key decryption in the Windows store, and refuse MD5 and SHA-1 digests for signing. Then one more fuzz pass on the ELF, Mach-O and dpkg parsers. **Done.** D4: every certificate key refuses MD5, SHA-1 and MD5+SHA1 signatures in `closableKey.Sign`, so file, Windows store and keychain keys alike; the dead SHA-1 and raw paths are removed from both platform signers. The Windows session-key decryption reads its random key first and chooses with `subtle.ConstantTimeCopy` (`sessionKey`, tested everywhere; the store test is Windows-only and has not run here). L12 is documented in `securefile` and the README. The `0x6a656a63` entry turned out to be Docker Desktop's `fakeowner` share, not virtiofs, which reports the FUSE magic; it is relabelled. I1 gets an RPM version source (`/usr/bin/rpm`, path-checked, with an empty environment, as in the Node port), tested in Fedora as root and as a user. I3 is a comment on `elf.go`. I12 is documented on `WriteProtectedSecretFiles` and in the how-to. I19 gets a test that fails if any non-test file imports `internal/keyfiledir`. The fuzz pass added `FuzzELF`, `FuzzMachO`, `FuzzDpkgStatus` and `FuzzPackageVersionText`, 2 minutes each. FuzzELF found that an empty `DT_NEEDED` name was accepted; it is now refused, with a regression test and corpus entry. |
 
 ### Decisions
 
@@ -109,7 +109,7 @@ Low:
 - [x] L9 securefile: read permission is never checked (batch E)
 - [x] L10 securefile, Windows: a reader can block or hang the read (batch F; Windows host run pending)
 - [x] L11 securefile, Unix: opened descriptor is re-checked only for type (batch E)
-- [ ] L12 securefile, Linux: unlisted filesystem types are treated as local (batch K)
+- [x] L12 securefile, Linux: unlisted filesystem types are treated as local (batch K; documented)
 - [x] L13 securefile, macOS: generic-right ACL entries are not seen (batch E)
 - [x] L14 Native, Windows: buffer addresses computed outside `SyscallN` (batch A)
 - [x] L15 Linux provisioning script follows symlinks as root (batch J)
@@ -119,9 +119,9 @@ Low:
 - [x] L19 Certificate: zero-byte password secret is used as the empty password (batch C)
 - [x] L20 Certificate: oversized RSA key burns minutes of CPU (batch C)
 - [x] L21 Certificate: iteration budget counts iterations, not PRF work (batch C)
-- [ ] L22 Certificate, Windows: PKCS#1 v1.5 session-key decryption is not constant-time (batch K)
+- [x] L22 Certificate, Windows: PKCS#1 v1.5 session-key decryption is not constant-time (batch K; Windows host run pending)
 
-Informational: I1 to I24, listed at the end; their batches are in the remediation plan. Done: I2, I4, I5 (batch A); I6, I7, I8, I10, I20 (batch B; I8 documented only for Vault); I21, I22, I23 (batch C); I11, I13, I14, I15, I16, I18 (batch D); I9 (batch H); I17 (batch E, never-trusted SIDs only).
+Informational: I1 to I24, listed at the end; their batches are in the remediation plan. Done: I2, I4, I5 (batch A); I6, I7, I8, I10, I20 (batch B; I8 documented only for Vault); I21, I22, I23 (batch C); I11, I13, I14, I15, I16, I18 (batch D); I9 (batch H); I17 (batch E, never-trusted SIDs only); I1, I3, I12, I19, I24 (batch K).
 
 ---
 

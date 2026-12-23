@@ -108,7 +108,9 @@ var linuxRemoteFilesystems = map[uint32]string{
 	0x47504653: "gpfs",
 	0x786f4256: "vboxsf",
 	0xbacbacbc: "vmhgfs",
-	0x6a656a63: "virtiofs",
+	0x6a656a63: "fakeowner", // Docker Desktop's share of a host folder (statfs on its bind mounts)
+	// virtiofs has no magic of its own: it reports FUSE_SUPER_MAGIC, and is refused as FUSE whose
+	// mount names no serving user.
 }
 
 // linuxFilesystem classifies a Linux filesystem by statfs's f_type. A FUSE filesystem's daemon is

@@ -141,3 +141,37 @@ func TestLinuxPackageArchitecture_CoversTheArchitecturesTheLibraryIsBuiltFor(t *
 		}
 	}
 }
+
+func TestLinuxRPMOwnerVersion_IsTheOneOwningPackagesVersion_WhenItIsTheLibrarysPackage(t *testing.T) {
+	for output, want := range map[string]string{
+		"hkdfguard-libs 0.9.4\n": "0.9.4",
+		"libhkdfguard1 1.0.0\n":  "1.0.0",
+		"hkdfguard-libs 0.9.4":   "0.9.4",
+	} {
+		if got, ok := linuxRPMOwnerVersion(output, linuxRPMPackageNames); !ok || got != want {
+			t.Errorf("%q: %q, %v; want %q", output, got, ok, want)
+		}
+	}
+	for _, output := range []string{
+		"",
+		"\n",
+		"glibc 2.39\n", // another package owns the file
+		"hkdfguard-libs 0.9.4\nhkdfguard-evil 9.9.9\n", // owned twice
+		"hkdfguard-libs 0.9.4\nhkdfguard-libs 0.9.5\n", // two installed versions
+		"hkdfguard-libs\n",                               // no version
+		"hkdfguard-libs 0.9.4 extra\n",                   // not "name version"
+		"file /usr/lib64/libhkdfguard.so.1 is not owned", // rpm's own message
+	} {
+		if got, ok := linuxRPMOwnerVersion(output, linuxRPMPackageNames); ok {
+			t.Errorf("%q: %q accepted", output, got)
+		}
+	}
+}
+
+func TestLinuxRequirePackageVersion_RefusesAnRPMVersionBelowTheMinimum(t *testing.T) {
+	if err := linuxRequirePackageVersion(linuxTestLibrary, "amd64", "0.9.4", true); err != nil {
+		t.Fatal(err)
+	}
+	requireUntrusted(t, linuxRequirePackageVersion(linuxTestLibrary, "amd64", "0.9.3", true), "older than the minimum")
+	requireUntrusted(t, linuxRequirePackageVersion(linuxTestLibrary, "amd64", "", false), "can't be established", "rpm", "hkdfguard-libs")
+}

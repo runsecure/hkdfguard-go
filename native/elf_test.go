@@ -178,3 +178,9 @@ func TestELF_ReadsFromAFile(t *testing.T) {
 	_, err := elfReadNeededFile(path)
 	requireUntrusted(t, err)
 }
+
+func TestElfReadNeeded_RefusesAnEmptyDependencyName(t *testing.T) {
+	// A DT_NEEDED pointing at the string table's leading NUL: found by FuzzELF.
+	_, err := parseELF(syntheticELF([]string{"libc.so.6"}, elfOptions{neededOffset: ptr(0)}))
+	requireUntrusted(t, err, "empty name")
+}

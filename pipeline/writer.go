@@ -239,6 +239,12 @@ func (w *Writer) PullSecrets(ctx context.Context) error {
 // writing through it, and leaves the previous file whole if the process stops part-way. The folder
 // path itself is followed as given.
 //
+// Each file is atomic; the set is not. Files are written one at a time, so a failure or a stop
+// part-way leaves the folder holding some files from this write beside others from an earlier one,
+// which a reader may then take for one set. Where a set must change all at once, write one file
+// with WriteJSONSecrets, or write into a new folder and rename it into place (or switch a link to
+// it) once this returns.
+//
 // Only encrypted values are written, but cache/filepersecret refuses a folder or file anyone but
 // administrators and the principals it trusts can modify: write them where the deployment can set
 // that, or set it once they're written. A folder made here is given mode 0755 and a file 0644, less

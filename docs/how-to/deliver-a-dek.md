@@ -146,6 +146,11 @@ each file in place, which suits a folder only one run writes. A tar archive from
 `WriteProtectedSecretFilesTo` is unpacked by the remote `tar`, which replaces files too: unpack
 into a folder just emptied, or add GNU tar's `--keep-old-files`.
 
+Each file is written atomically, but the set isn't: a run that fails part-way leaves some files
+from it beside others from the run before. If the service must see one run's files or the other's,
+never a mix, write `WriteJSONSecrets` (one file, read by `cache/jsonsecretsfile`), or write into a
+new folder and rename it, or switch a link to it, once the write has succeeded.
+
 > **Security:** the DEK leaves the protector only through `WriteDEK` (or `KeyBase64`), to the
 > `hkdfguard` tool, as in the next steps. Never write it to a secret store, a pipeline variable, an
 > artifact, a cache or a log.

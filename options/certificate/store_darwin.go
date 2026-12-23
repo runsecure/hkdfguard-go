@@ -118,25 +118,22 @@ static OSStatus hg_copy_private_key(uintptr_t identity, uintptr_t* out) {
 	return status;
 }
 
-// The signature algorithms hg_sign takes, by number.
+// The signature algorithms hg_sign takes, by number: SHA-2 only, as MD5 and SHA-1 signatures are
+// refused.
 enum {
-	HG_RSA_PKCS1_RAW = 1, HG_RSA_PKCS1_SHA1, HG_RSA_PKCS1_SHA256, HG_RSA_PKCS1_SHA384, HG_RSA_PKCS1_SHA512,
-	HG_RSA_PSS_SHA1 = 11, HG_RSA_PSS_SHA256, HG_RSA_PSS_SHA384, HG_RSA_PSS_SHA512,
-	HG_ECDSA_SHA1 = 21, HG_ECDSA_SHA256, HG_ECDSA_SHA384, HG_ECDSA_SHA512,
+	HG_RSA_PKCS1_SHA256 = 3, HG_RSA_PKCS1_SHA384, HG_RSA_PKCS1_SHA512,
+	HG_RSA_PSS_SHA256 = 12, HG_RSA_PSS_SHA384, HG_RSA_PSS_SHA512,
+	HG_ECDSA_SHA256 = 22, HG_ECDSA_SHA384, HG_ECDSA_SHA512,
 };
 
 static SecKeyAlgorithm hg_algorithm(int algorithm) {
 	switch (algorithm) {
-	case HG_RSA_PKCS1_RAW: return kSecKeyAlgorithmRSASignatureDigestPKCS1v15Raw;
-	case HG_RSA_PKCS1_SHA1: return kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA1;
 	case HG_RSA_PKCS1_SHA256: return kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256;
 	case HG_RSA_PKCS1_SHA384: return kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384;
 	case HG_RSA_PKCS1_SHA512: return kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512;
-	case HG_RSA_PSS_SHA1: return kSecKeyAlgorithmRSASignatureDigestPSSSHA1;
 	case HG_RSA_PSS_SHA256: return kSecKeyAlgorithmRSASignatureDigestPSSSHA256;
 	case HG_RSA_PSS_SHA384: return kSecKeyAlgorithmRSASignatureDigestPSSSHA384;
 	case HG_RSA_PSS_SHA512: return kSecKeyAlgorithmRSASignatureDigestPSSSHA512;
-	case HG_ECDSA_SHA1: return kSecKeyAlgorithmECDSASignatureDigestX962SHA1;
 	case HG_ECDSA_SHA256: return kSecKeyAlgorithmECDSASignatureDigestX962SHA256;
 	case HG_ECDSA_SHA384: return kSecKeyAlgorithmECDSASignatureDigestX962SHA384;
 	case HG_ECDSA_SHA512: return kSecKeyAlgorithmECDSASignatureDigestX962SHA512;
@@ -353,23 +350,24 @@ func (k *keychainKey) signRSA(digest []byte, opts crypto.SignerOpts) ([]byte, er
 	if pss, ok := opts.(*rsa.PSSOptions); ok {
 		// The hash first: hash.Size panics for one that isn't available (0, say), which the caller
 		// chooses.
-		if hash != crypto.SHA1 && hash != crypto.SHA256 && hash != crypto.SHA384 && hash != crypto.SHA512 {
+		if hash != crypto.SHA256 && hash != crypto.SHA384 && hash != crypto.SHA512 {
 			return nil, fmt.Errorf("%w: signing a %v digest with a keychain key", ErrUnsupported, hash)
 		}
 		// The Security framework's PSS salt is always the hash's length.
 		if pss.SaltLength != rsa.PSSSaltLengthEqualsHash && pss.SaltLength != hash.Size() {
 			return nil, fmt.Errorf("%w: a PSS salt other than the hash's length with a keychain key", ErrUnsupported)
 		}
-		return k.sign(map[crypto.Hash]C.int{crypto.SHA1: C.HG_RSA_PSS_SHA1, crypto.SHA256: C.HG_RSA_PSS_SHA256,
+		return k.sign(map[crypto.Hash]C.int{crypto.SHA256: C.HG_RSA_PSS_SHA256,
 			crypto.SHA384: C.HG_RSA_PSS_SHA384, crypto.SHA512: C.HG_RSA_PSS_SHA512}, hash, digest)
 	}
-	return k.sign(map[crypto.Hash]C.int{crypto.MD5SHA1: C.HG_RSA_PKCS1_RAW, crypto.SHA1: C.HG_RSA_PKCS1_SHA1,
-		crypto.SHA256: C.HG_RSA_PKCS1_SHA256, crypto.SHA384: C.HG_RSA_PKCS1_SHA384, crypto.SHA512: C.HG_RSA_PKCS1_SHA512}, hash, digest)
+	// No SHA-1, and no raw MD5+SHA1 of TLS 1.0 and 1.1: closableKey.Sign refuses them first.
+	return k.sign(map[crypto.Hash]C.int{crypto.SHA256: C.HG_RSA_PKCS1_SHA256, crypto.SHA384: C.HG_RSA_PKCS1_SHA384,
+		crypto.SHA512: C.HG_RSA_PKCS1_SHA512}, hash, digest)
 }
 
 func (k *keychainKey) signECDSA(digest []byte, opts crypto.SignerOpts) ([]byte, error) {
 	// X9.62 signatures are ASN.1 already, as Go's are.
-	return k.sign(map[crypto.Hash]C.int{crypto.SHA1: C.HG_ECDSA_SHA1, crypto.SHA256: C.HG_ECDSA_SHA256,
+	return k.sign(map[crypto.Hash]C.int{crypto.SHA256: C.HG_ECDSA_SHA256,
 		crypto.SHA384: C.HG_ECDSA_SHA384, crypto.SHA512: C.HG_ECDSA_SHA512}, opts.HashFunc(), digest)
 }
 
@@ -378,7 +376,7 @@ func (k *keychainKey) sign(algorithms map[crypto.Hash]C.int, hash crypto.Hash, d
 	if !ok {
 		return nil, fmt.Errorf("%w: signing a %v digest with a keychain key", ErrUnsupported, hash)
 	}
-	if len(digest) == 0 || hash != crypto.MD5SHA1 && len(digest) != hash.Size() {
+	if len(digest) == 0 || len(digest) != hash.Size() {
 		return nil, fmt.Errorf("certificate: the digest is %d bytes, not %v's %d", len(digest), hash, hash.Size())
 	}
 	var signature C.uintptr_t

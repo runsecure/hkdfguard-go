@@ -33,10 +33,10 @@ import (
 //     and every object in its dependency closure (each file's DT_NEEDED entries) must be bound to a
 //     file that passes the path checks. This catches what list mode can't see: a dependency name
 //     the process had already bound to some other object before the library was loaded.
-//  6. Version. The installed libhkdfguard1 package must be at least linuxMinimumLibraryVersion, as
-//     dpkg records it (linuxversion.go) - checked before dlopen, so an older release's code never
-//     runs here. The library file carries no version of its own, so one that dpkg has no installed
-//     record of is refused.
+//  6. Version. The installed package must be at least linuxMinimumLibraryVersion, as dpkg records
+//     libhkdfguard1, or else as rpm reports the package that owns the file (linuxversion.go) -
+//     checked before dlopen, so an older release's code never runs here. The library file carries
+//     no version of its own, so one that neither records as installed is refused.
 //
 // The library is not content-pinned: a release's authenticity is verified with Sigstore/cosign when
 // the package is installed, so path integrity is what the loader enforces. The version in rule 6

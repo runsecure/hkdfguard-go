@@ -12,7 +12,8 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
 
 - **The native library 0.9.4 or later** on every host: Linux, macOS and Windows. The loader refuses
   anything older (`native.ErrUntrusted`): its signed version on Windows and macOS, and the
-  installed `libhkdfguard1` package's version, as dpkg records it, on Linux. A library that passes
+  installed package's version on Linux, as dpkg records it (`libhkdfguard1`) or, on an RPM
+  distribution, as rpm reports the package that owns the file (`hkdfguard-libs`). A library that passes
   the version check but lacks a function group fails the call that needs it with
   `hkdfguard.ErrUnsupported`.
 - **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file
@@ -205,6 +206,21 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Fixes
 
+- **Certificate keys refuse MD5 and SHA-1 signatures.** Every key `options/certificate` loads - from
+  a file, the Windows store or the macOS keychain - now fails a signature over an MD5 or SHA-1
+  digest, or TLS 1.0 and 1.1's MD5+SHA1, with `ErrUnsupported`, so TLS negotiates a SHA-2 signature
+  algorithm or fails. Signing with nil options fails the same way rather than panicking.
+- **Windows store RSA session-key decryption is constant-time.** A PKCS #1 v1.5 decryption with a
+  `SessionKeyLen` (crypto/tls's RSA key exchange) now reads its random fallback key before
+  decrypting and chooses between it and the decrypted key without a branch, as
+  `rsa.DecryptPKCS1v15SessionKey` does, so a malformed ciphertext takes the same path as a good one.
+- **RPM installs of the Linux native library load.** The version check read only dpkg's database,
+  so a library from the `hkdfguard-libs` RPM, at `/usr/lib64`, was always refused. Where dpkg has
+  no record, the loader now asks `/usr/bin/rpm` which package owns the file - only if rpm passes
+  the same path checks as the library, with an environment of its own - and accepts
+  `hkdfguard-libs` (SUSE: `libhkdfguard1`) at 0.9.4 or later.
+- **An ELF dependency with an empty name is refused.** The Linux loader's dependency walk accepted
+  a `DT_NEEDED` entry naming nothing, found by a new fuzz target; no linker can load one.
 - **Releases are checked before the tag is pushed, and the attestation covers what `go get`
   downloads.** `scripts/tag-release.sh` now refuses to tag a commit CI hasn't passed, and creates
   annotated tags signed by a key `.github/release-signers` lists (the same key as the .NET and

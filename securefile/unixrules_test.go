@@ -354,7 +354,7 @@ func TestUnixRules_AllowAUserSpaceFilesystem_OnlyWhenATrustedUserServesIt(t *tes
 }
 
 func TestLinuxFilesystem_KnowsRemoteAndUserSpaceFilesystems_AndTakesTheRestAsLocal(t *testing.T) {
-	for magic, name := range map[uint32]string{0x6969: "nfs", 0xff534d42: "cifs", 0xfe534d42: "smb2", 0x01021997: "9p", 0x00c36400: "ceph", 0x786f4256: "vboxsf", 0x6a656a63: "virtiofs"} {
+	for magic, name := range map[uint32]string{0x6969: "nfs", 0xff534d42: "cifs", 0xfe534d42: "smb2", 0x01021997: "9p", 0x00c36400: "ceph", 0x786f4256: "vboxsf", 0x6a656a63: "fakeowner"} {
 		if got := linuxFilesystem(magic); got.kind != filesystemNetwork || got.name != name {
 			t.Errorf("0x%08x: %+v; want the network filesystem %s", magic, got, name)
 		}

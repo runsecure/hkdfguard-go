@@ -46,7 +46,7 @@
 // notarization has been revoked, the dynamic linker's environment, and - after loading - which file
 // the dynamic linker actually mapped. The library must also be release 0.9.4 or later on every
 // platform: its signed version on Windows and macOS, and the installed libhkdfguard1 package's
-// version, as dpkg records it, on Linux. LibraryCapabilities reports which function groups it
+// version, as dpkg (or, on an RPM distribution, rpm) records it, on Linux. LibraryCapabilities reports which function groups it
 // exports; a group missing from a library that passed the version check means a broken install, and
 // a call that needs it fails with hkdfguard.ErrUnsupported.
 //
@@ -58,7 +58,7 @@
 //
 // The Linux library is not content-pinned: a release's authenticity is verified with
 // Sigstore/cosign when the package is installed, so path integrity is what the loader enforces
-// there, and a library dpkg has no installed record of is refused. Any failed check returns an
+// there, and a library neither dpkg nor rpm records as installed is refused. Any failed check returns an
 // error wrapping ErrUntrusted; there is deliberately no fallback and no run-time override.
 //
 // On macOS and Linux the library is loaded through cgo (dlopen), so those builds need

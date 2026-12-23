@@ -213,6 +213,12 @@ func (k *closableKey) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts
 	if k.closed {
 		return nil, ErrClosed
 	}
+	if opts == nil {
+		return nil, fmt.Errorf("%w: signing without options naming the digest's hash", ErrUnsupported)
+	}
+	if err := refuseWeakSigningHash(opts.HashFunc()); err != nil {
+		return nil, err
+	}
 	return k.sign(rand, digest, opts)
 }
 

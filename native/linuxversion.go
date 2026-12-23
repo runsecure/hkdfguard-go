@@ -12,10 +12,12 @@ import (
 //
 // Unlike the Windows and macOS libraries, libhkdfguard.so.1 carries no version of its own that
 // this package can read: the file is installed under its SONAME, and no signature covers it. What
-// records its version is the package manager, so the loader reads it from there - dpkg's status
-// file, which is root's, like the library. A library dpkg has no installed record of (copied into
-// place by hand, or installed by a package manager whose database this package can't read) has
-// no version that can be established, and is refused.
+// records its version is the package manager, so the loader reads it from there: dpkg's status
+// file, which is root's, like the library; or, where dpkg has no record of it, rpm, asked which
+// installed package owns the file (/usr/bin/rpm, run only if it passes the same path checks, with
+// an environment of its own). A library neither has an installed record of (copied into place by
+// hand, or installed by another package manager) has no version that can be established, and is
+// refused.
 
 const (
 	// linuxPackageName is the Debian package that installs the library.
@@ -27,7 +29,33 @@ const (
 	// linuxPackageStatusLimit bounds how much of that file is read. A desktop install's is a few
 	// megabytes.
 	linuxPackageStatusLimit = 256 << 20
+
+	// linuxRPMPath is rpm, asked which package owns the library where dpkg has no record of it.
+	linuxRPMPath = "/usr/bin/rpm"
+
+	// linuxRPMQueryFormat is what rpm prints for each package that owns a file: its name and
+	// version (without the release), one per line.
+	linuxRPMQueryFormat = "%{NAME} %{VERSION}\n"
 )
+
+// linuxRPMPackageNames are the RPM packages that install the library: Fedora-family
+// distributions' hkdfguard-libs, and SUSE's libhkdfguard1 (named after the SONAME).
+var linuxRPMPackageNames = []string{"hkdfguard-libs", linuxPackageName}
+
+// linuxRPMOwnerVersion reads what `rpm --query --file --queryformat linuxRPMQueryFormat` printed for
+// the library: the version of the one package that owns it, when that is one of names. Several
+// owners, another package, or anything that isn't "name version" is no version.
+func linuxRPMOwnerVersion(output string, names []string) (string, bool) {
+	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
+	if len(lines) != 1 {
+		return "", false
+	}
+	fields := strings.Fields(lines[0])
+	if len(fields) != 2 || !slices.Contains(names, fields[0]) {
+		return "", false
+	}
+	return fields[1], true
+}
 
 // linuxMinimumLibraryVersion is the oldest Linux native library release this package loads
 // (major, minor, patch): 0.9.4, the first with native encrypt and decrypt, wrapped-key sessions and
@@ -51,10 +79,16 @@ func linuxPackageArchitecture(goarch string) string {
 // status file - records the libhkdfguard1 package as installed for architecture at
 // linuxMinimumLibraryVersion or later.
 func linuxRequireMinimumVersion(path, architecture string, status []byte) error {
-	minimum := linuxMinimumLibraryVersion
 	text, found := linuxInstalledPackageVersion(status, linuxPackageName, architecture)
+	return linuxRequirePackageVersion(path, architecture, text, found)
+}
+
+// linuxRequirePackageVersion refuses the library at path unless found, and text - its installed
+// package's version, from dpkg or rpm - is linuxMinimumLibraryVersion or later.
+func linuxRequirePackageVersion(path, architecture, text string, found bool) error {
+	minimum := linuxMinimumLibraryVersion
 	if !found {
-		return untrusted("'%s' exists, but dpkg records no installed %s package for %s, so its version can't be established; this package accepts only version %d.%d.%d or later. Install the %s package.",
+		return untrusted("'%s' exists, but neither dpkg nor rpm records it as installed by the %s package for %s (hkdfguard-libs on Fedora-family RPM distributions), so its version can't be established; this package accepts only version %d.%d.%d or later. Install the %s package.",
 			path, linuxPackageName, architecture, minimum[0], minimum[1], minimum[2], linuxPackageName)
 	}
 	version, prerelease, ok := linuxParsePackageVersion(text)

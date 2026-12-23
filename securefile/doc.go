@@ -46,6 +46,14 @@
 //     and so is a FUSE filesystem unless root or a trusted user serves it (on Linux the mount's
 //     user_id in /proc/self/mountinfo; on macOS the user who mounted it).
 //
+// The path itself must be chosen by an administrator - in configuration, or a deployment's
+// environment - never taken from a user. The checks above say whether the file at a path is
+// trusted, not whether the path is the right one, and on Linux the filesystem check is a list of
+// remote types: any type it doesn't name counts as local. A disk image a desktop user has
+// mounted (udisks, under /run/media/<user>), say, keeps the ownership written in it, so its files
+// can show as root's; and a network filesystem missing from the list (BeeGFS, OCFS2) passes as
+// local. Neither matters for a path an administrator chose.
+//
 // Who may read a file is not checked by default: the rules are about who could have written it.
 // KeyFileTrustOptions.RequirePrivateSecrets also refuses a secret file - one ParseTrustedFile reads,
 // such as a private key - that anyone but the administrators, the trusted principals, this

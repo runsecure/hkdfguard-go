@@ -566,8 +566,10 @@ what `ldd` uses) where it would find every library `libhkdfguard.so.1` pulls in;
 same ownership checks, so a dependency found somewhere writable is refused before any of its code
 runs. The Linux library is not content-pinned; verify a release with Sigstore/cosign
 (`gh attestation verify`) before installing it. It carries no version of its own either, so its
-0.9.4 floor is checked against the installed `libhkdfguard1` package's version in dpkg's database
-(`/var/lib/dpkg/status`); a library dpkg has no installed record of is refused.
+0.9.4 floor is checked against the installed package's version: `libhkdfguard1` in dpkg's database
+(`/var/lib/dpkg/status`), or on an RPM distribution the `hkdfguard-libs` (SUSE: `libhkdfguard1`)
+package that owns the file, as `/usr/bin/rpm` reports it - run only if it passes the same path
+checks, with an environment of its own. A library neither records as installed is refused.
 
 Any failed check returns an error wrapping `native.ErrUntrusted` (`native.ErrNotInstalled` when
 nothing is there, `native.ErrUnsupportedPlatform` without cgo or on an unsupported architecture);
@@ -969,7 +971,9 @@ tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert.TLSCertificate()}}
 `Loader.Load`/`LoadContext` validate the options and open a `*certificate.Certificate`: `Leaf()`,
 the DER chain its source gave, and a `crypto.Signer` (a `crypto.Decrypter` too, for RSA) that
 fails with `certificate.ErrClosed` once the certificate is closed; `TLSCertificate()` is all three
-as `crypto/tls` takes them. From a store, the certificate with that subject - compared whole and
+as `crypto/tls` takes them. The key signs SHA-2 digests only, wherever it is held: MD5, SHA-1 and
+TLS 1.0/1.1's MD5+SHA1 fail with `certificate.ErrUnsupported`, so TLS negotiates a SHA-2 signature
+or fails. From a store, the certificate with that subject - compared whole and
 decoded, ignoring case, never as a substring - that is valid now (with its private key, when
 required) and expires last; every other is released. A certificate that isn't valid now, or lacks a
 required key, is refused (`ErrNotValidNow`, `ErrNoPrivateKey`, `ErrNotFound` for a store). The
@@ -1044,6 +1048,12 @@ caller-chosen size limit, read at most one byte past whatever the file reports.
   SMB, 9p, Ceph and the like), a folder shared with a virtual machine's host, a macOS volume
   mounted with ownership ignored, and a FUSE filesystem served by anyone but root or a trusted user
   are refused.
+
+The checks say whether the file at a path is trusted, not whether it is the right path: an
+administrator must choose the path, in configuration or the deployment's environment, never a
+user. On Linux the filesystem check lists remote types, so one it doesn't name counts as local -
+a disk image a desktop user mounted under `/run/media`, whose files can show as root's, or a
+network filesystem missing from the list.
 
 `securefile.KeyFileTrust` names who besides administrators is trusted (Windows SIDs, Unix uids and
 gids); its zero value, `securefile.AdministratorsOnly()`, trusts no one else. Who may *read* a file

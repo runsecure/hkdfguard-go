@@ -13,6 +13,14 @@ import (
 // the dynamic segment and its string table are read, each bounded. Anything malformed is
 // refused: the caller is deciding whether to trust what the file pulled into the process. (Go's
 // debug/elf is not hardened against adversarial input, so it isn't used here.)
+//
+// What the walk doesn't read, and why that is enough here: only DT_NEEDED is followed, not
+// DT_AUXILIARY or DT_FILTER (a filter library's implementation, which glibc loads too), and the
+// dynamic segment is found by its p_offset in the file rather than mapped as the dynamic linker
+// maps it. A file that used those - or a crafted one whose file layout differs from its loaded
+// image - could pull in an object this walk doesn't name. The walk is a cross-check, not the
+// control: it parses only root-owned files that have already passed the path checks, and every
+// object the linker actually mapped is checked afterwards, by its own path (linuxVerifyLoaded).
 
 const (
 	elfHeaderSize        = 64
@@ -248,6 +256,11 @@ func elfReadNeeded(path string, read func(offset int64, count int) ([]byte, bool
 		}
 		if end < 0 {
 			return nil, elfMalformed(path, "a dependency name runs past its string table")
+		}
+		if end == 0 {
+			// No linker can load an object by an empty name, and asking which loaded object
+			// answers to "" could find the main program.
+			return nil, elfMalformed(path, "a dependency has an empty name")
 		}
 		names = append(names, string(table[offset:offset+uint64(end)]))
 	}

@@ -3,8 +3,12 @@
 package native
 
 import (
+	"bytes"
+	"context"
 	"io"
 	"os"
+	"os/exec"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -44,6 +48,61 @@ func linuxReadPackageStatus() ([]byte, error) {
 		return nil, untrusted("'%s' is larger than %d bytes; refusing to read it to find the installed %s package's version.", resolved, linuxPackageStatusLimit, linuxPackageName)
 	}
 	return status, nil
+}
+
+// linuxRPMQueryTimeout bounds rpm's answer: it reads its own database.
+const linuxRPMQueryTimeout = 30 * time.Second
+
+// linuxRPMOutputLimit bounds what rpm may print; a real answer is one short line.
+const linuxRPMOutputLimit = 64 << 10
+
+// linuxRPMVersion asks rpm, at its path, which package owns each of paths - the library's
+// resolved path, and the path it was found at when that differs - and returns the version of the
+// first owned by one of names (linuxRPMOwnerVersion). It returns no version, and no error, on a
+// host with no rpm, or when rpm fails, doesn't answer in time, or no such package owns any of
+// them; an rpm that fails the path checks refuses the load. rpm runs never through a shell, with
+// an environment of its own (no PATH, no HOME, so no ~/.rpmmacros, nothing from this process's),
+// and nothing on its standard input.
+func linuxRPMVersion(rpm string, paths, names []string) (string, bool, error) {
+	resolved, found, err := linuxResolveTrusted(rpm, fileRegular, linuxStatus, linuxReadLink, true)
+	if err != nil || !found {
+		return "", false, err
+	}
+	for _, path := range paths {
+		ctx, cancel := context.WithTimeout(context.Background(), linuxRPMQueryTimeout)
+		command := exec.CommandContext(ctx, resolved, "--query", "--file", "--queryformat", linuxRPMQueryFormat, "--", path)
+		command.Env = []string{"LC_ALL=C"}
+		var output limitedBuffer
+		output.limit = linuxRPMOutputLimit
+		command.Stdout = &output
+		runErr := command.Run()
+		cancel()
+		if runErr != nil || output.exceeded {
+			continue
+		}
+		if version, ok := linuxRPMOwnerVersion(output.String(), names); ok {
+			return version, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// limitedBuffer keeps at most limit bytes of what is written to it, and records that more came.
+type limitedBuffer struct {
+	bytes.Buffer
+	limit    int
+	exceeded bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := b.limit - b.Len(); len(p) > room {
+		b.exceeded = true
+		if room > 0 {
+			b.Buffer.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	return b.Buffer.Write(p)
 }
 
 // The statx fields the checks need.

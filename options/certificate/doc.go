@@ -52,7 +52,11 @@
 //
 // The returned Certificate is idiomatic crypto/tls material: Leaf, the DER chain its source gave,
 // and a crypto.Signer (a crypto.Decrypter too, for RSA) that fails with ErrClosed once the
-// Certificate is closed.
+// Certificate is closed. Whatever holds the key, it signs SHA-2 digests (and Ed25519 messages)
+// only: an MD5 or SHA-1 digest, or TLS 1.0 and 1.1's MD5+SHA1, fails with ErrUnsupported, as
+// collisions in both are practical. A PKCS #1 v1.5 decryption with a SessionKeyLen - crypto/tls's
+// RSA key exchange - gives a random key in place of a malformed one without revealing which, as
+// rsa.DecryptPKCS1v15SessionKey does, from a Windows store key too.
 //
 // It is a module of its own (github.com/runsecure/hkdfguard-go/options/certificate) because it
 // depends on golang.org/x/sys and holds platform-specific code.
