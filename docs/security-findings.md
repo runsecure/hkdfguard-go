@@ -65,7 +65,7 @@ Each batch is about one pull request. The batch is noted against each finding in
 
 | Batch | Findings | Change |
 | --- | --- | --- |
-| I, release pipeline | L7 | Check that a tagged commit is on `main` and passed CI; sign tags; attest the module zip the proxy serves; add a tag ruleset in the repository settings, which needs an administrator. |
+| I, release pipeline | L7 | Check that a tagged commit is on `main` and passed CI; sign tags; attest the module zip the proxy serves; add a tag ruleset in the repository settings, which needs an administrator. **Done in code; the settings are not.** `release.yml`'s `version` job requires the tagged commit on `main`, an annotated tag signed by a key in `main`'s `.github/release-signers` (as in the .NET port, with the same key), and a successful `ci.yml` run on the commit. `publish` runs in a `release` environment and attests the zip `go mod download` builds from git, with its `h1:` hash. That zip was checked byte for byte against proxy.golang.org's for `securefile/v0.9.2`. `tag-release.sh` checks CI before tagging and creates and verifies signed tags. The scripts were tested in a scratch repository: a good key, an unlisted key, a lightweight tag, and a reused tag object. actionlint is clean. The comments are corrected. Still to do in the repository settings: the `v*` and `*/v*` tag ruleset, and optionally reviewers on the `release` environment. These are documented in the README and the workflow header. |
 | J, test-host scripts | L15, L16 | The Linux script refuses symlinks and uses `chgrp -h`; the Windows `-Remove` takes ownership before recursing. **Done**, with the Windows fix through handles instead: taking ownership doesn't revoke a handle the test account already holds, through which it could still turn an empty subfolder into a junction. Each entry is opened without following a link, its final path checked, and deleted through that handle. Not yet run on a Windows host. |
 | K, documentation and certificate algorithms | L12, I1, I3, I12, I19, L22, I24 | Trusted-file paths must be chosen by an administrator; the RPM version source, or drop the lib64 candidate; the ELF walk's limits; multi-file writes aren't atomic as a set; keep the test helper out of production. Code (decision D4): constant-time PKCS#1 v1.5 session-key decryption in the Windows store, and refuse MD5 and SHA-1 digests for signing. Then one more fuzz pass on the ELF, Mach-O and dpkg parsers. |
 
@@ -104,7 +104,7 @@ Low:
 - [x] L4 `ErrInvalidResponse` messages log another secret's name (batch B)
 - [x] L5 Resolver: empty value falls through to a lower-priority provider (batch G; documented, per D2)
 - [x] L6 Resolver: depth 2 or more re-scans values from every provider (batch G)
-- [ ] L7 Release process: tag is live before any check (batch I)
+- [x] L7 Release process: tag is live before any check (batch I; tag ruleset still to set in GitHub)
 - [x] L8 `LoggedError` redaction misses escaped names (batch B)
 - [x] L9 securefile: read permission is never checked (batch E)
 - [x] L10 securefile, Windows: a reader can block or hang the read (batch F; Windows host run pending)

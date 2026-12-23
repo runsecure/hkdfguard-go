@@ -205,6 +205,15 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Fixes
 
+- **Releases are checked before the tag is pushed, and the attestation covers what `go get`
+  downloads.** `scripts/tag-release.sh` now refuses to tag a commit CI hasn't passed, and creates
+  annotated tags signed by a key `.github/release-signers` lists (the same key as the .NET and
+  native ports). `release.yml` refuses a tag that isn't on `main`, isn't signed by such a key, or
+  whose commit has no successful CI run, and publishes from a `release` environment. Its attested
+  archive is now the module zip the Go module proxy serves, built by `go mod download` from git, with
+  its `h1:` hash; it was a `git archive` that for the root module held every nested module, so its
+  hash matched nothing a consumer downloads. The workflow's comments no longer claim it keeps a tag
+  off a failing commit: a pushed tag is live through the module proxy at once.
 - **On Windows, a reader can no longer hang a trusted-file read, and a brief hold is waited out.**
   `securefile.ReadTrustedFile` and `ParseTrustedFile` - the certificate loader, Vault TLS files and
   file-per-secret among them - opened the file in a way any account able to read it could block

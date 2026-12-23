@@ -1166,7 +1166,14 @@ version and are tagged together, at the same commit. `scripts/tag-release.sh` do
 GitHub's `develop` and `main` what is left to do, does the next step, and says what comes after
 it: first a branch pointing every module's requirement on this repository's own modules at
 `VERSION`, for you to merge; then, on `main`, a tag per module, each pushed on its own so each
-starts its own release run.
+starts its own release run. Before it tags, it checks that CI has passed on `main`'s commit (with
+the `gh` CLI, or `GITHUB_TOKEN` for a private repository), and each tag is an annotated tag signed
+with your git signing key, which must be one `main`'s `.github/release-signers` lists.
+
+A pushed tag is published at once: the Go module proxy serves, and the checksum database pins, a
+tag's source the first time anyone asks for it, whatever the release workflow then finds. So the
+checks that keep a bad version from being published are the ones `tag-release.sh` makes before
+it pushes, and who may push a tag at all.
 
 The nested modules keep `replace` directives pointing the root module and `securefile` at their
 directories in this repository, so they build against this commit's code in development and CI. Go
@@ -1175,15 +1182,30 @@ commit, because every module is tagged there.
 
 The **Release** workflow (`release.yml`) runs for each tag:
 
-1. **version**: turns the tag into the module it releases (`scripts/release-tag.sh`). A nested
-   module is refused while its `go.mod` requires a placeholder version of the root module or
-   `securefile`, or has a `replace` other than one of this repository's modules by its own
-   directory.
+1. **version**: refuses a tag whose commit isn't on `main`, that isn't an annotated tag signed by a
+   key `main`'s `.github/release-signers` lists (read from `main`, never from the tag), or whose
+   commit has no successful CI run. Then it turns the tag into the module it releases
+   (`scripts/release-tag.sh`). A nested module is refused while its `go.mod` requires a
+   placeholder version of the root module or `securefile`, or has a `replace` other than one of
+   this repository's modules by its own directory.
 2. **build**: the same `build.yml` CI runs, on every OS.
-3. **publish**: archives the module's source at the tagged commit, attests its build provenance
-   (`gh attestation verify <file> --repo runsecure/hkdfguard-go`), and creates the GitHub Release.
-   Versions `0.x`, and any with a pre-release suffix (`v1.2.0-rc.1`), are published as GitHub
-   pre-releases.
+3. **publish**, in the `release` environment: downloads the module zip from the tagged source as
+   the module proxy builds it (`go mod download` from git, so nested modules are left out, as the
+   proxy leaves them out), attests its build provenance
+   (`gh attestation verify <file> --repo runsecure/hkdfguard-go`), and creates the GitHub Release
+   with the zip, its SHA-256 and its `h1:` hash - the hash `go.sum` records, so you can compare
+   what you downloaded with what was attested. Versions `0.x`, and any with a pre-release suffix
+   (`v1.2.0-rc.1`), are published as GitHub pre-releases.
 
-Unlike the .NET port there is no Azure sign-in and no `release` environment: Go modules are
-source, with nothing to Authenticode-sign. Third-party actions are pinned to full commit SHAs.
+Unlike the .NET port there is no Azure sign-in: Go modules are source, with nothing to
+Authenticode-sign. Third-party actions are pinned to full commit SHAs.
+
+The workflow runs from the tagged commit's own copy of `release.yml`, so its checks catch a
+mistake but not someone who can push tags and edits them out. Two repository settings, which need
+an administrator, are what hold against that:
+
+- **Tag ruleset.** A ruleset (Settings > Rules > Rulesets) for `v*` and `*/v*` tags that restricts
+  creating, updating and deleting them to the people who cut releases. This is the one that
+  matters most, as anyone who can push such a tag publishes that source through the module proxy.
+- **`release` environment.** Restrict it (Settings > Environments) to those tags, and add required
+  reviewers if a person should approve each GitHub Release and attestation.

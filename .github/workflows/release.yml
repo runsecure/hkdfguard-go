@@ -1,17 +1,23 @@
 # Checks and publishes one module as a versioned GitHub Release.
 #
 # A Go module is released by its tag alone: the Go module proxy serves the tagged source, so there
-# is nothing to pack, sign or push to a feed. This workflow makes sure a tag only ever lands on a
-# commit that passes every check, and publishes the module's source archive, its SHA-256 and a
-# build-provenance attestation as the release's assets. Three jobs:
+# is nothing to pack, sign or push to a feed. That also means a pushed tag is live at once: the
+# proxy fetches, serves and (through the checksum database) pins a tag's source the first time
+# anyone asks for it, whatever this workflow then finds. So nothing here can stop a bad tag from
+# being published; it can only refuse to give it a GitHub Release and an attestation, and fail
+# loudly. What keeps a bad tag from being pushed at all is scripts/tag-release.sh, which checks
+# before it tags, and the tag ruleset below. Three jobs:
 #
-#   version  turns the tag into the module it releases (scripts/release-tag.sh); fails on a
-#            malformed tag, or on a nested module whose go.mod requires a placeholder version of
-#            the root module or securefile, or replaces anything but this repository's own modules
-#            with their own directories.
+#   version  refuses a tag that isn't on main, isn't an annotated tag signed by a key main's
+#            .github/release-signers lists, or whose commit has no successful CI run; then turns
+#            the tag into the module it releases (scripts/release-tag.sh), failing on a malformed
+#            tag, or on a nested module whose go.mod requires a placeholder version of the root
+#            module or securefile, or replaces anything but this repository's own modules with
+#            their own directories.
 #   build    build.yml, the same reusable workflow ci.yml runs, on every supported OS.
-#   publish  archives the module's source from the tagged commit, attests its provenance, and
-#            creates the GitHub Release.
+#   publish  in the "release" environment: downloads the module zip from the tagged source as
+#            the module proxy builds it, attests its provenance, and creates the GitHub Release
+#            with the zip, its SHA-256 and its h1: hash (the one go.sum records).
 #
 # Triggered by pushing a version tag:
 #
@@ -36,8 +42,16 @@
 # Any v0.x.y tag, and any tag with a pre-release suffix (v1.2.0-rc.1), is published as a GitHub
 # pre-release.
 #
-# Unlike the .NET port, no Azure sign-in and no "release" environment are needed: there are no
-# binaries to Authenticode-sign.
+# Unlike the .NET port, no Azure sign-in is needed: there are no binaries to Authenticode-sign.
+#
+# Who can release (GitHub settings, not code):
+#   - A tag ruleset (Settings > Rules > Rulesets) for the tags below (v* and */v*) that restricts
+#     creating, updating and deleting them to the people who cut releases. Anyone who can push
+#     such a tag publishes that source through the module proxy, and starts this workflow from the
+#     tagged commit's own copy of this file, so the checks in it are theirs to edit: the ruleset is
+#     the control that holds against that.
+#   - A "release" environment (Settings > Environments) restricted to those tags, with required
+#     reviewers if a person should approve each GitHub Release and attestation.
 name: Release
 
 on:
@@ -80,6 +94,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read # look up the tagged commit's CI runs
     outputs:
       module_dir: ${{ steps.version.outputs.module_dir }}
       module_path: ${{ steps.version.outputs.module_path }}
@@ -91,6 +106,82 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # all branches, so the tagged commit can be placed on main
+
+      # A release is cut from main only. Every later job needs this one, so a tag on any other
+      # commit gets no Release and no attestation. This guards against a tag pushed to the wrong
+      # commit by mistake; it runs from the tagged commit's own copy of this file, so it does not
+      # stop someone who can push tags and edits it out - the tag ruleset is what stops that.
+      - name: Require the tagged commit to be on main
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null \
+            || { echo "::error::origin/main was not fetched, so the tagged commit can't be placed on it"; exit 1; }
+          status=0
+          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main || status=$?
+          if [[ $status == 1 ]]; then
+            echo "::error::Tag $TAG points at $COMMIT, which is not on main. Releases are cut from main only."
+            exit 1
+          fi
+          [[ $status == 0 ]] || { echo "::error::git merge-base failed (exit $status)"; exit 1; }
+          echo "Tag $TAG ($COMMIT) is on main."
+
+      # Signed by a key main lists, as in the .NET port. The tag is fetched again as itself: on a
+      # tag push, checkout can leave it as a plain ref without its tag object, and so without its
+      # signature. The allowed signers come from main, never from the tagged commit, so a tag can't
+      # bring its own key. The token is passed to this one fetch only, since checkout keeps no
+      # credentials.
+      #
+      # verify-tag checks the signature on whatever tag object the ref points at, so two more
+      # checks bind that object to this release: its own "tag" header must name this tag, and it
+      # must resolve to the commit being built. Without them, a new ref pointing at an old
+      # release's signed tag object would pass.
+      - name: Require a tag signed by a release signer
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$auth" \
+            fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          [[ "$(git cat-file -t "refs/tags/$TAG")" == tag ]] \
+            || { echo "::error::$TAG is not an annotated, signed tag"; exit 1; }
+          signers="$RUNNER_TEMP/release-signers"
+          git show refs/remotes/origin/main:.github/release-signers > "$signers" \
+            || { echo "::error::main has no .github/release-signers"; exit 1; }
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$TAG" \
+            || { echo "::error::$TAG is not signed by a key in main's .github/release-signers"; exit 1; }
+          named="$(git cat-file tag "refs/tags/$TAG" | sed -n '/^$/q; s/^tag //p')"
+          [[ "$named" == "$TAG" ]] \
+            || { echo "::error::$TAG points at the signed tag object for '$named', not for $TAG"; exit 1; }
+          [[ "$(git rev-parse --verify "refs/tags/$TAG^{commit}")" == "$COMMIT" ]] \
+            || { echo "::error::$TAG does not resolve to the commit being built ($COMMIT)"; exit 1; }
+          echo "$TAG is signed by a release signer and names $COMMIT."
+
+      # The commit passed CI before it was tagged: scripts/tag-release.sh checks the same before
+      # it tags, which is the check that counts, since the tag is live once pushed.
+      - name: Require a successful CI run on the tagged commit
+        shell: bash
+        env:
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          API: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          runs="$(curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            "$API/repos/$REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$COMMIT&status=success&per_page=1")"
+          count="$(jq -r '.total_count' <<<"$runs")"
+          [[ "$count" =~ ^[0-9]+$ && "$count" -gt 0 ]] \
+            || { echo "::error::$COMMIT has no successful CI run (ci.yml); tag a commit CI has passed"; exit 1; }
+          echo "$COMMIT has $count successful CI run(s)."
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -117,6 +208,7 @@ jobs:
   publish:
     needs: [version, build]
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write     # create the GitHub Release
       id-token: write     # build provenance attestation (signing)
@@ -132,24 +224,40 @@ jobs:
         with:
           persist-credentials: false
 
-      # Exactly the files the module proxy will serve for this tag: the module directory at the
-      # tagged commit, from git, never from the working tree.
-      - name: Archive the module's source
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache: false
+
+      # The module zip the module proxy serves for this tag: the go command builds it from the
+      # tagged source in git, by the same rules the proxy does (nested modules, vendor folders and
+      # files outside the module left out), in a fresh module cache. Its h1: hash is the one go.sum
+      # records, so a consumer can compare what they downloaded with what was attested. GOPRIVATE
+      # keeps this download from asking the checksum database, which records a version once
+      # anyone downloads it through the proxy.
+      - name: Download the module zip
         shell: bash
+        env:
+          GOMODCACHE: ${{ runner.temp }}/modcache
+          GOPROXY: direct
+          GOPRIVATE: github.com/runsecure/hkdfguard-go
         run: |
           set -euo pipefail
           mkdir -p artifacts
           name="$ARTIFACT-$VERSION"
-          if [[ "$MODULE_DIR" == "." ]]; then
-            git archive --format=zip --prefix="$name/" --output="artifacts/$name.zip" HEAD
-          else
-            git archive --format=zip --prefix="$name/" --output="artifacts/$name.zip" HEAD "$MODULE_DIR"
-          fi
+          download="$(cd "$RUNNER_TEMP" && go mod download -json "$MODULE_PATH@$VERSION")"
+          zip="$(jq -r '.Zip' <<<"$download")"
+          sum="$(jq -r '.Sum' <<<"$download")"
+          [[ -f "$zip" && "$sum" == h1:* ]] || { echo "::error::go mod download returned no zip or hash: $download"; exit 1; }
+          cp "$zip" "artifacts/$name.zip"
           (cd artifacts && sha256sum "$name.zip" > "$name.zip.sha256")
-          echo "$MODULE_PATH $VERSION"
+          echo "$MODULE_PATH $VERSION $sum" > "artifacts/$name.zip.h1"
+          cat "artifacts/$name.zip.h1"
           ls -l artifacts
 
-      # Signed, verifiable statement that this exact archive (by SHA-256) was produced by this
+      # Signed, verifiable statement that this exact module zip (by SHA-256) was produced by this
       # workflow, from this commit, in this repository. Verify one with:
       #   gh attestation verify <file> --repo runsecure/hkdfguard-go
       # Attestations need a public repository, or GitHub Enterprise Cloud for a private one.
@@ -174,5 +282,5 @@ jobs:
           fi
           gh release create "$TAG" artifacts/* \
             --title "$MODULE_PATH $VERSION" \
-            --notes "Go module \`$MODULE_PATH\` at \`$VERSION\`: \`go get $MODULE_PATH@$VERSION\`. The attached archive is the module's source at this tag, with its SHA-256 and a build-provenance attestation (\`gh attestation verify <file> --repo $REPOSITORY\`)." \
+            --notes "Go module \`$MODULE_PATH\` at \`$VERSION\`: \`go get $MODULE_PATH@$VERSION\`. The attached zip is the module zip the Go module proxy serves for this tag, with its SHA-256, its \`h1:\` hash (as \`go.sum\` records it) and a build-provenance attestation (\`gh attestation verify <file> --repo $REPOSITORY\`)." \
             --generate-notes "${extra[@]}" --repo "$REPOSITORY"
