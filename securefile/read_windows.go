@@ -3,6 +3,7 @@
 package securefile
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"path/filepath"
@@ -28,8 +29,8 @@ const (
 // was last written (from its handle, so it is this file's and no other's); exercised by the
 // Windows-only real-file tests. noun is what the messages call the file ("key file"). secret marks
 // contents that are themselves secret, which trust's RequirePrivateSecrets holds to who may read
-// them.
-func openOnPlatform(path string, trust KeyFileTrust, noun string, secret bool, consume func(read readFunc, name string, modified time.Time) error) error {
+// them. ctx ends the waits for a file another process holds (whileBusy).
+func openOnPlatform(ctx context.Context, path string, trust KeyFileTrust, noun string, secret bool, consume func(read readFunc, name string, modified time.Time) error) error {
 	trusted, err := trustedPrincipals(trust, canonicalSID, accountName)
 	if err != nil {
 		return err
@@ -54,7 +55,7 @@ func openOnPlatform(path string, trust KeyFileTrust, noun string, secret bool, c
 	}
 	// Opens the drive root, then each folder and the file by its name relative to the folder above
 	// it, never following a link, before a short name is expanded (that follows links).
-	pinned, err := openPinned(full, noun)
+	pinned, err := openPinned(ctx, full, noun)
 	if err != nil {
 		return err
 	}
@@ -150,9 +151,15 @@ const (
 // for writing, and no one can open it for writing while it is held. The folders stay open, without
 // delete sharing, until the caller closes them.
 //
+// Any account that may read the file can also open it without sharing it, or take an opportunistic
+// lock on it. The file's open is tried again a few times while another process holds it either way
+// (whileBusy, until ctx ends), and never waits on such a lock: so such an account can make the read
+// fail with ErrBusy, but can't make it hang. Only RequirePrivateSecrets, or permissions that let no
+// one else read the file, keep that from happening at all.
+//
 // This is what keeps the open from reaching elsewhere, not what makes the location trusted: that is
 // the checks made, through these handles, once the file is open.
-func openPinned(full, noun string) (*pinnedPath, error) {
+func openPinned(ctx context.Context, full, noun string) (*pinnedPath, error) {
 	items := pathPrefixes(full)
 	if len(items) == 0 {
 		return nil, readFailure(full, noun, windows.ERROR_INVALID_NAME)
@@ -166,9 +173,22 @@ func openPinned(full, noun string) (*pinnedPath, error) {
 
 	for i, item := range items {
 		last := i == len(items)-1
-		handle, err := openRelative(pinned.folders[len(pinned.folders)-1], item[strings.LastIndexByte(item, '\\')+1:], last)
+		parent, name := pinned.folders[len(pinned.folders)-1], item[strings.LastIndexByte(item, '\\')+1:]
+		var handle windows.Handle
+		var err error
+		if last {
+			err = whileBusy(ctx, realClock, func() error {
+				handle, err = openRelative(parent, name, true)
+				return err
+			}, busyKindOf)
+		} else {
+			handle, err = openRelative(parent, name, false)
+		}
 		if err != nil {
 			pinned.close()
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return nil, err
+			}
 			if last {
 				return nil, openFailure(full, noun, err)
 			}
@@ -212,9 +232,10 @@ func openDriveRoot(root string) (windows.Handle, error) {
 
 // openRelative opens name in the folder parent holds - the item itself, a reparse point never
 // followed. A folder is opened with folderAccess and folderShare; the file (file true) for
-// sequential reading, with read sharing only. Neither is asked to be a folder or a file, so a link
-// is always opened, and refused, as a link, whatever it points at; only the file is required not
-// to be a folder.
+// sequential reading, with read sharing only, and without waiting on another process's
+// opportunistic lock: that fails with ERROR_OPLOCK_BREAK_IN_PROGRESS once the lock's release has
+// begun. Neither is asked to be a folder or a file, so a link is always opened, and refused, as a
+// link, whatever it points at; only the file is required not to be a folder.
 func openRelative(parent windows.Handle, name string, file bool) (windows.Handle, error) {
 	objectName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
@@ -227,7 +248,7 @@ func openRelative(parent windows.Handle, name string, file bool) (windows.Handle
 	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
 	if file {
 		access, share = windows.GENERIC_READ|windows.SYNCHRONIZE, windows.FILE_SHARE_READ
-		options |= windows.FILE_NON_DIRECTORY_FILE | windows.FILE_SEQUENTIAL_ONLY
+		options |= windows.FILE_NON_DIRECTORY_FILE | windows.FILE_SEQUENTIAL_ONLY | windows.FILE_COMPLETE_IF_OPLOCKED
 	}
 
 	var handle windows.Handle
@@ -237,11 +258,30 @@ func openRelative(parent windows.Handle, name string, file bool) (windows.Handle
 	if err != nil {
 		var ntStatus windows.NTStatus
 		if errors.As(err, &ntStatus) {
+			if ntStatus == windows.STATUS_OPLOCK_BREAK_IN_PROGRESS {
+				// A success code: the file is open, but another process still holds a lock on it.
+				if handle != 0 && handle != windows.InvalidHandle {
+					windows.CloseHandle(handle)
+				}
+				return windows.InvalidHandle, windows.ERROR_OPLOCK_BREAK_IN_PROGRESS
+			}
 			return windows.InvalidHandle, ntStatus.Errno()
 		}
 		return windows.InvalidHandle, err
 	}
 	return handle, nil
+}
+
+// busyKindOf is whether the file's open failed only because another process holds it (whileBusy).
+func busyKindOf(err error) busyKind {
+	switch {
+	case errors.Is(err, windows.ERROR_SHARING_VIOLATION):
+		return sharedBusy
+	case errors.Is(err, windows.ERROR_OPLOCK_BREAK_IN_PROGRESS):
+		return oplockedBusy
+	default:
+		return notBusy
+	}
 }
 
 // folderFailure reports why the drive root or a folder on the path (item) couldn't be opened or
@@ -317,7 +357,11 @@ func openFailure(full, noun string, err error) error {
 	case windows.ERROR_ACCESS_DENIED:
 		return keyFileError(fs.ErrPermission, full, "This account may not read %s '%s' (or it is a folder).", noun, full)
 	case windows.ERROR_SHARING_VIOLATION:
-		return keyFileError(ErrBusy, full, "%s '%s' is open for writing by another process.", capitalized(noun), full)
+		return keyFileError(ErrBusy, full, "%s '%s' is held open by another process, for writing or without sharing it for reading.",
+			capitalized(noun), full)
+	case windows.ERROR_OPLOCK_BREAK_IN_PROGRESS:
+		return keyFileError(ErrBusy, full, "%s '%s' didn't open within %v: another process holds an opportunistic lock on it and hasn't released it.",
+			capitalized(noun), full, oplockWait)
 	default:
 		return keyFileError(err, full, "Could not open %s '%s' (Windows error %d).", noun, full, uint32(errno))
 	}

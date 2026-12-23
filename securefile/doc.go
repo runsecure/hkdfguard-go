@@ -56,5 +56,10 @@
 // (a location that isn't trusted matches both ErrUntrusted and fs.ErrPermission), ErrTooLarge (a
 // file over its limit) or ErrBusy.
 //
+// On Windows any account that may read a file can hold it open without sharing it, or take an
+// opportunistic lock on it, and so fail the read with ErrBusy: it is tried again briefly, and never
+// waits on such a lock without end, but only permissions that let no untrusted account read the
+// file keep it from failing.
+//
 // This module does not depend on, or load, the native library or its loader.
 package securefile

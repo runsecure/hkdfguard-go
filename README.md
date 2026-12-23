@@ -1049,7 +1049,10 @@ administrators, the trusted principals, the process's own account and
 `SecretReaderUnixGroupIDs` / `SecretReaderWindowsPrincipals` may read is refused. A refusal is a
 `*securefile.KeyFileError`, matchable with `errors.Is` against `fs.ErrNotExist`, `fs.ErrPermission`
 (`securefile.ErrUntrusted` for a location that isn't trusted), `securefile.ErrTooLarge` (a file
-over its limit) or `securefile.ErrBusy`. It is its own module because it depends on
+over its limit) or `securefile.ErrBusy`. On Windows any account that may read a file can hold it
+open without sharing it, or take an opportunistic lock on it: the read tries again briefly (for up
+to 5 seconds, or until `ctx` ends, for a lock) and then fails with `ErrBusy` rather than hanging,
+so keep files the service depends on unreadable by untrusted accounts there. It is its own module because it depends on
 `golang.org/x/sys` and holds platform-specific code; it does not load the native library.
 
 ### `integration` (test-only module)

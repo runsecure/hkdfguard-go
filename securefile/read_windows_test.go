@@ -211,7 +211,7 @@ func TestWindowsKeyFile_RefusesAFileAnotherProcessHasOpenForWriting(t *testing.T
 	defer writer.Close()
 
 	_, err = readKeyFile(t, path, trustCurrentUser(t))
-	requireKeyFileError(t, err, ErrBusy, "open for writing by another process")
+	requireKeyFileError(t, err, ErrBusy, "held open by another process")
 }
 
 func TestWindowsKeyFile_RefusesAUncOrDevicePath_WithoutOpeningIt(t *testing.T) {

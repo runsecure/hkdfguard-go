@@ -14,9 +14,10 @@ var (
 	// such a file.
 	ErrUntrusted = errors.New("securefile: file is not trusted")
 
-	// ErrBusy reports a file ReadTrustedFile or ParseTrustedFile reads another process has open for
-	// writing (Windows).
-	ErrBusy = errors.New("securefile: file is open for writing by another process")
+	// ErrBusy reports a file ReadTrustedFile or ParseTrustedFile reads that another process holds
+	// (Windows): open for writing or without sharing it for reading, or under an opportunistic lock
+	// it hasn't released, still, after the read has tried again for a while.
+	ErrBusy = errors.New("securefile: file is held by another process")
 
 	// ErrTooLarge reports a file ReadTrustedFile or ParseTrustedFile refused for being longer than
 	// the most its caller allows.
@@ -39,7 +40,8 @@ var (
 //   - fs.ErrPermission: this account may not read it - or, together with ErrUntrusted, its location
 //     is not trusted (the message says "is not trusted" and names what).
 //   - ErrTooLarge: it is longer than the caller's limit.
-//   - ErrBusy: another process has it open for writing (Windows).
+//   - ErrBusy: another process holds it - open for writing or without sharing it, or under an
+//     opportunistic lock (Windows).
 //   - anything else: the system's own error (a syscall.Errno).
 type KeyFileError struct {
 	// Path is the file's path, as given or as resolved - whichever the message names.

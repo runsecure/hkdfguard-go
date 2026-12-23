@@ -26,13 +26,18 @@ import (
 // trusted; AdministratorsOnly() for no one. maxBytes is the longest file accepted: at most one byte
 // past it is read, whatever the file reports as its length, so a wrong path (a log, a device) can't
 // make it read without end. The read buffer is allocated at that size up front, so keep it close to
-// the largest file expected. ctx is checked before anything is examined, and once the file is read.
+// the largest file expected. ctx is checked before anything is examined, and once the file is read;
+// on Windows it also ends the waits for a file another process holds.
 //
 // It returns the file's contents, which may be empty, in a slice the caller owns. A refusal is a
 // *KeyFileError: fs.ErrNotExist for a file, or a folder on its path, that doesn't exist;
 // fs.ErrPermission (with ErrUntrusted for a location that isn't trusted) for one this account may
-// not read; ErrTooLarge for one longer than maxBytes; ErrBusy for one another process has open for
-// writing (Windows). An empty path, one holding a NUL, or a maxBytes that isn't positive (or is
+// not read; ErrTooLarge for one longer than maxBytes; ErrBusy for one another process holds (Windows):
+// open for writing or without sharing it for reading, still after waits of 25, 50, 100 and 200 ms,
+// or under an opportunistic lock it hasn't released within 5 seconds. Any account that may read a
+// file can hold it either way, so on Windows keep a file the service depends on readable by no
+// untrusted account (or set RequirePrivateSecrets for a secret one). The read is never left waiting
+// on such a lock. An empty path, one holding a NUL, or a maxBytes that isn't positive (or is
 // math.MaxInt) fails with an error wrapping fs.ErrInvalid; a trust naming a Windows principal that
 // can't be trusted, ErrInvalidTrust; a platform other than Windows, Linux or Apple silicon macOS,
 // ErrUnsupportedPlatform.
@@ -74,7 +79,7 @@ func parseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrus
 	if err := checkReadable(ctx, path, trustedFileNoun); err != nil {
 		return result, err
 	}
-	err := openOnPlatform(path, trust, trustedFileNoun, secret, func(read readFunc, name string, _ time.Time) error {
+	err := openOnPlatform(ctx, path, trust, trustedFileNoun, secret, func(read readFunc, name string, _ time.Time) error {
 		return readBounded(read, name, maxBytes, func(contents []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err

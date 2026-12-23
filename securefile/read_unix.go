@@ -3,6 +3,7 @@
 package securefile
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -15,7 +16,7 @@ import (
 // (fstat, so it is this file's and no other's); exercised by the Unix-only real-file tests. noun
 // is what the messages call the file ("key file"). secret marks contents that are themselves
 // secret, which trust's RequirePrivateSecrets holds to who may read them.
-func openOnPlatform(path string, trust KeyFileTrust, noun string, secret bool, consume func(read readFunc, name string, modified time.Time) error) error {
+func openOnPlatform(_ context.Context, path string, trust KeyFileTrust, noun string, secret bool, consume func(read readFunc, name string, modified time.Time) error) error {
 	absolute := path
 	if !strings.HasPrefix(path, "/") {
 		// getcwd(2): already a resolved path (os.Getwd may return $PWD, which can hold links).

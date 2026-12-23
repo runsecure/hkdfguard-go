@@ -197,6 +197,15 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Fixes
 
+- **On Windows, a reader can no longer hang a trusted-file read, and a brief hold is waited out.**
+  `securefile.ReadTrustedFile` and `ParseTrustedFile` - the certificate loader, Vault TLS files and
+  file-per-secret among them - opened the file in a way any account able to read it could block
+  without limit by taking an opportunistic lock on it, and failed at once if it was held open
+  without sharing. The open no longer waits on such a lock (`FILE_COMPLETE_IF_OPLOCKED`) and is
+  tried again for up to 5 seconds while one is held, and after waits of 25, 50, 100 and 200 ms while
+  the file is held without sharing; `ctx` ends either wait. A file still held then fails with
+  `ErrBusy`, whose message (and the sentinel's text) now says the file is *held* by another process
+  rather than open for writing. Keep files the service depends on unreadable by untrusted accounts.
 - **Plain http to `localhost` requires it to resolve to loopback.** The HashiCorp Vault cache and
   pipeline writer allowed an `http` Vault address by the name `localhost` alone. It's now allowed
   for a loopback IP address, or for `localhost` only when every address it resolves to is loopback.
