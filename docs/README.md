@@ -50,7 +50,7 @@ files - is byte-identical between the ports, so one deployment serves both.
 | Reference | [`hkdfguard` tool](reference/cli.md) | Draft (Windows complete; 0.9.4 commands from Linux; macOS pending) |
 | Reference | Native status codes | Draft (in the [`hkdfguard` reference](reference/cli.md#status-codes); full list in `native/status.go`) |
 | Reference | `dek.Options` / configuration schema | Planned |
-| Specification | [The pipeline tool, `hkdfguard-pipeline`](specs/pipeline-tool-v1.md) | Draft for review |
+| Specification | [The pipeline tool, `hkdfguard-pipeline`](specs/pipeline-tool-v2.md) | Draft for review |
 | Reference | API | [pkg.go.dev](https://pkg.go.dev/github.com/runsecure/hkdfguard-go), generated from the doc comments |
 | Explanation | Key hierarchy: KEK, wrapped DEK, native sessions, algorithms | Planned (see the README's *Key concepts*) |
 | Explanation | Threat model and fail-closed behavior | Planned |

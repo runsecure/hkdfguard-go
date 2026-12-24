@@ -1,6 +1,7 @@
 # Specification: the HkdfGuard pipeline tool, version 1
 
-**Status:** Draft for review · **Date:** 2026-12-19
+**Status:** Superseded by [version 2](pipeline-tool-v2.md) on 2026-12-23. Kept for history; do not
+implement it. · **Date:** 2026-12-19
 **Builds on**, in `hkdfguard-native-linux` (the canonical native repository):
 [ADR-0004](../../../hkdfguard-native-linux/docs/adr/0004-signed-ml-kem-dek-delivery.md) and
 [dek-delivery-v1](../../../hkdfguard-native-linux/docs/specs/dek-delivery-v1.md) (signed,
