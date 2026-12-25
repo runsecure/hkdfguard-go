@@ -54,7 +54,7 @@ func TestCollection_AResolvedValueWhoseKeyWasRetired_IsResolvedAgain(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection.Add(source)
+	collection.AddTemplateSource(source)
 	if got := decryptString(t, collection, "conn"); got != "Host=db.internal;Password=s3cret" {
 		t.Fatalf("conn = %q", got)
 	}

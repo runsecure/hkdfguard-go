@@ -33,7 +33,7 @@ func newConnCollection(t *testing.T) (*ResolvingProtectedCacheCollection, *plain
 		"conn", "Host=${host};Password=${password}",
 		"host", "db.internal",
 		"password", "s3cret")
-	return newCollection(t, ResolvingOptions{}).Add(source), source
+	return newCollection(t, ResolvingOptions{}).AddTemplateSource(source), source
 }
 
 func wantConfigurationKeyError(t *testing.T, err error, code ConfigurationKeyErrorCode) {
@@ -109,7 +109,7 @@ func TestCollection_MissingName_IsReportedMissing(t *testing.T) {
 func TestCollection_Sources_AreCheckedInOrder_ForNamesAndItems(t *testing.T) {
 	first := newPlainSource("conn", "${password}", "password", "first")
 	second := newPlainSource("conn", "ignored", "password", "second", "only-second", "${password}")
-	collection := newCollection(t, ResolvingOptions{}).Add(first).Add(second)
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(first).AddTemplateSource(second)
 
 	if got := decryptString(t, collection, "conn"); got != "first" {
 		t.Errorf("conn = %q", got)
@@ -126,7 +126,7 @@ func TestCollection_ValueProviders_SupplyItemsAfterTheSources_GrowingTheBufferWh
 	large := strings.Repeat("x", 5000)
 	source := newPlainSource("conn", "Host=${host};Blob=${blob}", "host", "from-source")
 	collection := newCollection(t, ResolvingOptions{}).
-		Add(source).
+		AddTemplateSource(source).
 		AddValueProvider(newSettingsProvider("host", "ignored", "blob", large))
 
 	if got := decryptString(t, collection, "conn"); got != "Host=from-source;Blob="+large {
@@ -144,7 +144,7 @@ func TestCollection_ValueProviders_AreNotAnsweredByNameOnTheirOwn(t *testing.T) 
 
 func TestCollection_ResolvedValueLongerThanMaxResolvedLength_Fails(t *testing.T) {
 	collection := newCollection(t, ResolvingOptions{MaxResolvedLength: 16}).
-		Add(newPlainSource("conn", "${blob}")).
+		AddTemplateSource(newPlainSource("conn", "${blob}")).
 		AddValueProvider(newSettingsProvider("blob", strings.Repeat("x", 17)))
 
 	_, err := collection.Decrypt(bg, "conn", make([]byte, 64))
@@ -184,7 +184,7 @@ func TestCollection_CustomToken_MarksItems(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := newPlainSource("conn", "Host={{host}};Literal=${host}", "host", "db")
-	collection := newCollection(t, ResolvingOptions{Token: token}).Add(source)
+	collection := newCollection(t, ResolvingOptions{Token: token}).AddTemplateSource(source)
 
 	if got := decryptString(t, collection, "conn"); got != "Host=db;Literal=${host}" {
 		t.Errorf("conn = %q", got)
@@ -192,7 +192,7 @@ func TestCollection_CustomToken_MarksItems(t *testing.T) {
 }
 
 func TestCollection_TemplateNamingAMissingValue_Fails(t *testing.T) {
-	collection := newCollection(t, ResolvingOptions{}).Add(newPlainSource("conn", "${absent}"))
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(newPlainSource("conn", "${absent}"))
 
 	_, err := collection.Decrypt(bg, "conn", make([]byte, 64))
 	wantConfigurationKeyError(t, err, KeyNotFound)
@@ -203,7 +203,7 @@ func TestCollection_TemplateNamingAMissingValue_Fails(t *testing.T) {
 
 func TestCollection_TemplateResolvingToNothing_IsReportedMissing(t *testing.T) {
 	collection := newCollection(t, ResolvingOptions{}).
-		Add(newPlainSource("conn", "${empty}")).
+		AddTemplateSource(newPlainSource("conn", "${empty}")).
 		AddValueProvider(newSettingsProvider("empty", ""))
 
 	if _, ok, err := collection.MaxDecryptedLength(bg, "conn"); ok || err != nil {
@@ -217,8 +217,8 @@ func TestCollection_TemplateResolvingToNothing_IsReportedMissing(t *testing.T) {
 func TestCollection_ASourceError_FailsTheLookup(t *testing.T) {
 	refused := errors.New("access denied")
 	collection := newCollection(t, ResolvingOptions{}).
-		Add(newPlainSource("conn", "${remote}")).
-		Add(failingSource{err: refused})
+		AddTemplateSource(newPlainSource("conn", "${remote}")).
+		AddTemplateSource(failingSource{err: refused})
 
 	if _, err := collection.Decrypt(bg, "conn", make([]byte, 64)); !errors.Is(err, refused) {
 		t.Errorf("Decrypt err = %v", err)
@@ -269,7 +269,7 @@ func TestCollection_LookupAfterTheTemplateWasInvalidated_ResolvesAgain(t *testin
 func TestCollection_Invalidate_ForgetsWhichSourceHoldsAPlainValue(t *testing.T) {
 	first := newPlainSource()
 	second := newPlainSource("password", "second")
-	collection := newCollection(t, ResolvingOptions{}).Add(first).Add(second)
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(first).AddTemplateSource(second)
 	if got := decryptString(t, collection, "password"); got != "second" {
 		t.Fatalf("password = %q", got)
 	}
@@ -353,7 +353,7 @@ func TestCollection_Names_MatchExactly_EvenWhereTheResolvedStoreIgnoresCase(t *t
 		"a!!b", "double ${value}",
 		"app/Db-1", "path ${value}",
 		"value", "v")
-	collection := newCollection(t, ResolvingOptions{}).Add(source)
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(source)
 
 	for _, want := range []struct{ name, value string }{
 		{"Db", "upper v"}, {"db", "lower v"}, {"a!b", "bang v"}, {"aB", "camel v"},
@@ -389,7 +389,7 @@ func TestCollection_RemoteSource_ResolvesWithOneFetchPerSecret(t *testing.T) {
 		"conn", "Host=${app-config#host};Password=${app-config#password}",
 		"app-config", `{"host":"db.internal","password":"s3cret"}`,
 		"plain", "value")
-	collection := newCollection(t, ResolvingOptions{}).Add(remote)
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(remote)
 
 	maxLength, ok, err := collection.MaxDecryptedLength(bg, "conn")
 	if err != nil || !ok {
@@ -487,6 +487,7 @@ func TestCollection_Members_RejectNilArguments(t *testing.T) {
 		f()
 	}
 	wantPanic("Add(nil)", func() { collection.Add(nil) })
+	wantPanic("AddTemplateSource(nil)", func() { collection.AddTemplateSource(nil) })
 	wantPanic("AddValueProvider(nil)", func() { collection.AddValueProvider(nil) })
 }
 
@@ -514,8 +515,8 @@ func TestCollection_AFailureFetchingATemplatesItem_IsRecordedWithoutThatItemsNam
 		}
 		// The name looked up is "conn"; the failure is about the secret its template names.
 		collection := newCollection(t, ResolvingOptions{}).
-			Add(newPlainSource("conn", "Host=db.internal;Password=${prod/Db#Api-Key}")).
-			Add(remote)
+			AddTemplateSource(newPlainSource("conn", "Host=db.internal;Password=${prod/Db#Api-Key}")).
+			AddTemplateSource(remote)
 
 		_, err = collection.Decrypt(bg, "conn", make([]byte, 64))
 		diagnostics.Cache.SetSensitiveLogging(previousLogging)
@@ -543,14 +544,14 @@ func TestCollection_AFailureFetchingATemplatesItem_IsRecordedWithoutThatItemsNam
 	}
 }
 
-func TestCollection_AValuesOnlySource_AnswersItsValuesExactlyAsStored_AndLooksNothingUp(t *testing.T) {
+func TestCollection_APlainSource_AnswersItsValuesExactlyAsStored_AndLooksNothingUp(t *testing.T) {
 	trusted := newPlainSource("password", "s3cret")
 	// Whoever writes here tries to reveal a secret in another source, and stores a real secret
 	// that happens to hold the token's sequences.
 	writable := newPlainSource(
 		"greeting", "hello ${password}",
 		"generated", "a${b}c$${d}")
-	collection := newCollection(t, ResolvingOptions{}).Add(trusted).AddValuesOnly(writable)
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(trusted).Add(writable)
 
 	for name, want := range map[string]string{"greeting": "hello ${password}", "generated": "a${b}c$${d}"} {
 		for range 2 {
@@ -560,26 +561,26 @@ func TestCollection_AValuesOnlySource_AnswersItsValuesExactlyAsStored_AndLooksNo
 		}
 	}
 	if count := trusted.lengthLookupCount("b") + trusted.decryptCount("b") + trusted.decryptCount("password"); count != 0 {
-		t.Errorf("a values-only source's value made the collection look %d things up in another source", count)
+		t.Errorf("a plain source's value made the collection look %d things up in another source", count)
 	}
 }
 
-func TestCollection_ATemplate_MayNameAValueInAValuesOnlySource(t *testing.T) {
+func TestCollection_ATemplate_MayNameAValueInAPlainSource(t *testing.T) {
 	templates := newPlainSource("conn", "Host=db.internal;Password=${password}")
 	// The secret itself holds "${": it is inserted as it is, never resolved again.
 	secrets := newPlainSource("password", "p${x}w")
-	collection := newCollection(t, ResolvingOptions{}).Add(templates).AddValuesOnly(secrets)
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(templates).Add(secrets)
 
 	if got := decryptString(t, collection, "conn"); got != "Host=db.internal;Password=p${x}w" {
 		t.Errorf("conn = %q", got)
 	}
 }
 
-func TestCollection_ValuesOnlySources_KeepTheirPlaceInTheOrder(t *testing.T) {
-	// The first source holding a name answers it, values-only or not.
+func TestCollection_PlainSources_KeepTheirPlaceInTheOrder(t *testing.T) {
+	// The first source holding a name answers it, plain or not.
 	first := newPlainSource("shared", "literal ${password}")
 	second := newPlainSource("shared", "template ${password}", "password", "s3cret")
-	collection := newCollection(t, ResolvingOptions{}).AddValuesOnly(first).Add(second)
+	collection := newCollection(t, ResolvingOptions{}).Add(first).AddTemplateSource(second)
 
 	if got := decryptString(t, collection, "shared"); got != "literal ${password}" {
 		t.Errorf("shared = %q", got)
@@ -591,7 +592,7 @@ func TestCollection_AValueThatIsOnlyAnEscapedItem_ResolvesToTheLiteralText(t *te
 		"literal", "$${not-an-item}",
 		"mixed", "$${literal} and ${host}",
 		"host", "db.internal")
-	collection := newCollection(t, ResolvingOptions{}).Add(source)
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(source)
 
 	for name, want := range map[string]string{"literal": "${not-an-item}", "mixed": "${literal} and db.internal"} {
 		for range 2 {
@@ -602,6 +603,14 @@ func TestCollection_AValueThatIsOnlyAnEscapedItem_ResolvesToTheLiteralText(t *te
 	}
 	if count := source.lengthLookupCount("not-an-item"); count != 0 {
 		t.Errorf("an escaped item was looked up %d times", count)
+	}
+}
+
+func TestCollection_AddValuesOnly_IsAdd(t *testing.T) {
+	collection := newCollection(t, ResolvingOptions{}).AddValuesOnly(newPlainSource("greeting", "hello ${name}", "name", "you"))
+
+	if got := decryptString(t, collection, "greeting"); got != "hello ${name}" {
+		t.Errorf("greeting = %q, want it exactly as stored", got)
 	}
 }
 

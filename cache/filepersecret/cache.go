@@ -177,10 +177,7 @@ func (c *Cache) load(ctx context.Context, name string) (*hkdfguard.KeyTrackingVa
 	telemetry := diagnostics.Cache
 	ctx, span := telemetry.Start(ctx, diagnostics.SpanCachePopulate)
 	defer span.End()
-	if telemetry.SensitiveLoggingEnabled() {
-		telemetry.LogSensitiveOperation(span, diagnostics.SpanCachePopulate, diagnostics.AttrName.String(name))
-		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCachePopulate, name)
-	}
+	telemetry.LogSensitiveOperation(span, diagnostics.SpanCachePopulate, diagnostics.AttrName.String(name))
 
 	value, found, err := c.readValue(ctx, name)
 	if err != nil {
@@ -190,6 +187,10 @@ func (c *Cache) load(ctx context.Context, name string) (*hkdfguard.KeyTrackingVa
 		diagnostics.OperationFailed(ctx, c.logger, diagnostics.SpanCachePopulate, logged)
 		cachevalue.RecordPopulate(ctx, diagnostics.ResultError)
 		return nil, false, err
+	}
+	if telemetry.SensitiveLoggingEnabled() {
+		// Only once the file has been read: a record that says "completed" must not precede the outcome.
+		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCachePopulate, name)
 	}
 	if !found {
 		cachevalue.RecordPopulate(ctx, diagnostics.ResultNotFound)

@@ -327,3 +327,23 @@ func hex4(b []byte) rune {
 	}
 	return r
 }
+
+// HasObject reports whether the JSON object data holds an object at path's member names; always, for
+// an empty path. data must be one whole JSON object (see IsObject). Reads no values.
+func HasObject(data []byte, path []string) bool {
+	i := SkipSpace(data, 0)
+	for _, name := range path {
+		next := -1
+		Members(data, i, func(m Member) bool {
+			if m.NameIs(name) && KindAt(data, m.Start) == Object {
+				next = m.Start
+			}
+			return next < 0
+		})
+		if next < 0 {
+			return false
+		}
+		i = next
+	}
+	return true
+}

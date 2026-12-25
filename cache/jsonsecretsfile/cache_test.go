@@ -603,7 +603,7 @@ func TestSensitiveLogging_LogsThePathAndTheNameOnly_AndDoesntChangeTheResult(t *
 	if n, err := c.Decrypt(t.Context(), "item", result); err != nil || string(result[:n]) != "value" {
 		t.Fatalf("Decrypt = %q, %v", result[:n], err)
 	}
-	want := []string{"hkdfguard.cache.decrypt completed for item.", "hkdfguard.cache.populate completed for " + c.FilePath() + "."}
+	want := []string{"hkdfguard.cache.populate completed for " + c.FilePath() + ".", "hkdfguard.cache.decrypt completed for item."}
 	if got := handler.messages(); !slices.Equal(got, want) {
 		t.Errorf("logged %q; want %q", got, want)
 	}

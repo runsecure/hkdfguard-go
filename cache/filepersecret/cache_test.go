@@ -580,6 +580,15 @@ func TestSensitiveLogging_LogsTheNameOnly_AndDoesntChangeTheResult(t *testing.T)
 	if len(messages) != 1 || messages[0] != "hkdfguard.cache.populate completed for item." {
 		t.Errorf("logged %q; want the one load, by name", messages)
 	}
+
+	// A load that fails is never logged as completed.
+	f.writeRaw("broken", []byte("not a value"))
+	if _, err := c.Decrypt(t.Context(), "broken", make([]byte, 16)); err == nil {
+		t.Fatal("a broken file decrypted")
+	}
+	if messages := handler.messages(); len(messages) != 2 || strings.Contains(messages[1], "completed") {
+		t.Errorf("logged %q; want the failure only", messages)
+	}
 }
 
 func TestLoads_AreCountedBySuccessNotFoundAndError(t *testing.T) {

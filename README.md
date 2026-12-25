@@ -934,7 +934,8 @@ inside any provider's values are resolved too, unless that provider is marked va
 (`AddValuesOnlyValueProvider`, `AddValuesOnlyProtectedCache` or `configurationresolver.ValuesOnly`).
 `configurationresolver.NewResolvingProtectedCacheCollection` is a
 `ProtectedReadOnlyCache` over several sources that resolves a value holding items on its first
-lookup, from those same sources, and keeps the result encrypted under the key ring until
+lookup - when it comes from a source added with `AddTemplateSource`; one added with `Add` is
+answered exactly as stored - from those same sources, and keeps the result encrypted under the key ring until
 `Invalidate` or `Clear`. See
 [Resolve configuration templates from protected caches](docs/how-to/resolve-configuration-templates.md).
 

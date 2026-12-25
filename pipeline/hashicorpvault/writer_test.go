@@ -196,7 +196,7 @@ func TestAVaultError_FailsThePull_WithItsStatusAndErrors(t *testing.T) {
 }
 
 func TestASuccessThatIsntVaultsJSON_IsRefused(t *testing.T) {
-	for _, body := range []string{`[]`, ``, `{"data":`, "not json"} {
+	for _, body := range []string{`[]`, ``, `{"data":`, "not json", `{}`, `{"data":null}`, `{"data":{"data":{"value":"value"}}}`} {
 		t.Run(body, func(t *testing.T) {
 			vault := newFakeVault(t)
 			vault.answer("/v1/secret/data/item", answer{http.StatusOK, body})
@@ -221,7 +221,7 @@ func TestTheClientsRetries_AreUsed(t *testing.T) {
 	vault := newFakeVault(t)
 	vault.answer("/v1/secret/data/item",
 		answer{http.StatusServiceUnavailable, `{"errors":["Vault is sealed"]}`},
-		answer{http.StatusOK, `{"data":{"data":{"value":"value"}}}`})
+		answer{http.StatusOK, `{"data":{"data":{"value":"value"},"metadata":{"version":1}}}`})
 	client := newClient(t, vault.server.URL, func(config *api.Config) {
 		config.MaxRetries, config.MinRetryWait, config.MaxRetryWait = 2, time.Millisecond, time.Millisecond
 	})

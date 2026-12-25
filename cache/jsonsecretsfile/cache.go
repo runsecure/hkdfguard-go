@@ -128,14 +128,14 @@ func (c *Cache) Decrypt(ctx context.Context, name string, result []byte) (int, e
 	telemetry := diagnostics.Cache
 	ctx, span := telemetry.Start(ctx, diagnostics.SpanCacheDecrypt)
 	defer span.End()
-	if telemetry.SensitiveLoggingEnabled() {
-		telemetry.LogSensitiveOperation(span, diagnostics.SpanCacheDecrypt, diagnostics.AttrName.String(name))
-		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCacheDecrypt, name)
-	}
+	telemetry.LogSensitiveOperation(span, diagnostics.SpanCacheDecrypt, diagnostics.AttrName.String(name))
 
 	n, err := c.decrypt(ctx, name, result)
 	if err != nil {
 		diagnostics.RecordError(span, loggedError(err, name))
+	} else if telemetry.SensitiveLoggingEnabled() {
+		// Only once it has: a record that says "completed" must not precede the outcome.
+		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCacheDecrypt, name)
 	}
 	return n, err
 }
@@ -201,10 +201,7 @@ func (c *Cache) load(ctx context.Context) (*map[string]*hkdfguard.KeyTrackingVal
 	telemetry := diagnostics.Cache
 	ctx, span := telemetry.Start(ctx, diagnostics.SpanCachePopulate)
 	defer span.End()
-	if telemetry.SensitiveLoggingEnabled() {
-		telemetry.LogSensitiveOperation(span, diagnostics.SpanCachePopulate, diagnostics.AttrName.String(c.filePath))
-		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCachePopulate, c.filePath)
-	}
+	telemetry.LogSensitiveOperation(span, diagnostics.SpanCachePopulate, diagnostics.AttrName.String(c.filePath))
 
 	values, err := c.readValues(ctx)
 	if err != nil {
@@ -213,6 +210,9 @@ func (c *Cache) load(ctx context.Context) (*map[string]*hkdfguard.KeyTrackingVal
 		diagnostics.OperationFailed(ctx, c.logger, diagnostics.SpanCachePopulate, logged)
 		cachevalue.RecordPopulate(ctx, diagnostics.ResultError)
 		return nil, err
+	}
+	if telemetry.SensitiveLoggingEnabled() {
+		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCachePopulate, c.filePath)
 	}
 	if values == nil {
 		cachevalue.RecordPopulate(ctx, diagnostics.ResultNotFound)

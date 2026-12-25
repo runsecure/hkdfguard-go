@@ -35,16 +35,17 @@ type ResolvingOptions struct {
 // every cache entry is, and kept, so later lookups only decrypt it. A value without items is
 // answered by its source, unchanged. The port of ResolvingProtectedCacheCollection.
 //
-// Templates are trusted. A template's items may name any value in any source, so a source added
-// with Add must be as trusted as the secrets every source can reach: whoever can write a value
-// there can write a template that reveals any of them. Add a source that isn't - one more people
-// can write to, or whose values may themselves hold the token's sequences - with AddValuesOnly:
-// its values are answered exactly as stored and never resolved, though a template from another
-// source may still name them. Items are resolved one level deep: an item
+// Only a template source's values are templates. A template's items may name any value in any
+// source, so whoever can write a template can read, through this application, every secret the
+// application can. AddTemplateSource registers a source whose values are resolved when they hold
+// items: the application's own configuration, written only by its deployment pipeline. Add registers
+// a source whose values are answered exactly as stored and never resolved: a shared secret store
+// whose paths other parties can write, or one whose values may themselves hold the token's
+// sequences. Both kinds answer names and supply a template's items. Items are resolved one level deep: an item
 // whose value is itself a template inserts that template's text unresolved. A value that is a
 // template but names a value no source or provider has fails its lookup with a
 // *ConfigurationKeyError, rather than reporting the name missing. One that resolves to nothing is
-// reported missing, as an empty value can't be cached. A value from an Add source holding no item
+// reported missing, as an empty value can't be cached. A value from a template source holding no item
 // but an escaped start sequence - "$${name}" - is a template too, and resolves to the literal
 // text "${name}".
 //
@@ -68,7 +69,7 @@ type ResolvingProtectedCacheCollection struct {
 
 	mu             sync.RWMutex
 	sources        []hkdfguard.ProtectedReadOnlyCache
-	valuesOnly     []bool // by index in sources: added with AddValuesOnly, so never read as a template
+	templates      []bool // by index in sources: added with AddTemplateSource, so its values may be templates
 	valueProviders []ValueProvider
 
 	resolved resolvedStore
@@ -112,9 +113,11 @@ func (c *ResolvingProtectedCacheCollection) Token() *ConfigurationItemToken { re
 func (c *ResolvingProtectedCacheCollection) MaxResolvedLength() int { return c.maxResolvedLength }
 
 // Add registers source, checked after every source already added - for names and for the items
-// in templates alike - and returns c for chaining. A value in it that holds items is a template,
-// resolved from every source: add only a source as trusted as all of them, and any other with
-// AddValuesOnly. It panics when source is nil.
+// in templates alike - and returns c for chaining. Its values are never templates: each is answered
+// exactly as stored, token sequences and escape sequences included, and nothing in it is looked up
+// anywhere. Use it for a source other parties can write to, such as a shared secret store, and for
+// one whose secrets may themselves contain "${"; see AddTemplateSource for one whose values may be
+// templates. It panics when source is nil.
 func (c *ResolvingProtectedCacheCollection) Add(source hkdfguard.ProtectedReadOnlyCache) *ResolvingProtectedCacheCollection {
 	if source == nil {
 		panic("configurationresolver: ResolvingProtectedCacheCollection.Add was given a nil source")
@@ -122,24 +125,34 @@ func (c *ResolvingProtectedCacheCollection) Add(source hkdfguard.ProtectedReadOn
 	return c.add(source, false)
 }
 
-// AddValuesOnly registers source as Add does - checked in the same order, for names and for the
-// items in templates alike - except that its own values are never templates: each is answered
-// exactly as stored, token sequences and escape sequences included, and nothing in it is looked
-// up anywhere. Use it for a source that whoever writes to shouldn't be able to reveal other
-// sources' secrets through, and for one whose secrets may themselves contain "${". It returns c
-// for chaining, and panics when source is nil.
-func (c *ResolvingProtectedCacheCollection) AddValuesOnly(source hkdfguard.ProtectedReadOnlyCache) *ResolvingProtectedCacheCollection {
+// AddTemplateSource registers source as Add does - checked in the same order, for names and for the
+// items in templates alike - whose values are also templates: one that holds items is resolved on
+// lookup, from every source (this one included) and then every value provider. A template can name
+// any value the application can read, so add this way only a source written by parties trusted with
+// every secret in the collection - the application's own configuration, say - and never a store
+// others can write to. It returns c for chaining, and panics when source is nil.
+func (c *ResolvingProtectedCacheCollection) AddTemplateSource(source hkdfguard.ProtectedReadOnlyCache) *ResolvingProtectedCacheCollection {
 	if source == nil {
-		panic("configurationresolver: ResolvingProtectedCacheCollection.AddValuesOnly was given a nil source")
+		panic("configurationresolver: ResolvingProtectedCacheCollection.AddTemplateSource was given a nil source")
 	}
 	return c.add(source, true)
 }
 
-func (c *ResolvingProtectedCacheCollection) add(source hkdfguard.ProtectedReadOnlyCache, valuesOnly bool) *ResolvingProtectedCacheCollection {
+// AddValuesOnly registers source exactly as Add does.
+//
+// Deprecated: use Add, whose sources are values only.
+func (c *ResolvingProtectedCacheCollection) AddValuesOnly(source hkdfguard.ProtectedReadOnlyCache) *ResolvingProtectedCacheCollection {
+	if source == nil {
+		panic("configurationresolver: ResolvingProtectedCacheCollection.AddValuesOnly was given a nil source")
+	}
+	return c.add(source, false)
+}
+
+func (c *ResolvingProtectedCacheCollection) add(source hkdfguard.ProtectedReadOnlyCache, templates bool) *ResolvingProtectedCacheCollection {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sources = append(c.sources, source)
-	c.valuesOnly = append(c.valuesOnly, valuesOnly)
+	c.templates = append(c.templates, templates)
 	return c
 }
 
@@ -278,12 +291,12 @@ func (c *ResolvingProtectedCacheCollection) snapshot() ([]hkdfguard.ProtectedRea
 	return c.sources, c.valueProviders
 }
 
-// isValuesOnly reports whether the source at index in a snapshot's sources was added with
-// AddValuesOnly. Sources are only ever appended, so an index stays the same source.
-func (c *ResolvingProtectedCacheCollection) isValuesOnly(index int) bool {
+// isTemplateSource reports whether the source at index in a snapshot's sources was added with
+// AddTemplateSource. Sources are only ever appended, so an index stays the same source.
+func (c *ResolvingProtectedCacheCollection) isTemplateSource(index int) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.valuesOnly[index]
+	return c.templates[index]
 }
 
 // locate finds name's value outside the resolved store, resolving and keeping it on the way when
@@ -301,7 +314,7 @@ func (c *ResolvingProtectedCacheCollection) locate(ctx context.Context, name str
 		return locatedMissing, nil, err
 	}
 	source := sources[index]
-	if c.isValuesOnly(index) {
+	if !c.isTemplateSource(index) {
 		// Never read as a template: the source answers, whatever the value holds.
 		return c.remember(name, source, generation), source, nil
 	}

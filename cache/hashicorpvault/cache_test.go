@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -123,7 +124,7 @@ func TestKVVersion1_IsReadAtTheMountsOwnPath(t *testing.T) {
 
 func TestANestedMountPath_AndAnAddressPrefix_AreKept(t *testing.T) {
 	vault := newFakeVault(t)
-	vault.answer("/vault/v1/kv/team-a/data/item", answer{http.StatusOK, `{"data":{"data":{"value":"prefixed"}}}`})
+	vault.answer("/vault/v1/kv/team-a/data/item", answer{http.StatusOK, `{"data":{"data":{"value":"prefixed"},"metadata":{"version":1}}}`})
 	c, err := New(newClient(t, vault.server.URL+"/vault"), newTestRing(t), Options{MountPath: "kv/team-a"})
 	if err != nil {
 		t.Fatal(err)
@@ -259,6 +260,44 @@ func TestNumbersAndBooleans_AreCachedAsTheirText_AndOtherValuesAreMissing(t *tes
 	}
 }
 
+func TestASuccessWithoutVaultsEnvelope_IsAnError_NotAMissingSecret(t *testing.T) {
+	for _, tc := range []struct {
+		version KVVersion
+		path    string
+		body    string
+		missing string
+	}{
+		{V2, "/v1/secret/data/item", `{}`, "data.metadata"},
+		{V2, "/v1/secret/data/item", `{"data":null}`, "data.metadata"},
+		{V2, "/v1/secret/data/item", `{"data":{"data":{"value":"value"}}}`, "data.metadata"},
+		{V2, "/v1/secret/data/item", `{"data":{"data":{"value":"value"},"metadata":null}}`, "data.metadata"},
+		{V1, "/v1/secret/item", `{}`, "data"},
+		{V1, "/v1/secret/item", `{"data":null}`, "data"},
+		{V1, "/v1/secret/item", `{"status":"ok"}`, "data"},
+	} {
+		t.Run(fmt.Sprintf("V%d %s", tc.version, tc.body), func(t *testing.T) {
+			vault := newFakeVault(t)
+			vault.answer(tc.path, answer{http.StatusOK, tc.body})
+			c := newCache(t, vault, Options{KVVersion: tc.version})
+
+			// A collection must stop here, not answer from its next source.
+			var collection cache.Collection
+			collection.Add(c)
+			_, err := collection.Decrypt(t.Context(), "item", make([]byte, 16))
+			if !errors.Is(err, cache.ErrInvalidSecretData) || !strings.Contains(err.Error(), "no '"+tc.missing+"' object") {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+
+	// With the envelope, a secret whose data is null is only missing.
+	vault := newFakeVault(t)
+	vault.answer("/v1/secret/data/item", answer{http.StatusOK, `{"data":{"data":null,"metadata":{"version":2}}}`})
+	if got := decryptString(t, newCache(t, vault, Options{}), "item"); got != "" {
+		t.Fatalf("null data: got %q", got)
+	}
+}
+
 func TestAResponseThatCantBeTrusted_IsRefused(t *testing.T) {
 	for _, body := range []string{"not json", `["value"]`, `{"data":{"data":{"value":"a","value":"b"}}}`} {
 		t.Run(body, func(t *testing.T) {
@@ -302,7 +341,7 @@ func TestAnyOtherAnswer_IsAnError_WithVaultsStatusAndErrors(t *testing.T) {
 	} {
 		t.Run(tc.expected, func(t *testing.T) {
 			vault := newFakeVault(t)
-			vault.answer("/v1/secret/data/item", answer{tc.status, tc.body}, answer{http.StatusOK, `{"data":{"data":{"value":"value"}}}`})
+			vault.answer("/v1/secret/data/item", answer{tc.status, tc.body}, answer{http.StatusOK, `{"data":{"data":{"value":"value"},"metadata":{"version":1}}}`})
 			c := newCache(t, vault, Options{})
 
 			_, err := tryDecrypt(c, "item")
@@ -337,7 +376,7 @@ func TestTheClientsRetries_AreUsed(t *testing.T) {
 	vault.answer("/v1/secret/data/item",
 		answer{http.StatusServiceUnavailable, `{"errors":["Vault is sealed"]}`},
 		answer{http.StatusTooManyRequests, `{"errors":["rate limit quota exceeded"]}`},
-		answer{http.StatusOK, `{"data":{"data":{"value":"value"}}}`})
+		answer{http.StatusOK, `{"data":{"data":{"value":"value"},"metadata":{"version":1}}}`})
 	c := newCache(t, vault, Options{}, func(config *api.Config) {
 		config.MaxRetries, config.MinRetryWait, config.MaxRetryWait = 2, time.Millisecond, time.Millisecond
 	})

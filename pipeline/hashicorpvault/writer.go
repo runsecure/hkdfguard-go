@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/vault/api"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/secretjson"
 	"github.com/runsecure/hkdfguard-go/internal/vaultcheck"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
@@ -65,6 +66,11 @@ type secretStore struct {
 	client     *api.Client
 	readPrefix string   // the engine's read path, before the secret's path: "secret/data/"
 	dataPath   []string // the member names leading to the secret's keys in a response
+
+	// envelopePath leads to the object every success response from Vault has: the data, or for KV
+	// version 2 the secret's metadata. A body without it ({}, {"data":null}, a proxy's own JSON) is
+	// no secret, not one without keys, so a collection doesn't fall through to its next source.
+	envelopePath []string
 }
 
 // New returns a *pipeline.Writer pulling secretNames from one HashiCorp Vault KV secrets engine
@@ -133,9 +139,9 @@ func New(client *api.Client, protector hkdfguard.PipelineDataProtector, secretNa
 	store := &secretStore{client: client}
 	switch options.KVVersion {
 	case 0, V2:
-		store.readPrefix, store.dataPath = mountPath+"/data/", []string{"data", "data"}
+		store.readPrefix, store.dataPath, store.envelopePath = mountPath+"/data/", []string{"data", "data"}, []string{"data", "metadata"}
 	case V1:
-		store.readPrefix, store.dataPath = mountPath+"/", []string{"data"}
+		store.readPrefix, store.dataPath, store.envelopePath = mountPath+"/", []string{"data"}, []string{"data"}
 	default:
 		return nil, invalidArgument("the KV version must be V1 or V2, not %d.", options.KVVersion)
 	}
@@ -199,6 +205,9 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 		return fmt.Errorf("hashicorpvault: reading '%s': %w", name, err)
 	}
 	defer hkdfguard.Wipe(body)
+	if secretjson.IsObject(body) && !secretjson.HasObject(body, s.envelopePath) {
+		return fmt.Errorf("hashicorpvault: reading '%s': %w: the response body has no '%s' object", name, pipeline.ErrInvalidSecretData, strings.Join(s.envelopePath, "."))
+	}
 	if err := secret.ProtectBodyKeys(ctx, body, s.dataPath); err != nil {
 		return fmt.Errorf("hashicorpvault: reading '%s': %w", name, err)
 	}

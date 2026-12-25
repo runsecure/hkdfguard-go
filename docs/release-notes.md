@@ -29,6 +29,18 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
 
 ### Breaking changes
 
+- **`ResolvingProtectedCacheCollection.Add` no longer reads templates.** A source added with `Add` is
+  answered exactly as stored, `${...}` and all, as in the .NET port, so whoever can write a value
+  there can't reveal other secrets through it. Add the source that holds your templates with the new
+  `AddTemplateSource`. `AddValuesOnly` now does what `Add` does, and is deprecated.
+- **A Vault 200 without Vault's data is an error.** The HashiCorp Vault cache and pipeline writer read
+  a success body with no `data` object (KV version 1) or `data.metadata` object (KV version 2) - `{}`,
+  a proxy's own JSON - as a secret with no keys, so a `cache.Collection` answered from a later
+  source. It now fails with `ErrInvalidSecretData`. `cache.CaptureJSONKeysRequiring` does the same
+  for other stores.
+- **The file caches log "completed" (event 1) only once the operation has succeeded**, as the other
+  caches do.
+
 **Removed.** Key wrapping in Go is gone, with everything built on it:
 
 | Removed | Instead |
@@ -150,7 +162,7 @@ ring, err := dek.Build(ctx, dek.Config{
   value is `${db-password}` copies that secret into its own field. `configurationresolver.ValuesOnly`,
   and the builder's `AddValuesOnlyValueProvider` and `AddValuesOnlyProtectedCache`, mark a
   provider whose values are inserted as they are at any depth, as
-  `ResolvingProtectedCacheCollection.AddValuesOnly` does for its sources. The mark holds through a
+  `ResolvingProtectedCacheCollection.Add` does for its sources. The mark holds through a
   `CompositeValueProvider`. The resolver's documentation, and the how-to, now state the rule, and
   that an empty value is missing, so it falls through to the next provider.
 - **`native.ReserveSessionMemory`** makes room for what the Windows native library locks: 28 KiB per

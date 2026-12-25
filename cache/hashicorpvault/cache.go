@@ -70,6 +70,11 @@ type secretStore struct {
 	client     *api.Client
 	readPrefix string   // the engine's read path, before the secret's path: "secret/data/"
 	dataPath   []string // the member names leading to the secret's keys in a response
+
+	// envelopePath leads to the object every success response from Vault has: the data, or for KV
+	// version 2 the secret's metadata. A body without it ({}, {"data":null}, a proxy's own JSON) is
+	// no secret, not one without keys, so a collection doesn't fall through to its next source.
+	envelopePath []string
 }
 
 // New returns a cache.RemoteCache over the secrets in one HashiCorp Vault KV secrets engine - the Go
@@ -88,7 +93,8 @@ type secretStore struct {
 //
 // A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
 // deleted or destroyed, or that has no such key, or whose value there is empty or isn't cached, is
-// reported missing. Any other answer - 403 for a token that is invalid or not allowed to read the
+// reported missing. A 200 without the object Vault always answers with - data, and for KV version 2
+// data.metadata - is an error (cache.ErrInvalidSecretData). Any other answer - 403 for a token that is invalid or not allowed to read the
 // path, a 404 naming an error such as a mount that doesn't exist, 503 while sealed, a redirect that
 // isn't followed - and a read that couldn't be made, is returned as an *Error (ErrVault) carrying
 // Vault's status and errors. Retries, the timeout and the token are the client's: a fetch is one
@@ -97,7 +103,7 @@ type secretStore struct {
 //
 // The secret never becomes a string: the raw response's body is read off the network into a buffer
 // of the cache's own, and each value is unescaped into another and encrypted from there
-// (cache.CaptureJSONKeys); every buffer that held it is zeroed. Error answers, which hold no secret,
+// (cache.CaptureJSONKeysRequiring); every buffer that held it is zeroed. Error answers, which hold no secret,
 // are parsed by the client, which reads an error's body whole: nothing here can bound its size
 // without changing the client, so use a Vault reached over a path you trust, and bound how long a
 // lookup takes with api.Config.Timeout (VAULT_CLIENT_TIMEOUT) or the lookup's context. A 404 means
@@ -143,9 +149,9 @@ func New(client *api.Client, ring hkdfguard.KeyRing, options Options) (*cache.Re
 	store := &secretStore{client: client}
 	switch options.KVVersion {
 	case 0, V2:
-		store.readPrefix, store.dataPath = mountPath+"/data/", []string{"data", "data"}
+		store.readPrefix, store.dataPath, store.envelopePath = mountPath+"/data/", []string{"data", "data"}, []string{"data", "metadata"}
 	case V1:
-		store.readPrefix, store.dataPath = mountPath+"/", []string{"data"}
+		store.readPrefix, store.dataPath, store.envelopePath = mountPath+"/", []string{"data"}, []string{"data"}
 	default:
 		return nil, invalidArgument("the KV version must be V1 or V2, not %d.", options.KVVersion)
 	}
@@ -199,7 +205,7 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 		// The client returns a redirect it didn't follow as an answer, not an error.
 		return vaultError(name, response.StatusCode, nil, nil)
 	}
-	if err := cache.CaptureJSONKeys(response.Body, sink, s.dataPath); err != nil {
+	if err := cache.CaptureJSONKeysRequiring(response.Body, sink, s.dataPath, s.envelopePath); err != nil {
 		return fmt.Errorf("hashicorpvault: reading '%s': %w", name, err)
 	}
 	return nil

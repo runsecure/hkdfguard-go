@@ -152,7 +152,7 @@ secrets, err := configurationresolver.NewResolvingProtectedCacheCollection(ring,
 if err != nil {
 	return err
 }
-secrets.Add(local).Add(vault)
+secrets.AddTemplateSource(local).Add(vault)
 
 maxLength, _, err := secrets.MaxDecryptedLength(ctx, "orders.connection-string")
 if err != nil {
@@ -167,26 +167,26 @@ Items can also come from value providers that are asked after every source, for 
 secret:
 
 ```go
-secrets.Add(local).
+secrets.AddTemplateSource(local).
 	Add(vault).
 	AddValueProvider(configurationresolver.ValueProviderBase{ByteValueProvider: mySettings})
 ```
 
-> **Security:** Any value that holds `${...}`, in any source added with `Add`, is a template, and a
-> template can name any value in any source. So whoever can write to an `Add` source can reveal
-> every source's secrets. Use `Add` only for sources you trust that much, and `AddValuesOnly` for
-> the rest.
+> **Security:** Any value that holds `${...}`, in a source added with `AddTemplateSource`, is a
+> template, and a template can name any value in any source. So whoever can write to a template
+> source can reveal every source's secrets. Use `AddTemplateSource` only for sources you trust that
+> much, such as your application's own configuration, and `Add` for the rest.
 
-`AddValuesOnly` adds a source whose own values are never templates. Each is answered exactly as
-stored, `${` and all, and templates from other sources can still name them:
+`Add` adds a source whose own values are never templates. Each is answered exactly as stored, `${`
+and all, and templates from template sources can still name them:
 
 ```go
-secrets.Add(local).          // holds the templates
-	AddValuesOnly(vault) // holds secrets; nothing in it is ever expanded
+secrets.AddTemplateSource(local). // holds the templates
+	Add(vault)                // holds secrets; nothing in it is ever expanded
 ```
 
-Use it too for a source whose secrets may themselves contain `${`, such as generated passwords.
-In an `Add` source, write `$${name}` for the literal text `${name}`.
+Use `Add` too for a source whose secrets may themselves contain `${`, such as generated passwords.
+In a template source, write `$${name}` for the literal text `${name}`.
 
 Some things to know:
 
@@ -203,8 +203,8 @@ Some things to know:
   even though HkdfGuard's caches otherwise ignore ASCII case.
 - **Resolved values are capped** at `MaxResolvedLength` bytes, 1 MiB by default. A longer one fails
   with `ErrResolvedValueTooLong`. Set it, and the token, through `ResolvingOptions`.
-- **Add every source and provider before the first lookup.** `Add` and `AddValueProvider` panic on
-  nil.
+- **Add every source and provider before the first lookup.** `Add`, `AddTemplateSource` and
+  `AddValueProvider` panic on nil.
 
 ## Values as strings
 
