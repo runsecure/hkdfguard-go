@@ -393,6 +393,44 @@ func TestLinuxEveryValueTheVariableHasHad_IsChecked(t *testing.T) {
 	requireUntrusted(t, verifyEnvironment(linuxStandardHost(), "LD_LIBRARY_PATH", "/usr/lib", "/home/dev/lib"))
 }
 
+func verifySearchPath(executable string, paths elfSearchPaths) error {
+	fs := linuxStandardHost()
+	return linuxVerifyExecutableSearchPath(executable, paths, func(p string, expected fileType) error {
+		_, _, err := fs.resolve(p, expected, true)
+		return err
+	})
+}
+
+func TestLinuxAnExecutablesRPathOfRootControlledDirectories_Passes(t *testing.T) {
+	for _, rpath := range []string{"", "/usr/lib64", "$ORIGIN/../lib64:/usr/lib", "${ORIGIN}", "/opt/not/installed/yet"} {
+		if err := verifySearchPath("/usr/bin/app", elfSearchPaths{rpath: &rpath}); err != nil {
+			t.Errorf("%q: %v", rpath, err)
+		}
+	}
+	if err := verifySearchPath("/home/dev/app", elfSearchPaths{}); err != nil {
+		t.Errorf("no search path: %v", err)
+	}
+}
+
+func TestLinuxAnExecutablesRPathOthersCanWriteTo_IsRefused(t *testing.T) {
+	for rpath, reason := range map[string]string{
+		"/home/dev/lib":          "/home/dev/lib",
+		"/usr/lib:/home/dev/lib": "/home/dev/lib",
+		"$ORIGIN/lib":            "/home/dev/lib",
+		"/usr/lib:":              "working directory",
+		"lib":                    "relative",
+		"/usr/$LIB":              "dynamic string token",
+	} {
+		requireUntrusted(t, verifySearchPath("/home/dev/app", elfSearchPaths{rpath: &rpath}), "/home/dev/app", "DT_RPATH", reason)
+
+		// The linker ignores a DT_RPATH beside a DT_RUNPATH.
+		runpath := "/usr/lib"
+		if err := verifySearchPath("/home/dev/app", elfSearchPaths{rpath: &rpath, runpath: &runpath}); err != nil {
+			t.Errorf("%q beside a DT_RUNPATH: %v", rpath, err)
+		}
+	}
+}
+
 func TestLinuxPreloadingOrAuditingFromRootControlledLocations_Passes(t *testing.T) {
 	cases := [][2]string{
 		{"LD_PRELOAD", "libjemalloc.so.2"}, // a bare name: found by the checked search

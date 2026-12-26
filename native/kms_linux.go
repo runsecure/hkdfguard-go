@@ -78,10 +78,22 @@ func loadPlatformLibrary() (kmsLibrary, error) {
 			"so what the dynamic linker was told to load can't be checked")
 	}
 	environment := linuxReadEnvironment(os.LookupEnv, initial)
-	if err := linuxVerifyEnvironment(environment, func(p string, expected fileType) error {
+	resolveTrusted := func(p string, expected fileType) error {
 		_, _, err := linuxResolveTrusted(p, expected, linuxStatus, linuxReadLink, true)
 		return err
-	}); err != nil {
+	}
+	if err := linuxVerifyEnvironment(environment, resolveTrusted); err != nil {
+		return nil, err
+	}
+	executable, err := os.Readlink("/proc/self/exe")
+	if err != nil {
+		return nil, untrustedCause(err, "Could not tell which executable this process runs, to check its library search path")
+	}
+	searchPaths, err := elfReadSearchPathsFile("/proc/self/exe")
+	if err != nil {
+		return nil, untrustedCause(err, "Could not read this process's executable's library search path")
+	}
+	if err := linuxVerifyExecutableSearchPath(executable, searchPaths, resolveTrusted); err != nil {
 		return nil, err
 	}
 	if err := linuxVerifyBeforeLoading(path, initial); err != nil {

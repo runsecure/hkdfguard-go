@@ -315,14 +315,21 @@ func hasThumbprint(certificate *x509.Certificate, thumbprint string) bool {
 	return subtle.ConstantTimeCompare([]byte(actual), []byte(thumbprint)) == 1
 }
 
-// readCertificates reads the PEM or DER certificates in a trusted file.
-func (l *Loader) readCertificates(ctx context.Context, path string) ([]*x509.Certificate, error) {
+// readCertificates reads the PEM or DER certificates in a trusted file, which setting names. A file
+// that holds a private key too is refused: a combined certificate-and-key file given as the
+// certificate would put the key where nothing says one is. The key belongs in its own file
+// (File.KeyPath), or in the provider.
+func (l *Loader) readCertificates(ctx context.Context, path, setting string) ([]*x509.Certificate, error) {
 	data, err := securefile.ReadTrustedFile(ctx, path, l.trust, maxFileBytes)
 	if err != nil {
 		return nil, err
 	}
+	if holdsPrivateKey(data) {
+		hkdfguard.Wipe(data)
+		return nil, fmt.Errorf("%w: %s holds a private key. Give the certificate alone there, and the key in its own file or provider", ErrInvalidFile, setting)
+	}
 	certificates, err := parseCertificates(data)
-	// A PEM file may hold the private key too. Its certificates are parsed from decoded copies of
+	// A PEM file's certificates are parsed from decoded copies of
 	// their own, so the file's bytes can go; a DER certificate is parsed in place (its Raw is data).
 	if isPEM(data) {
 		hkdfguard.Wipe(data)
@@ -333,10 +340,10 @@ func (l *Loader) readCertificates(ctx context.Context, path string) ([]*x509.Cer
 func (l *Loader) fromFile(ctx context.Context, file *FileOptions, requirePrivateKey bool, password []byte, hasPassword bool) (*Certificate, error) {
 	format, _ := file.format()
 	if format == FormatPKCS12 {
-		return l.fromPKCS12(ctx, file.Path, password, hasPassword)
+		return l.fromPKCS12(ctx, file.Path, password, hasPassword, file.AllowUnprotectedPrivateKey)
 	}
 
-	certificates, err := l.readCertificates(ctx, file.Path)
+	certificates, err := l.readCertificates(ctx, file.Path, "File.Path")
 	if err != nil {
 		return nil, err
 	}
@@ -363,21 +370,23 @@ func (l *Loader) fromFile(ctx context.Context, file *FileOptions, requirePrivate
 	return nil, fmt.Errorf("%w: no certificate in %s is the key's", ErrInvalidFile, file.Path)
 }
 
-func (l *Loader) fromPKCS12(ctx context.Context, path string, password []byte, hasPassword bool) (*Certificate, error) {
+func (l *Loader) fromPKCS12(ctx context.Context, path string, password []byte, hasPassword, allowUnprotected bool) (*Certificate, error) {
 	// The file holds the key - encrypted in a shrouded key bag, or not at all in a plain one - so its
 	// buffer is zeroed once parsed.
 	return securefile.ParseTrustedFile(ctx, path, l.trust, maxFileBytes, func(data []byte) (*Certificate, error) {
-		return parsePKCS12(data, password, hasPassword)
+		return parsePKCS12(data, password, hasPassword, allowUnprotected)
 	})
 }
 
-func parsePKCS12(data, password []byte, hasPassword bool) (*Certificate, error) {
+func parsePKCS12(data, password []byte, hasPassword, allowUnprotected bool) (*Certificate, error) {
 	if !hasPassword {
 		password = nil
 	}
 	// hasPassword, not the password's length: a file given a password must be protected by it, even
-	// an empty one.
-	contents, err := decodeProtectedPKCS12(data, password, hasPassword)
+	// an empty one. One given none - read for its certificate alone, as a key needs one or the other -
+	// must be protected all the same unless AllowUnprotectedPrivateKey is set: without a MAC, whoever
+	// can write the file can swap the certificate.
+	contents, err := decodeProtectedPKCS12(data, password, hasPassword || !allowUnprotected)
 	if err != nil {
 		return nil, err
 	}
@@ -399,6 +408,12 @@ func parsePKCS12(data, password []byte, hasPassword bool) (*Certificate, error) 
 				}
 			}
 			ordered := append([]*x509.Certificate{c}, append(contents.certificates[:i:i], contents.certificates[i+1:]...)...)
+			if !hasPassword && !allowUnprotected {
+				// Read for its certificate alone (validation requires one or the other when the key is
+				// needed), a file that opens with no password protects its key with nothing: left behind.
+				wipeKey(key)
+				return newCertificate(ordered, nil), nil
+			}
 			return newCertificate(ordered, fileKey(key)), nil
 		}
 	}
@@ -411,7 +426,7 @@ func (l *Loader) fromProvider(ctx context.Context, linux *LinuxOpenSSLProviderOp
 		return nil, fmt.Errorf("%w: an OpenSSL provider key (%s) can't be opened by the Go port, which has no OpenSSL binding",
 			ErrUnsupported, linux.provider())
 	}
-	certificates, err := l.readCertificates(ctx, linux.CertificateFile)
+	certificates, err := l.readCertificates(ctx, linux.CertificateFile, "Linux.CertificateFile")
 	if err != nil {
 		return nil, err
 	}

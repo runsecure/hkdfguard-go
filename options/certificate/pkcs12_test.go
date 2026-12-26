@@ -12,6 +12,7 @@ import (
 	"hash"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -408,6 +409,46 @@ func TestAPfxWithNoMAC_IsReadWhenItHasNoPassword(t *testing.T) {
 	}
 	if len(contents.certificates) != 1 || len(contents.keys) != 1 {
 		t.Fatalf("%d certificates, %d keys", len(contents.certificates), len(contents.keys))
+	}
+}
+
+// A file with no password, read for its certificate alone, must be protected all the same unless
+// AllowUnprotectedPrivateKey is set.
+func TestAPfxReadForItsCertificateAlone_MustBeProtected_WithOrWithoutAPassword(t *testing.T) {
+	certificate := selfSigned(t, testKey(), testSubject, -10, 300)
+	loader := loaderFor(newFakePasswords(), platformWindows, nil)
+	for name, pfx := range map[string][]byte{
+		"no MAC, no key":    withoutMAC(t, encodePFX(t, nil, nil, certificate)),
+		"no MAC, plain key": withoutMAC(t, encodePFXWithKeyBag(t, testKey(), nil, true, certificate)),
+		"MAC, plain key":    encodePFXWithKeyBag(t, testKey(), ptr(""), true, certificate),
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeFile(t, "tls.pfx", pfx)
+			_, err := loader.Load(pfxOptions(path, "", false, false), "")
+			if !errors.Is(err, ErrInvalidFile) || !strings.Contains(err.Error(), "AllowUnprotectedPrivateKey") {
+				t.Fatalf("got %v", err)
+			}
+			mustLoad(t, loader, pfxOptions(path, "", true, false))
+		})
+	}
+
+	// Under a MAC, with nothing in the clear but the certificate, it needs no password.
+	protected := writeFile(t, "ca.pfx", encodePFX(t, nil, ptr(""), certificate))
+	mustLoad(t, loader, pfxOptions(protected, "", false, false))
+}
+
+// A key encrypted under the empty password is as good as plaintext: it loads only when
+// AllowUnprotectedPrivateKey is set, and is otherwise left behind.
+func TestAPfxThatOpensWithNoPassword_GivesItsKeyOnlyWhenAllowed(t *testing.T) {
+	certificate := selfSigned(t, testKey(), testSubject, -10, 300)
+	path := writeFile(t, "tls.pfx", encodePFX(t, testKey(), ptr(""), certificate))
+	loader := loaderFor(newFakePasswords(), platformWindows, nil)
+
+	if alone := mustLoad(t, loader, pfxOptions(path, "", false, false)); alone.HasPrivateKey() {
+		t.Error("the key was loaded without AllowUnprotectedPrivateKey")
+	}
+	if allowed := mustLoad(t, loader, pfxOptions(path, "", true, false)); !allowed.HasPrivateKey() {
+		t.Error("the key wasn't loaded with AllowUnprotectedPrivateKey")
 	}
 }
 

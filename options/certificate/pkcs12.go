@@ -94,7 +94,8 @@ func decodePKCS12(data, password []byte) (*pkcs12Contents, error) {
 }
 
 // decodeProtectedPKCS12 is decodePKCS12 for a file that, when protected is set, must be protected
-// by its password - as a PEM key given a password must be encrypted. Such a file fails with
+// by its password, or by the empty one when it has none - as a PEM key given a password must be
+// encrypted. Such a file fails with
 // ErrInvalidFile when it has no integrity MAC, or holds a private key that isn't encrypted: without
 // the MAC, whoever can write the file could put a key and certificate of their own in it without
 // knowing the password, and an unencrypted key is plaintext on disk whatever the password.
@@ -134,8 +135,8 @@ func decodeProtectedPKCS12(data, password []byte, protected bool) (*pkcs12Conten
 		}
 		candidates = [][]byte{chosen}
 	} else if protected {
-		return nil, fmt.Errorf("%w: the PKCS#12 file has no integrity check (MAC), but File.PasswordSecretName names a password for it; "+
-			"re-export it with one, or leave PasswordSecretName unset and set AllowUnprotectedPrivateKey", ErrInvalidFile)
+		return nil, fmt.Errorf("%w: the PKCS#12 file has no integrity check (MAC), so no password protects it; "+
+			"re-export it with one, or leave File.PasswordSecretName unset and set File.AllowUnprotectedPrivateKey", ErrInvalidFile)
 	}
 
 	var lastErr error
@@ -302,8 +303,8 @@ func (c *pkcs12Contents) readSafeContents(der, password []byte, budget *iteratio
 
 		case bag.ID.Equal(oidKeyBag):
 			if refusePlainKeys {
-				return fmt.Errorf("%w: the PKCS#12 file's key isn't encrypted, but File.PasswordSecretName names a password for it; "+
-					"re-export it with an encrypted key, or leave PasswordSecretName unset and set AllowUnprotectedPrivateKey", ErrInvalidFile)
+				return fmt.Errorf("%w: the PKCS#12 file's key isn't encrypted, so no password protects it; "+
+					"re-export it with an encrypted key, or leave File.PasswordSecretName unset and set File.AllowUnprotectedPrivateKey", ErrInvalidFile)
 			}
 			key, err := parsePKCS8(bag.Value.Bytes)
 			if err != nil {

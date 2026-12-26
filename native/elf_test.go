@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -17,6 +18,8 @@ type elfOptions struct {
 	stringTableAddress        *uint64
 	neededOffset              *uint64
 	stringTableSizeAdjustment int
+	rpath, runpath            *string
+	trailingStrings           string
 }
 
 // syntheticELF builds a minimal 64-bit little-endian ELF image: one PT_LOAD mapping the whole file
@@ -42,7 +45,17 @@ func syntheticELF(needed []string, o elfOptions) []byte {
 	for _, offset := range offsets {
 		dynamic = append(dynamic, dyn{1, offset})
 	}
-	stringTableOffset := header + phdrs + (len(needed)+3)*16
+	for _, path := range []struct {
+		tag   int64
+		value *string
+	}{{15, o.rpath}, {29, o.runpath}} {
+		if path.value != nil {
+			dynamic = append(dynamic, dyn{path.tag, uint64(len(strs))})
+			strs = append(append(strs, *path.value...), 0)
+		}
+	}
+	strs = append(strs, o.trailingStrings...)
+	stringTableOffset := header + phdrs + (len(dynamic)+3)*16
 	if !o.withoutStringTable {
 		address := uint64(elfLoadAddress + stringTableOffset)
 		if o.stringTableAddress != nil {
@@ -116,6 +129,59 @@ func TestELF_AnObjectWithNoDependencies_HasNone(t *testing.T) {
 		}
 	}
 }
+
+func TestELF_ReadsTheSearchPaths(t *testing.T) {
+	rpath, runpath := "$ORIGIN/../lib:/opt/lib", "/usr/lib"
+	for _, o := range []elfOptions{{}, {rpath: &rpath}, {runpath: &runpath}, {rpath: &rpath, runpath: &runpath}} {
+		for _, needed := range [][]string{nil, {"libc.so.6"}} {
+			path := filepath.Join(t.TempDir(), "app")
+			if err := os.WriteFile(path, syntheticELF(needed, o), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got, err := elfReadSearchPathsFile(path)
+			if err != nil || !equalText(got.rpath, o.rpath) || !equalText(got.runpath, o.runpath) {
+				t.Errorf("got %v, %v", got, err)
+			}
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "app")
+	if err := os.WriteFile(path, syntheticELF(nil, elfOptions{rpath: &rpath, stringTableSizeAdjustment: -1}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := elfReadSearchPathsFile(path)
+	requireUntrusted(t, err, "DT_RPATH runs past its string table")
+	if _, err := elfReadSearchPathsFile(filepath.Join(t.TempDir(), "absent")); err == nil {
+		t.Error("a missing file was read")
+	}
+}
+
+// An executable that exports many symbols has a string table of many megabytes; only the strings
+// asked for are read, and each is bounded.
+func TestELF_ALargeStringTable_IsRead(t *testing.T) {
+	filler, rpath := strings.Repeat("x", 3<<19), "/opt/"+strings.Repeat("y", 5000)
+	read := func(needed []string, o elfOptions) ([]string, elfSearchPaths, error) {
+		path := filepath.Join(t.TempDir(), "app")
+		if err := os.WriteFile(path, syntheticELF(needed, o), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		file, reader, err := elfOpenReader(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		return elfReadDynamic(path, reader)
+	}
+	// The filler comes last, so the table is large and the names are short.
+	needed, paths, err := read([]string{"libc.so.6"}, elfOptions{rpath: &rpath, trailingStrings: filler})
+	if err != nil || len(needed) != 1 || needed[0] != "libc.so.6" || !equalText(paths.rpath, &rpath) {
+		t.Errorf("got %d names, %v", len(needed), err)
+	}
+	_, _, err = read(nil, elfOptions{rpath: &filler})
+	requireUntrusted(t, err, "DT_RPATH is too long")
+}
+
+func equalText(a, b *string) bool { return a == b || a != nil && b != nil && *a == *b }
 
 func TestELF_AMalformedImage_IsRefused(t *testing.T) {
 	base := func() []byte { return syntheticELF([]string{"x.so"}, elfOptions{}) }

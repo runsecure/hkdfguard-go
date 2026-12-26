@@ -33,6 +33,14 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
   answered exactly as stored, `${...}` and all, as in the .NET port, so whoever can write a value
   there can't reveal other secrets through it. Add the source that holds your templates with the new
   `AddTemplateSource`. `AddValuesOnly` now does what `Add` does, and is deprecated.
+- **A certificate file that also holds a private key is refused.** `File.Path` for a PEM certificate
+  and `Linux.CertificateFile` must hold the certificate alone; a combined file fails with
+  `certificate.ErrInvalidFile`. Put the key in its own file, `File.KeyPath`.
+- **A PKCS#12 file read without a password must be protected too.** With `RequirePrivateKey` false and
+  no `File.PasswordSecretName`, a file with no integrity check (MAC), or with an unencrypted private
+  key in it, used to load. It now fails with `certificate.ErrInvalidFile`, as it already did with a
+  password, unless `File.AllowUnprotectedPrivateKey` is set. As in the .NET port. A key encrypted
+  under the empty password is unprotected too: without that setting, only the certificate is loaded.
 - **A Vault 200 without Vault's data is an error.** The HashiCorp Vault cache and pipeline writer read
   a success body with no `data` object (KV version 1) or `data.metadata` object (KV version 2) - `{}`,
   a proxy's own JSON - as a secret with no keys, so a `cache.Collection` answered from a later
@@ -363,6 +371,12 @@ ring, err := dek.Build(ctx, dek.Config{
   `WriteProtectedSecretFiles(folder, hkdfguard.ReplaceExisting(false))` writes nothing if any of its
   files is already in the folder, so runs sharing it can't replace each other's. See
   [Name the secrets](how-to/deliver-a-dek.md#name-the-secrets).
+- **The Linux native loader checks the executable's own library search path.** An executable with a
+  `DT_RPATH` (and no `DT_RUNPATH`) makes the dynamic linker look there first for the native library's
+  dependencies. Each folder on it must now be one only root can change, or the load is refused.
+- **The Windows native loader refuses an explicitly distrusted certificate**: one in the machine's
+  Untrusted Certificates store (`TRUST_E_EXPLICIT_DISTRUST`), and one reported revoked as
+  `CRYPT_E_REVOKED`, as well as `CERT_E_REVOKED`.
 - **The macOS native loader refuses a library whose notarization Apple has revoked**, as well as
   one whose signing certificate is revoked. A host that can't reach Apple's servers still loads it.
 - **The Linux native loader works on arm64.** On arm64, glibc's dependency listing starts with an

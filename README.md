@@ -557,14 +557,16 @@ way.
 On Windows the same 0.9.4 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL
 with none is refused. Once the signature and its pins have passed, the loader asks WinVerifyTrust
 once more, now checking revocation across the signing chain and allowed to fetch revocation data
-over the network. It refuses the library only when a certificate is definitely revoked; if
-revocation can't be determined (offline, no data), it loads. A host whose network silently drops
-traffic, rather than refusing it, may stall once, on the first load, until that lookup times out.
+over the network. It refuses the library only when a certificate is definitely revoked, or is in
+the machine's Untrusted Certificates store; if revocation can't be determined (offline, no data),
+it loads. A host whose network silently drops traffic, rather than refusing it, may stall once, on
+the first load, until that lookup times out.
 
 On Linux, before loading, the process's own dynamic linker is asked in list mode (`ld.so --list`,
 what `ldd` uses) where it would find every library `libhkdfguard.so.1` pulls in; each must pass the
 same ownership checks, so a dependency found somewhere writable is refused before any of its code
-runs. The Linux library is not content-pinned; verify a release with Sigstore/cosign
+runs. So must every folder on the executable's own `DT_RPATH`, if it has one and no `DT_RUNPATH`. The
+Linux library is not content-pinned; verify a release with Sigstore/cosign
 (`gh attestation verify`) before installing it. It carries no version of its own either, so its
 0.9.4 floor is checked against the installed package's version: `libhkdfguard1` in dpkg's database
 (`/var/lib/dpkg/status`), or on an RPM distribution the `hkdfguard-libs` (SUSE: `libhkdfguard1`)

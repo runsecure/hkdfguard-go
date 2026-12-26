@@ -8,8 +8,8 @@ import (
 )
 
 // Reads the DT_NEEDED entries - the shared libraries an ELF object asks the dynamic linker to load
-// - and the PT_INTERP path - the dynamic linker an executable names - from a 64-bit little-endian
-// ELF file (amd64 and arm64 Linux). Only the ELF header, the program headers, the interpreter path,
+// - its DT_RPATH and DT_RUNPATH search paths, and the PT_INTERP path - the dynamic linker an
+// executable names - from a 64-bit little-endian ELF file (amd64 and arm64 Linux). Only the ELF header, the program headers, the interpreter path,
 // the dynamic segment and its string table are read, each bounded. Anything malformed is
 // refused: the caller is deciding whether to trust what the file pulled into the process. (Go's
 // debug/elf is not hardened against adversarial input, so it isn't used here.)
@@ -36,10 +36,12 @@ const (
 	// elfMaxInterpreterBytes bounds PT_INTERP, a path: PATH_MAX.
 	elfMaxInterpreterBytes = 4096
 
-	elfDTNull   = 0
-	elfDTNeeded = 1
-	elfDTStrTab = 5
-	elfDTStrSz  = 10
+	elfDTNull    = 0
+	elfDTNeeded  = 1
+	elfDTStrTab  = 5
+	elfDTStrSz   = 10
+	elfDTRPath   = 15
+	elfDTRunPath = 29
 )
 
 // elfReadNeededFile returns the DT_NEEDED names of the ELF file at path, in file order.
@@ -66,6 +68,20 @@ func elfOpenReader(path string) (*os.File, func(offset int64, count int) ([]byte
 		n, _ := file.ReadAt(buffer, offset)
 		return buffer, n == count
 	}, nil
+}
+
+// elfSearchPaths is an ELF object's DT_RPATH and DT_RUNPATH, each nil if it has none.
+type elfSearchPaths struct{ rpath, runpath *string }
+
+// elfReadSearchPathsFile returns the search paths of the ELF file at path.
+func elfReadSearchPathsFile(path string) (elfSearchPaths, error) {
+	file, read, err := elfOpenReader(path)
+	if err != nil {
+		return elfSearchPaths{}, err
+	}
+	defer file.Close()
+	_, paths, err := elfReadDynamic(path, read)
+	return paths, err
 }
 
 // elfReadInterpreterFile returns the PT_INTERP path of the ELF file at path - for an executable,
@@ -154,9 +170,17 @@ func elfReadProgramHeaders(path string, read func(offset int64, count int) ([]by
 // elfReadNeeded parses DT_NEEDED names through read (see elfOpenReader). path names the file in
 // errors.
 func elfReadNeeded(path string, read func(offset int64, count int) ([]byte, bool)) ([]string, error) {
+	needed, _, err := elfReadDynamic(path, read)
+	return needed, err
+}
+
+// elfReadDynamic parses the dynamic segment's DT_NEEDED names, in file order, and its DT_RPATH and
+// DT_RUNPATH, through read (see elfOpenReader). path names the file in errors.
+func elfReadDynamic(path string, read func(offset int64, count int) ([]byte, bool)) ([]string, elfSearchPaths, error) {
+	var searchPaths elfSearchPaths
 	programHeaders, programHeaderSize, programHeaderCount, err := elfReadProgramHeaders(path, read)
 	if err != nil {
-		return nil, err
+		return nil, searchPaths, err
 	}
 
 	le := binary.LittleEndian
@@ -171,7 +195,7 @@ func elfReadNeeded(path string, read func(offset int64, count int) ([]byte, bool
 		entry := programHeaders[i*programHeaderSize : (i+1)*programHeaderSize]
 		offset, err := elfOffset(path, le.Uint64(entry[8:]))
 		if err != nil {
-			return nil, err
+			return nil, searchPaths, err
 		}
 		virtualAddress := le.Uint64(entry[16:])
 		fileSize := le.Uint64(entry[32:])
@@ -182,24 +206,25 @@ func elfReadNeeded(path string, read func(offset int64, count int) ([]byte, bool
 		case elfPTDynamic:
 			size, err := elfSize(path, fileSize, "dynamic segment")
 			if err != nil {
-				return nil, err
+				return nil, searchPaths, err
 			}
 			dynamicOffset, dynamicSize = offset, size
 		}
 	}
 
 	if dynamicSize < 0 {
-		return []string{}, nil
+		return []string{}, searchPaths, nil
 	}
 
 	entries, err := elfRead(path, read, dynamicOffset, dynamicSize-dynamicSize%elfDynamicEntrySize, "dynamic segment")
 	if err != nil {
-		return nil, err
+		return nil, searchPaths, err
 	}
 
 	var neededOffsets []uint64
 	var stringTableAddress, stringTableSize uint64
 	var haveAddress, haveSize bool
+	var rpathOffset, runpathOffset *uint64
 	for at := 0; at+elfDynamicEntrySize <= len(entries); at += elfDynamicEntrySize {
 		tag := int64(le.Uint64(entries[at:]))
 		value := le.Uint64(entries[at+8:])
@@ -209,6 +234,10 @@ func elfReadNeeded(path string, read func(offset int64, count int) ([]byte, bool
 		switch tag {
 		case elfDTNeeded:
 			neededOffsets = append(neededOffsets, value)
+		case elfDTRPath:
+			rpathOffset = &value
+		case elfDTRunPath:
+			runpathOffset = &value
 		case elfDTStrTab:
 			stringTableAddress, haveAddress = value, true
 		case elfDTStrSz:
@@ -216,11 +245,11 @@ func elfReadNeeded(path string, read func(offset int64, count int) ([]byte, bool
 		}
 	}
 
-	if len(neededOffsets) == 0 {
-		return []string{}, nil
+	if len(neededOffsets) == 0 && rpathOffset == nil && runpathOffset == nil {
+		return []string{}, searchPaths, nil
 	}
 	if !haveAddress || !haveSize {
-		return nil, elfMalformed(path, "it names dependencies but has no string table")
+		return nil, searchPaths, elfMalformed(path, "it names dependencies or search paths but has no string table")
 	}
 
 	// DT_STRTAB is a virtual address; the PT_LOAD segment containing it maps it to the file.
@@ -232,39 +261,70 @@ func elfReadNeeded(path string, read func(offset int64, count int) ([]byte, bool
 		}
 	}
 	if containing < 0 {
-		return nil, elfMalformed(path, "its string table lies outside every loaded segment")
+		return nil, searchPaths, elfMalformed(path, "its string table lies outside every loaded segment")
 	}
 
 	delta := stringTableAddress - loads[containing].virtualAddress
 	if delta > math.MaxInt64-uint64(loads[containing].offset) {
-		return nil, elfMalformed(path, "a file offset is out of range")
+		return nil, searchPaths, elfMalformed(path, "a file offset is out of range")
 	}
-	size, err := elfSize(path, stringTableSize, "string table")
-	if err != nil {
-		return nil, err
+	// Only the strings asked for are read, each bounded on its own: a big executable's string table
+	// (every symbol it exports) can run to many megabytes.
+	tableOffset := uint64(loads[containing].offset) + delta
+	if stringTableSize > math.MaxInt64-tableOffset {
+		return nil, searchPaths, elfMalformed(path, "a file offset is out of range")
 	}
-	table, err := elfRead(path, read, loads[containing].offset+int64(delta), size, "string table")
-	if err != nil {
-		return nil, err
+	text := func(offset uint64, what string) (string, error) {
+		if offset >= stringTableSize {
+			return "", elfMalformed(path, what+" runs past its string table")
+		}
+		remaining := stringTableSize - offset
+		for count := uint64(256); ; count *= 4 {
+			count = min(count, remaining, elfMaxSegmentBytes)
+			data, err := elfRead(path, read, int64(tableOffset+offset), int(count), "string table")
+			if err != nil {
+				return "", err
+			}
+			if end := bytes.IndexByte(data, 0); end >= 0 {
+				return string(data[:end]), nil
+			}
+			if count == remaining {
+				return "", elfMalformed(path, what+" runs past its string table")
+			}
+			if count == elfMaxSegmentBytes {
+				return "", elfMalformed(path, what+" is too long")
+			}
+		}
 	}
 
 	names := make([]string, 0, len(neededOffsets))
 	for _, offset := range neededOffsets {
-		end := -1
-		if offset < uint64(len(table)) {
-			end = bytes.IndexByte(table[offset:], 0)
+		name, err := text(offset, "a dependency name")
+		if err != nil {
+			return nil, searchPaths, err
 		}
-		if end < 0 {
-			return nil, elfMalformed(path, "a dependency name runs past its string table")
-		}
-		if end == 0 {
+		if name == "" {
 			// No linker can load an object by an empty name, and asking which loaded object
 			// answers to "" could find the main program.
-			return nil, elfMalformed(path, "a dependency has an empty name")
+			return nil, searchPaths, elfMalformed(path, "a dependency has an empty name")
 		}
-		names = append(names, string(table[offset:offset+uint64(end)]))
+		names = append(names, name)
 	}
-	return names, nil
+	if rpathOffset != nil {
+		rpath, err := text(*rpathOffset, "its DT_RPATH")
+		if err != nil {
+			return nil, elfSearchPaths{}, err
+		}
+		searchPaths.rpath = &rpath
+	}
+	if runpathOffset != nil {
+		runpath, err := text(*runpathOffset, "its DT_RUNPATH")
+		if err != nil {
+			return nil, elfSearchPaths{}, err
+		}
+		searchPaths.runpath = &runpath
+	}
+	return names, searchPaths, nil
 }
 
 func elfRead(path string, read func(int64, int) ([]byte, bool), offset int64, count int, what string) ([]byte, error) {
