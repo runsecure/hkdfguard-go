@@ -229,6 +229,9 @@ const (
 	groupWrite = 0o020
 	// otherWrite is S_IWOTH: writable by every other user.
 	otherWrite = 0o002
+	// stickyBit is S_ISVTX: in a directory, only an entry's owner (or the directory's) may rename or
+	// remove it.
+	stickyBit = 0o1000
 	// groupRead is S_IRGRP: readable by the file's group (with a Linux ACL, its mask).
 	groupRead = 0o040
 	// otherRead is S_IROTH: readable by every other user.
@@ -268,6 +271,54 @@ type unixReadLinkFunc func(path string) (target string, ok bool, err error)
 // directory on it is missing, and to ErrUntrusted when a component is not trusted or the path isn't
 // a regular file; an error wrapping fs.ErrInvalid when path is not absolute.
 func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, readLink unixReadLinkFunc) (string, unixFileStatus, error) {
+	return resolveTrustedAs(path, unixRegularFile, trust, getStatus, readLink)
+}
+
+// verifyPrivateFolder fails, with an error wrapping ErrUntrusted, unless the folder at path - absolute
+// and clean - is one only effectiveUser and root can change. It must be owned by one of them,
+// writable by neither its group nor others, with no ACL entry letting anyone else write it, and not a
+// symbolic link: the files would go wherever it points. Every folder above it is held to the same
+// rule, but for a root-owned sticky one (/tmp), where nobody else can rename or remove what the user
+// owns; and a symbolic link on the way is followed only if one of them owns it. Nobody else can then
+// swap the folder, or one above it, between this check and the writes that follow it.
+//
+// The filesystem's kind isn't checked, as resolveTrusted checks it: what is written is ciphertext,
+// which a reader checks again where it is deployed.
+func verifyPrivateFolder(path string, effectiveUser uint32, getStatus unixStatusFunc, readLink unixReadLinkFunc) error {
+	status, found, err := getStatus(path)
+	if err != nil {
+		return err
+	}
+	if found && status.fileType == unixSymbolicLink {
+		return untrustedUnix(path, "it is a symbolic link; write to the folder itself")
+	}
+	trust := NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{effectiveUser}})
+	resolved, _, err := resolveTrustedAs(path, unixDirectory, trust, func(p string) (unixFileStatus, bool, error) {
+		status, found, err := getStatus(p)
+		status.filesystem = unixFilesystem{}
+		if status.fileType == unixDirectory && status.ownerID == 0 && status.mode&stickyBit != 0 {
+			status.mode &^= groupWrite | otherWrite
+			status.aclWriters = nil
+		}
+		return status, found, err
+	}, readLink)
+	if err != nil {
+		return err
+	}
+	// The folder itself has no sticky allowance: it is where the files go.
+	status, found, err = getStatus(resolved)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return keyFileError(fs.ErrNotExist, path, "'%s' was not found.", path)
+	}
+	status.filesystem = unixFilesystem{}
+	return requireTrusted(resolved, status, trust, path)
+}
+
+// resolveTrustedAs is resolveTrusted for a path that must resolve to a wanted: a file or a directory.
+func resolveTrustedAs(path string, wanted unixFileType, trust KeyFileTrust, getStatus unixStatusFunc, readLink unixReadLinkFunc) (string, unixFileStatus, error) {
 	var none unixFileStatus
 	if !strings.HasPrefix(path, "/") {
 		return "", none, fmt.Errorf("securefile: '%s' is not an absolute path: %w", path, fs.ErrInvalid)
@@ -355,8 +406,8 @@ func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, r
 		resolvedStatus = status
 	}
 
-	if resolvedType != unixRegularFile {
-		return "", none, untrustedUnix(path, "it resolves to '%s', which is not a regular file", resolved)
+	if resolvedType != wanted {
+		return "", none, untrustedUnix(path, "it resolves to '%s', which is not a %s", resolved, wanted)
 	}
 	return resolved, resolvedStatus, nil
 }

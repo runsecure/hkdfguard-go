@@ -62,7 +62,8 @@ type Options struct {
 // whole under its name and each member under "name#key" - "Db-Login#password" - all from one call
 // (see cache.RemoteCache). Keys are matched exactly, though secret names aren't.
 //
-// A secret that doesn't exist (404) or whose value is empty is reported missing. Any other failure
+// A secret that doesn't exist (Key Vault's own 404, whose error code is SecretNotFound; any other
+// 404, a proxy's or a gateway's, is a failure) or whose value is empty is reported missing. Any other failure
 // is returned as the Azure SDK's error: an *azcore.ResponseError for a refusal (access denied, a
 // disabled secret), or the credential's or transport's error (no token, the vault unreachable). A
 // response body that isn't one a Get Secret answers with fails with cache.ErrInvalidSecretData,
@@ -150,6 +151,12 @@ type secretStore struct {
 	vaultHost string
 }
 
+// isSecretNotFound reports whether err is Key Vault saying itself that the secret doesn't exist. Any
+// other 404 - a proxy's page, a gateway's error, a wrong host - says nothing about the secret.
+func isSecretNotFound(err *azcore.ResponseError) bool {
+	return err.StatusCode == http.StatusNotFound && err.ErrorCode == "SecretNotFound"
+}
+
 func (secretStore) IsValidName(name string) bool { return IsValidSecretName(name) }
 
 // Fetch reads the secret's current version. The value reaches sink through capturePolicy; what
@@ -159,7 +166,7 @@ func (s secretStore) Fetch(ctx context.Context, name string, sink *cache.SecretS
 	var responseErr *azcore.ResponseError
 	var captureErr *captureError
 	switch {
-	case errors.As(err, &responseErr) && responseErr.StatusCode == http.StatusNotFound:
+	case errors.As(err, &responseErr) && isSecretNotFound(responseErr):
 		return nil // missing: nothing handed over
 	case errors.As(err, &captureErr):
 		return captureErr.err

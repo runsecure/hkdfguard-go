@@ -56,7 +56,8 @@ type Options struct {
 // text. Key Vault compares names ignoring case; so do file names, so two names differing only in
 // case are refused.
 //
-// A secret that doesn't exist (404) or whose value is empty is reported missing
+// A secret that doesn't exist (Key Vault's own 404, whose error code is SecretNotFound; any other
+// 404, a proxy's or a gateway's, is a failure) or whose value is empty is reported missing
 // (pipeline.ErrSecretNotFound). A response body that isn't one a Get Secret answers with, or a JSON
 // object value holding a key twice, fails the pull with pipeline.ErrInvalidSecretData, and isn't
 // retried; one whose id names another secret (ignoring case, as Key Vault does) fails it with
@@ -147,6 +148,12 @@ type secretStore struct {
 	vaultHost string
 }
 
+// isSecretNotFound reports whether err is Key Vault saying itself that the secret doesn't exist. Any
+// other 404 - a proxy's page, a gateway's error, a wrong host - says nothing about the secret.
+func isSecretNotFound(err *azcore.ResponseError) bool {
+	return err.StatusCode == http.StatusNotFound && err.ErrorCode == "SecretNotFound"
+}
+
 func (secretStore) IsValidName(name string) bool { return IsValidSecretName(name) }
 
 // ReadSecret reads the secret's current version. The value reaches secret through capturePolicy;
@@ -160,7 +167,7 @@ func (s secretStore) ReadSecret(ctx context.Context, name string, secret *pipeli
 	var responseErr *azcore.ResponseError
 	var captureErr *captureError
 	switch {
-	case errors.As(err, &responseErr) && responseErr.StatusCode == http.StatusNotFound:
+	case errors.As(err, &responseErr) && isSecretNotFound(responseErr):
 		return nil // missing: nothing handed over
 	case errors.As(err, &captureErr):
 		return captureErr.err

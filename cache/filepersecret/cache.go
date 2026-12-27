@@ -29,6 +29,11 @@ const MaxFileLength = 64 * 1024
 // or no key ring or format provider.
 var ErrInvalidArgument = errors.New("filepersecret: invalid argument")
 
+// ErrAmbiguousName reports a lookup of a name that more than one file in the folder has, ignoring
+// ASCII case. A value is bound to its name ignoring case, so either file would read as the other.
+var ErrAmbiguousName = errors.New("filepersecret: the folder holds more than one file with this name in different cases, " +
+	"each of which would read as the other: remove all but one")
+
 // Options are a Cache's settings; the zero value logs nothing.
 type Options struct {
 	// Logger receives a debug record per loaded name while sensitive logging is enabled
@@ -121,8 +126,9 @@ func IsValidName(name string) bool {
 // It fails with hkdfguard.ErrAuthenticationFailed when the file's value wasn't encrypted for this
 // name, or was altered; with a *securefile.KeyFileError when the file's location isn't trusted
 // (securefile.ErrUntrusted), this account may not read it (fs.ErrPermission) or it is over
-// MaxFileLength (securefile.ErrTooLarge); and with hkdfguard.ErrKeyNotFound when the value's key
-// version isn't in the ring.
+// MaxFileLength (securefile.ErrTooLarge); with ErrAmbiguousName when the folder holds this
+// name in more than one case; and with hkdfguard.ErrKeyNotFound when the value's key version isn't
+// in the ring.
 func (c *Cache) Decrypt(ctx context.Context, name string, result []byte) (int, error) {
 	telemetry := diagnostics.Cache
 	ctx, span := telemetry.Start(ctx, diagnostics.SpanCacheDecrypt)
@@ -205,11 +211,16 @@ func (c *Cache) load(ctx context.Context, name string) (*hkdfguard.KeyTrackingVa
 // file or folder doesn't exist, or the file is empty.
 func (c *Cache) readValue(ctx context.Context, name string) (*hkdfguard.KeyTrackingValue, bool, error) {
 	contents, err := securefile.ReadTrustedFile(ctx, filepath.Join(c.folderPath, name), c.trust, MaxFileLength)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
-	}
-	if err != nil {
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
 		return nil, false, err
+	}
+	// Checked on a miss too: a spelling with no file of its own still matches the others.
+	if err := c.refuseCaseTwins(name); err != nil {
+		return nil, false, err
+	}
+	if missing {
+		return nil, false, nil
 	}
 	encrypted := string(bytes.TrimSpace(contents))
 	if encrypted == "" {
@@ -226,6 +237,35 @@ func (c *Cache) readValue(ctx context.Context, name string) (*hkdfguard.KeyTrack
 		return nil, false, err
 	}
 	return &value, true, nil
+}
+
+// refuseCaseTwins fails with ErrAmbiguousName when the folder holds more than one entry whose name is
+// name ignoring ASCII case, as a filesystem that matches names exactly can. Only names are listed,
+// after the trusted read. A missing folder holds none.
+func (c *Cache) refuseCaseTwins(name string) error {
+	folder, err := os.Open(c.folderPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer folder.Close()
+	entries, err := folder.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	found := 0
+	for _, entry := range entries {
+		// Of one length, as name is ASCII: EqualFold alone would match the Kelvin sign to 'k'.
+		if len(entry) == len(name) && strings.EqualFold(entry, name) {
+			found++
+		}
+	}
+	if found > 1 {
+		return ErrAmbiguousName
+	}
+	return nil
 }
 
 // isReservedDeviceName reports whether Windows reserves name for a device: its stem - what comes

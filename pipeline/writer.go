@@ -236,8 +236,13 @@ func (w *Writer) PullSecrets(ctx context.Context) error {
 // Every file is written inside the folder through an os.Root, so a symbolic link, junction or mount
 // point planted in the folder can't redirect a write outside it, and atomically: to a temporary
 // file beside it, flushed, then renamed over the name, which replaces a planted link rather than
-// writing through it, and leaves the previous file whole if the process stops part-way. The folder
-// path itself is followed as given.
+// writing through it, and leaves the previous file whole if the process stops part-way.
+//
+// The folder must be one only this user and the administrators can change, as
+// securefile.VerifyPrivateFolder checks: on Linux and macOS owned by this user or root and writable by
+// no one else, as every folder above it must be (a root-owned sticky one such as /tmp aside); and
+// nowhere a symbolic link or junction. Otherwise nothing is written and the error wraps
+// securefile.ErrUntrusted.
 //
 // Each file is atomic; the set is not. Files are written one at a time, so a failure or a stop
 // part-way leaves the folder holding some files from this write beside others from an earlier one,
@@ -301,7 +306,8 @@ func (w *Writer) WriteProtectedSecretFiles(folderPath string, options ...hkdfgua
 // given mode 0755 and the file 0644, less the umask. A replaced file is a new file: it keeps the old
 // one's permission bits, but not its owner or any ACL set on it. It fails with ErrInvalidArgument
 // when filePath is empty, and with
-// ErrNotPulled when no pull has completed; and as the filesystem does.
+// ErrNotPulled when no pull has completed; with securefile.ErrUntrusted when its folder isn't one only
+// this user and the administrators can change; and as the filesystem does.
 func (w *Writer) WriteJSONSecrets(filePath string) error {
 	if filePath == "" {
 		return invalidArgument("a file path is required")

@@ -3,7 +3,6 @@ package azurekeyvault
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -515,15 +514,37 @@ func TestAResponseForAnotherSecret_IsRefused_AndNothingIsCached(t *testing.T) {
 	}
 }
 
-// azcore reads an error response's body whole and quotes it; under the client's transport it is cut
-// at errorbody.MaxBytes.
-func TestAnErrorResponsesBody_IsReadOnlyUpToItsLimit(t *testing.T) {
-	c, vault := newCache(t, fakeCredential{}, nil)
-	vault.okStatus = http.StatusInternalServerError
-	vault.rawBody = `{"error":{"code":"Huge","message":"` + strings.Repeat("x", 4*errorbody.MaxBytes) + `"}}`
+// azcore reads an error response's body whole and quotes it; under the client's transport only Key
+// Vault's own error, of at most errorbody.MaxBytes, reaches it.
+func TestAnErrorBodyThatIsntKeyVaults_StaysOutOfTheError(t *testing.T) {
+	for _, body := range []string{
+		`{"value":"S3CRET"}`, `{"error":{"code":"Forbidden"},"value":"S3CRET"}`, "S3CRET",
+		`{"error":{"code":"Huge","message":"S3CRET` + strings.Repeat("x", 4*errorbody.MaxBytes) + `"}}`,
+	} {
+		c, vault := newCache(t, fakeCredential{}, nil)
+		vault.okStatus = http.StatusForbidden
+		vault.rawBody = body
 
-	_, err := c.Decrypt(t.Context(), "item", make([]byte, 16))
-	if err == nil || len(err.Error()) > errorbody.MaxBytes+4096 {
-		t.Fatalf("got an error of %d bytes", len(fmt.Sprint(err)))
+		_, err := c.Decrypt(t.Context(), "item", make([]byte, 16))
+		if err == nil || strings.Contains(err.Error(), "S3CRET") || !strings.Contains(err.Error(), "ResponseWithheld") {
+			t.Errorf("got %.300v", err)
+		}
+	}
+}
+
+// A 404 is a missing secret only when Key Vault says so itself.
+func TestA404ThatIsNotKeyVaults_IsAFailure(t *testing.T) {
+	for _, body := range []string{
+		"<html><body><h1>404 Not Found</h1></body></html>", `{"message":"SecretNotFound"}`, `{"code":"SecretNotFound"}`,
+		`{"error":{"code":"ResourceNotFound","message":"No such host."}}`,
+	} {
+		c, vault := newCache(t, fakeCredential{}, nil)
+		vault.okStatus = http.StatusNotFound
+		vault.rawBody = body
+
+		var responseErr *azcore.ResponseError
+		if _, err := c.Decrypt(t.Context(), "item", make([]byte, 16)); !errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: got %v", body, err)
+		}
 	}
 }

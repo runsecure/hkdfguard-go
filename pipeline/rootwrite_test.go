@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
 // outside is a file and a folder outside the folder a test writes to, which no write may change.
@@ -75,6 +77,36 @@ func requireOnlyFiles(t *testing.T, folder string, want ...string) {
 	}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Errorf("the folder holds %v; want %v (no temporary file left behind)", names, want)
+	}
+}
+
+func TestAFolderOthersCanWrite_OrALink_IsRefused_AndNothingIsWritten(t *testing.T) {
+	folder := filepath.Join(t.TempDir(), "secrets")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := folder + "-link"
+	if err := os.Symlink(folder, link); err != nil {
+		t.Skip(err)
+	}
+	refused := []string{link}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(folder, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		refused = append(refused, folder)
+	}
+	w := pulledWriter(map[string]string{"item": "encrypted"})
+	for _, path := range refused {
+		if err := w.WriteProtectedSecretFiles(path); !errors.Is(err, securefile.ErrUntrusted) {
+			t.Errorf("%s: got %v", path, err)
+		}
+		if err := w.WriteJSONSecrets(filepath.Join(path, "secrets.json")); !errors.Is(err, securefile.ErrUntrusted) {
+			t.Errorf("%s: got %v", path, err)
+		}
+	}
+	if entries, err := os.ReadDir(folder); err != nil || len(entries) != 0 {
+		t.Errorf("the folder holds %v, %v", entries, err)
 	}
 }
 

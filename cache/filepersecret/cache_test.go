@@ -438,6 +438,25 @@ func TestAFileCopiedUnderAnotherName_FailsAuthentication(t *testing.T) {
 	requireFailure(t, f.newCache(), "reader", hkdfguard.ErrAuthenticationFailed)
 }
 
+func TestFilesWhoseNamesDifferOnlyInCase_AreRefused(t *testing.T) {
+	f := newFixture(t)
+	f.write("db-password", "one")
+	if _, err := os.Stat(f.path("DB-Password")); err == nil {
+		t.Skip("this folder's filesystem ignores case")
+	}
+	f.write("DB-Password", "two")
+	f.write("other", "v")
+	c := f.newCache()
+
+	for _, name := range []string{"db-password", "DB-Password", "DB-PASSWORD"} {
+		requireFailure(t, c, name, ErrAmbiguousName)
+	}
+	mustGet(t, c, "other", "v")
+
+	f.remove("DB-Password")
+	mustGet(t, c, "db-password", "one")
+}
+
 func TestAFileThatFailsAuthentication_IsntCached_SoAFixedFileIsReadNextTime(t *testing.T) {
 	f := newFixture(t)
 	f.write("admin", "secret")
