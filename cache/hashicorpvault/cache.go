@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/vault/api"
 
@@ -62,6 +63,10 @@ type Options struct {
 	// Logger receives a debug record per fetched secret path while sensitive logging is enabled
 	// (diagnostics.Cache), and an error record per failed read; nil logs nothing.
 	Logger *slog.Logger
+
+	// MissLifetime is how long a secret or key the store doesn't have is remembered as missing; see
+	// cache.RemoteOptions. cache.DefaultMissLifetime (5 seconds) when zero, not at all when negative.
+	MissLifetime time.Duration
 }
 
 // secretStore is the cache.SecretStore over one KV engine, reached through the application's
@@ -155,7 +160,7 @@ func New(client *api.Client, ring hkdfguard.KeyRing, options Options) (*cache.Re
 	default:
 		return nil, invalidArgument("the KV version must be V1 or V2, not %d.", options.KVVersion)
 	}
-	return cache.NewRemote(ring, store, cache.RemoteOptions{Matching: cache.Exact, DefaultKey: key, Logger: options.Logger})
+	return cache.NewRemote(ring, store, cache.RemoteOptions{Matching: cache.Exact, DefaultKey: key, MissLifetime: options.MissLifetime, Logger: options.Logger})
 }
 
 // IsValidSecretName reports whether name is a secret's path: '/'-separated segments of ASCII

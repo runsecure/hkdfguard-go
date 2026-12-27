@@ -152,7 +152,7 @@ func TestAKeyValueSecret_IsCachedWholeAndByKey_FromOneCall_AndTheSdkNeverSeesIt(
 	}
 	missing(t, c, "prod/app#port") // another secret
 
-	wantGets(t, fake, "prod/App", "prod/app", "prod/app")
+	wantGets(t, fake, "prod/App", "prod/app")
 	if out := client.outputs[0]; aws.ToString(out.SecretString) != "" {
 		t.Fatalf("the output holds the secret: %q", aws.ToString(out.SecretString))
 	}
@@ -202,8 +202,21 @@ func TestNamesDifferingOnlyInCase_AreDifferentSecrets_AndDifferentEntries(t *tes
 	wantGets(t, fake, "prod/Db", "prod/db", "PROD/DB")
 }
 
-func TestAMissingSecret_IsReportedMissing_AndIsLookedUpAgainUntilItExists(t *testing.T) {
+func TestAMissingSecret_IsReportedMissing_AndIsRememberedForAWhile(t *testing.T) {
 	c, fake := newCache(t)
+
+	missing(t, c, "later")
+	fake.setString("later", "now here")
+	missing(t, c, "later")
+	wantGets(t, fake, "later")
+}
+
+func TestAMissingSecret_IsLookedUpAgainUntilItExists_WhenMissesArentRemembered(t *testing.T) {
+	fake := newFakeSecretsManager(t)
+	c, err := New(fake.client(), newRing(t), Options{MissLifetime: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if n, err := c.Decrypt(t.Context(), "later", make([]byte, 16)); n != 0 || err != nil {
 		t.Fatalf("%d, %v; want 0, nil", n, err)

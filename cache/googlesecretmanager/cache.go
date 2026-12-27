@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"time"
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
@@ -50,6 +51,10 @@ type Options struct {
 	// logging is enabled (diagnostics.Cache), and an error record per failed fetch; see
 	// cache.RemoteOptions. It is the cache's logger, never given to the client.
 	Logger *slog.Logger
+
+	// MissLifetime is how long a secret or key the store doesn't have is remembered as missing; see
+	// cache.RemoteOptions. cache.DefaultMissLifetime (5 seconds) when zero, not at all when negative.
+	MissLifetime time.Duration
 }
 
 // newClient makes the Secret Manager client New uses: gRPC unless rest, with
@@ -153,7 +158,7 @@ func newCacheWithClient(client secretClient, projectID string, ring hkdfguard.Ke
 		client:      client,
 		projectID:   projectID,
 		callOptions: []gax.CallOption{gax.WithGRPCOptions(grpc.ForceCodecV2(receiveBufferScrubber{}))},
-	}, cache.RemoteOptions{Matching: cache.Exact, Logger: options.Logger})
+	}, cache.RemoteOptions{Matching: cache.Exact, MissLifetime: options.MissLifetime, Logger: options.Logger})
 }
 
 // IsValidSecretName reports whether Secret Manager accepts name as a secret ID: 1-255 ASCII letters,

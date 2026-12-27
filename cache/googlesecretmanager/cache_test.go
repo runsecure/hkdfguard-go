@@ -135,8 +135,23 @@ func TestNamesDifferingOnlyInCase_AreDifferentSecrets_AndDifferentEntries(t *tes
 	}
 }
 
-func TestAMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists(t *testing.T) {
+func TestAMissingSecret_ReturnsZero_AndIsRememberedForAWhile(t *testing.T) {
 	c, fake, _ := newCache(t)
+
+	for range 2 {
+		if got := decryptString(t, c, "later"); got != "" {
+			t.Fatalf("got %q", got)
+		}
+		fake.setString("later", "now here")
+	}
+	if len(fake.accessed()) != 1 {
+		t.Errorf("accesses %v", fake.accessed())
+	}
+}
+
+func TestAMissingSecret_IsLookedUpAgainUntilItExists_WhenMissesArentRemembered(t *testing.T) {
+	fake := newFakeSecretManager()
+	c := newCacheOver(t, &stubClient{fake: fake}, Options{MissLifetime: -1})
 
 	if got := decryptString(t, c, "later"); got != "" {
 		t.Fatalf("got %q", got)

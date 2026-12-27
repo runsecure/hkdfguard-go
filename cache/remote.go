@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
@@ -19,6 +21,16 @@ const KeySeparator = '#'
 
 // MaxKeyLength is the longest key a name can hold.
 const MaxKeyLength = 256
+
+// DefaultMissLifetime is how long a missing name is remembered unless RemoteOptions.MissLifetime
+// says otherwise, and MaxMissLifetime the longest it can say.
+const (
+	DefaultMissLifetime = 5 * time.Second
+	MaxMissLifetime     = time.Hour
+)
+
+// MaxRememberedMisses is the most missing names a RemoteCache remembers at once.
+const MaxRememberedMisses = 1024
 
 // upperCaseMarker marks an upper-case ASCII letter in an entry name (see entryName).
 const upperCaseMarker = '!'
@@ -60,6 +72,13 @@ type RemoteOptions struct {
 	// (HashiCorp Vault's KV); "" - the default - when such a name reads the secret's whole value.
 	DefaultKey string
 
+	// MissLifetime is how long a name the store had no value for is remembered as missing, so
+	// lookups of it in that time don't call the store again: DefaultMissLifetime when zero, at most
+	// MaxMissLifetime, and never remembered when negative. A secret created in the meantime is found
+	// once the lifetime runs out. A fetch that fails, rather than finding nothing, is never
+	// remembered.
+	MissLifetime time.Duration
+
 	// Logger receives a debug record per fetched name while sensitive logging is enabled
 	// (diagnostics.Cache), and an error record per failed fetch and per cached value that fails to
 	// decrypt.
@@ -84,8 +103,11 @@ type RemoteOptions struct {
 // A name whose secret the store's IsValidName rejects, or whose key isn't one, is reported missing
 // without a fetch, so a cache can sit in a Collection beside sources with other naming rules. A
 // name the fetch hands no value for, or an empty one, is reported missing - Decrypt returns 0 - and
-// isn't remembered, so it is fetched again on the next request (a key a cached secret doesn't hold
-// costs a fetch every time). An error from Fetch is returned to the caller unchanged, and nothing
+// that is remembered for RemoteOptions.MissLifetime (5 seconds unless set): lookups of it in that
+// time are answered missing without a fetch, so a name that doesn't exist - or a key a cached secret
+// doesn't hold - costs one call to the store per lifetime rather than one per lookup. At most
+// MaxRememberedMisses misses are remembered at once, so names a caller chooses can't grow memory
+// without bound; past that, a miss is simply fetched again. An error from Fetch is returned to the caller unchanged, and nothing
 // that fetch handed over is cached. Concurrent lookups of the same uncached secret - of any of its
 // keys - share one fetch, made with the context of the lookup that started it: a lookup whose own
 // context ends stops waiting, and one whose shared fetch failed only because the starter's context
@@ -109,7 +131,60 @@ type RemoteCache struct {
 	defaultKey string
 	logger     *slog.Logger
 	fetches    sharedFetches // one fetch per uncached secret, by secret entry name
+	misses     misses
 	closed     atomic.Bool
+}
+
+// misses are the names completed fetches found nothing for, by match key, with when each completed.
+type misses struct {
+	lifetime time.Duration    // none is remembered when it isn't positive
+	now      func() time.Time // replaced by tests
+
+	mu sync.Mutex
+	at map[string]time.Time
+}
+
+// remembered reports whether key was found missing within the lifetime.
+func (m *misses) remembered(key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at, ok := m.at[key]
+	if ok && m.now().Sub(at) >= m.lifetime {
+		delete(m.at, key)
+		ok = false
+	}
+	return ok
+}
+
+// remember records that a fetch that just completed left key without a value, unless
+// MaxRememberedMisses live ones are recorded already.
+func (m *misses) remember(key string) {
+	if m.lifetime <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	if len(m.at) >= MaxRememberedMisses {
+		for missed, at := range m.at {
+			if now.Sub(at) >= m.lifetime {
+				delete(m.at, missed)
+			}
+		}
+		if len(m.at) >= MaxRememberedMisses {
+			return
+		}
+	}
+	if m.at == nil {
+		m.at = map[string]time.Time{}
+	}
+	m.at[key] = now
+}
+
+func (m *misses) forget(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.at, key)
 }
 
 var _ hkdfguard.ProtectedReadOnlyCache = (*RemoteCache)(nil)
@@ -117,9 +192,13 @@ var _ hkdfguard.ProtectedReadOnlyCache = (*RemoteCache)(nil)
 // ErrInvalidKey reports a key no name can hold: see IsValidKey.
 var ErrInvalidKey = errors.New("cache: invalid key")
 
+// ErrInvalidMissLifetime reports a RemoteOptions.MissLifetime over MaxMissLifetime.
+var ErrInvalidMissLifetime = errors.New("cache: invalid miss lifetime")
+
 // NewRemote returns a RemoteCache that encrypts through ring what secrets hands over. The ring is
 // the caller's: the cache never closes keys. It fails with ErrInvalidKey when options.DefaultKey is
-// set but isn't a key.
+// set but isn't a key, and with ErrInvalidMissLifetime when options.MissLifetime is over
+// MaxMissLifetime.
 func NewRemote(ring hkdfguard.KeyRing, secrets SecretStore, options RemoteOptions) (*RemoteCache, error) {
 	if ring == nil || secrets == nil {
 		return nil, errors.New("cache: a key ring and a secret store are required")
@@ -128,11 +207,19 @@ func NewRemote(ring hkdfguard.KeyRing, secrets SecretStore, options RemoteOption
 		return nil, fmt.Errorf("%w: the default key '%s' isn't one: 1-%d printable ASCII characters other than space, '!' and '#'",
 			ErrInvalidKey, options.DefaultKey, MaxKeyLength)
 	}
+	if options.MissLifetime > MaxMissLifetime {
+		return nil, fmt.Errorf("%w: %v is over %v", ErrInvalidMissLifetime, options.MissLifetime, MaxMissLifetime)
+	}
+	lifetime := options.MissLifetime
+	if lifetime == 0 {
+		lifetime = DefaultMissLifetime
+	}
 	c := &RemoteCache{
 		secrets:    secrets,
 		matching:   options.Matching,
 		defaultKey: options.DefaultKey,
 		logger:     options.Logger,
+		misses:     misses{lifetime: lifetime, now: time.Now},
 	}
 	c.store = store{ring: ring, logger: options.Logger, populate: c.populateShared, names: c.namesIn}
 	return c, nil
@@ -290,12 +377,23 @@ func (c *RemoteCache) namesIn(entry string) []string {
 }
 
 // populateShared runs the fetch of the secret entryName belongs to, or waits for the one already
-// running; the store then looks entryName up again.
+// running, unless entryName was found missing within the miss lifetime; the store then looks
+// entryName up again.
 func (c *RemoteCache) populateShared(ctx context.Context, entryName string) (bool, error) {
+	key := matchKey(entryName)
+	if c.misses.remembered(key) {
+		return false, nil
+	}
 	secretEntry, _, _ := strings.Cut(entryName, string(KeySeparator))
-	return c.fetches.do(ctx, secretEntry, func(ctx context.Context) (bool, error) {
+	populated, err := c.fetches.do(ctx, secretEntry, func(ctx context.Context) (bool, error) {
 		return c.populate(ctx, secretEntry)
 	})
+	if err == nil {
+		if _, ok := c.store.entries.Load(key); !ok {
+			c.misses.remember(key)
+		}
+	}
+	return populated, err
 }
 
 // populate fetches the secret stored under secretEntry, caching everything handed over; false if
@@ -330,6 +428,7 @@ func (c *RemoteCache) populate(ctx context.Context, secretEntry string) (bool, e
 	// but not one under a retired key.
 	for entry, value := range sink.values {
 		c.store.keep(ctx, matchKey(entry), value)
+		c.misses.forget(matchKey(entry))
 	}
 	cachevalue.RecordPopulate(ctx, diagnostics.ResultSuccess)
 	return true, nil

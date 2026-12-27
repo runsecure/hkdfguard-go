@@ -16,6 +16,9 @@ const (
 	LogKeyEventName   = "event.name"
 	LogKeyError       = "error"
 	LogKeyKeyFilePath = "hkdfguard.key_file.path"
+	// LogKeyKey is what events 15-19 say the native key is: its service and key file, or that it
+	// is a native ephemeral key.
+	LogKeyKey = "hkdfguard.key"
 )
 
 // Structured-log helpers shared by every component that accepts an optional *slog.Logger. A nil
@@ -112,13 +115,15 @@ func NativeKeyAccessSuspended(ctx context.Context, logger *slog.Logger, key stri
 	logEvent(ctx, logger, LevelCritical, 15, "NativeKeyAccessSuspended", nil,
 		func() string {
 			return fmt.Sprintf("Key access suspended for %s: the native library could not refresh it and its policy fails closed. Calls fail until a refresh succeeds; see the native audit log.", key)
-		})
+		},
+		slog.String(LogKeyKey, key))
 }
 
 // NativeKeyAccessResumed logs that a call under a key the native library had suspended succeeded.
 func NativeKeyAccessResumed(ctx context.Context, logger *slog.Logger, key string) {
 	logEvent(ctx, logger, slog.LevelInfo, 16, "NativeKeyAccessResumed", nil,
-		func() string { return fmt.Sprintf("Key access resumed for %s.", key) })
+		func() string { return fmt.Sprintf("Key access resumed for %s.", key) },
+		slog.String(LogKeyKey, key))
 }
 
 // NativeEncryptionLimitReached logs that a native key reached its encryption budget: it no longer
@@ -127,7 +132,8 @@ func NativeEncryptionLimitReached(ctx context.Context, logger *slog.Logger, key 
 	logEvent(ctx, logger, slog.LevelError, 17, "NativeEncryptionLimitReached", nil,
 		func() string {
 			return fmt.Sprintf("%s has reached its encryption limit: it no longer encrypts; values under it still decrypt.", key)
-		})
+		},
+		slog.String(LogKeyKey, key))
 }
 
 // NativeKeyRotationRequired logs that a native key passed the policy's [payloads]
@@ -136,7 +142,8 @@ func NativeKeyRotationRequired(ctx context.Context, logger *slog.Logger, key, re
 	logEvent(ctx, logger, LevelCritical, 18, "NativeKeyRotationRequired", nil,
 		func() string {
 			return fmt.Sprintf("%s has passed the native policy's encrypt_max_age_seconds and no longer encrypts; values under it still decrypt. %s", key, remedy)
-		})
+		},
+		slog.String(LogKeyKey, key))
 }
 
 // NativePayloadExpired logs that a native key passed the policy's [payloads] max_age_seconds, or its
@@ -145,7 +152,8 @@ func NativePayloadExpired(ctx context.Context, logger *slog.Logger, key string) 
 	logEvent(ctx, logger, LevelCritical, 19, "NativePayloadExpired", nil,
 		func() string {
 			return fmt.Sprintf("%s has passed the native policy's max_age_seconds, or its DEK is dated in the future: it no longer encrypts or decrypts.", key)
-		})
+		},
+		slog.String(LogKeyKey, key))
 }
 
 // logEvent writes one record when logger is non-nil and has level enabled, building the message

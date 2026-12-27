@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
@@ -49,6 +50,10 @@ type Options struct {
 	// Logger receives a debug record per fetched name while sensitive logging is enabled
 	// (diagnostics.Cache), and an error record per failed fetch; see cache.RemoteOptions.
 	Logger *slog.Logger
+
+	// MissLifetime is how long a secret or key the store doesn't have is remembered as missing; see
+	// cache.RemoteOptions. cache.DefaultMissLifetime (5 seconds) when zero, not at all when negative.
+	MissLifetime time.Duration
 }
 
 // New returns a hkdfguard.ProtectedReadOnlyCache over the secrets client can read, encrypting each
@@ -64,7 +69,7 @@ type Options struct {
 // name.
 //
 // A secret that doesn't exist (ResourceNotFoundException) or whose value is empty is reported
-// missing, and looked up again next time. Any other failure (access denied, a secret scheduled for
+// missing, and looked up again once Options.MissLifetime has passed. Any other failure (access denied, a secret scheduled for
 // deletion, AWS unreachable, no credentials) is returned as the SDK's error, so errors.As reaches a
 // *types.InvalidRequestException, a smithy.APIError, and so on; a response body that can't be read
 // as a secret wraps cache.ErrInvalidSecretData, and one whose Name isn't the secret asked for,
@@ -95,7 +100,7 @@ func New(client Client, ring hkdfguard.KeyRing, options Options) (*cache.RemoteC
 	if ring == nil {
 		return nil, fmt.Errorf("%w: a key ring is required", ErrInvalidArgument)
 	}
-	return cache.NewRemote(ring, &secretStore{client: client}, cache.RemoteOptions{Matching: cache.Exact, Logger: options.Logger})
+	return cache.NewRemote(ring, &secretStore{client: client}, cache.RemoteOptions{Matching: cache.Exact, MissLifetime: options.MissLifetime, Logger: options.Logger})
 }
 
 // IsValidSecretName reports whether Secrets Manager accepts name as a secret name: 1-512 ASCII

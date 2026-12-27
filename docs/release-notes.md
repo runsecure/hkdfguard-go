@@ -265,6 +265,12 @@ ring, err := dek.Build(ctx, dek.Config{
 - **Vault errors keep the address's secrets out of logs.** A refused Vault address is named by its
   scheme, host and path only, never quoting user information, a query or a fragment it may hold;
   one that can't be parsed isn't quoted at all.
+- **The secret-store caches remember a missing secret for 5 seconds.** Every lookup of a name the
+  store doesn't hold, or of a key its secret lacks, used to call the store again. Now one call
+  answers for `MissLifetime`, in `cache.RemoteOptions` and each store's `Options`: 5 seconds when
+  zero, at most an hour, and off when negative, which is the old behaviour. So a secret created
+  after a lookup missed it can take up to 5 seconds to appear. A failed fetch is never remembered,
+  and at most 1,024 names are. As in every port.
 - **A certificate thumbprint over 256 characters is refused before it is read.**
   `certificate.StoreOptions.Thumbprint` is checked for length first, and the validation message
   gives its length rather than quoting it.
@@ -436,6 +442,7 @@ ring, err := dek.Build(ctx, dek.Config{
 ### Telemetry and logging
 
 - The managed provider's spans are `hkdfguard.crypto_provider_managed.encrypt` and `.decrypt`.
+- Log events 15-19 name the key (its service and file) in the `hkdfguard.key` attribute.
 - Each key's encrypt and decrypt carry an `hkdfguard.algorithm` attribute. Ephemeral rotation
   carries `hkdfguard.trigger` (`schedule` or `limit`).
 - Log event 14 is `EphemeralKeyRotationStarted`. The native provider logs events 15-19: key access

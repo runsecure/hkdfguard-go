@@ -214,9 +214,24 @@ func TestPathsDifferingOnlyInCase_AreDifferentSecrets(t *testing.T) {
 	}
 }
 
-func TestAMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists(t *testing.T) {
+func TestAMissingSecret_ReturnsZero_AndIsRememberedForAWhile(t *testing.T) {
 	vault := newFakeVault(t)
 	c := newCache(t, vault, Options{})
+
+	for range 2 {
+		if got := decryptString(t, c, "later"); got != "" {
+			t.Fatalf("got %q", got)
+		}
+		vault.setKV2(t, "secret", "later", map[string]any{"value": "now here"})
+	}
+	if got := vault.paths(); len(got) != 1 {
+		t.Fatalf("paths: %v", got)
+	}
+}
+
+func TestAMissingSecret_IsLookedUpAgainUntilItExists_WhenMissesArentRemembered(t *testing.T) {
+	vault := newFakeVault(t)
+	c := newCache(t, vault, Options{MissLifetime: -1})
 
 	if got := decryptString(t, c, "later"); got != "" {
 		t.Fatalf("got %q", got)

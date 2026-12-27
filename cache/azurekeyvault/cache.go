@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
@@ -42,6 +43,10 @@ type Options struct {
 	// Logger receives a debug record per fetched name while sensitive logging is enabled
 	// (diagnostics.Cache), and an error record per failed fetch; see cache.RemoteOptions.
 	Logger *slog.Logger
+
+	// MissLifetime is how long a secret or key the store doesn't have is remembered as missing; see
+	// cache.RemoteOptions. cache.DefaultMissLifetime (5 seconds) when zero, not at all when negative.
+	MissLifetime time.Duration
 }
 
 // New returns a cache.RemoteCache over the secrets in the vault at vaultURL
@@ -122,8 +127,9 @@ func New(vaultURL string, credential azcore.TokenCredential, ring hkdfguard.KeyR
 		return nil, err
 	}
 	return cache.NewRemote(ring, secretStore{client: client, vaultHost: vaultHost}, cache.RemoteOptions{
-		Matching: cache.IgnoreASCIICase,
-		Logger:   options.Logger,
+		Matching:     cache.IgnoreASCIICase,
+		MissLifetime: options.MissLifetime,
+		Logger:       options.Logger,
 	})
 }
 

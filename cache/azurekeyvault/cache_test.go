@@ -82,10 +82,10 @@ func TestAJSONSecret_IsCachedWholeAndByKey_FromOneCall_AndTheSDKNeverSeesIt(t *t
 	mustGet(t, c, "App-Credentials#port", "5432")
 	mustGet(t, c, "App-Credentials", keyValueSecret)
 
-	// Secret names ignore case; keys don't. A key the secret doesn't hold costs a fetch.
+	// Secret names ignore case; keys don't. A key the secret doesn't hold costs one fetch.
 	requireMissing(t, c, "App-Credentials#PORT")
 
-	requireGets(t, vault, "App-Credentials", "App-Credentials", "App-Credentials")
+	requireGets(t, vault, "App-Credentials", "App-Credentials")
 	for _, body := range vault.bodies() {
 		if strings.Contains(body, "credential") {
 			t.Fatalf("the SDK was given the secret: %s", body)
@@ -144,8 +144,21 @@ func TestNamesDifferingInCase_AreOneEntry_AndOneFetch(t *testing.T) {
 	requireGets(t, vault, "db-password")
 }
 
-func TestAMissingSecret_IsMissing_AndIsLookedUpAgainUntilItExists(t *testing.T) {
+func TestAMissingSecret_IsMissing_AndIsRememberedForAWhile(t *testing.T) {
 	c, vault := newCache(t, fakeCredential{}, nil)
+
+	requireMissing(t, c, "later") // Decrypt and MaxDecryptedLength: one fetch
+	vault.set("later", "now here")
+	requireMissing(t, c, "later")
+	requireGets(t, vault, "later")
+}
+
+func TestAMissingSecret_IsLookedUpAgainUntilItExists_WhenMissesArentRemembered(t *testing.T) {
+	vault := newFakeVault()
+	c, err := New(vaultURL, fakeCredential{}, newRing(t), Options{ClientOptions: vault.options(), MissLifetime: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	requireMissing(t, c, "later") // Decrypt and MaxDecryptedLength: two fetches
 
