@@ -457,6 +457,60 @@ func TestFilesWhoseNamesDifferOnlyInCase_AreRefused(t *testing.T) {
 	mustGet(t, c, "db-password", "one")
 }
 
+func TestEverySpellingOfAName_FindsItsFile_AndSharesOneValue(t *testing.T) {
+	f := newFixture(t)
+	f.write("Db-Password", "one")
+	c := f.newCache()
+
+	// First by a spelling the folder doesn't hold, so it is found whatever the filesystem.
+	mustGet(t, c, "DB-PASSWORD", "one")
+
+	// Another spelling that read the file again would see the change, or nothing.
+	f.write("Db-Password", "two")
+	mustGet(t, c, "db-password", "one")
+	f.remove("Db-Password")
+	mustGet(t, c, "Db-Password", "one")
+
+	entries := 0
+	c.values.Range(func(any, any) bool { entries++; return true })
+	if entries != 1 {
+		t.Errorf("the cache holds %d values for one file; want 1", entries)
+	}
+	requireMissing(t, f.newCache(), "Db-Password")
+}
+
+func TestOnlyASCIICaseIsIgnored(t *testing.T) {
+	f := newFixture(t)
+	f.write("key", "value")
+	c := f.newCache()
+	mustGet(t, c, "KEY", "value")
+
+	// The Kelvin sign lower-cases to 'k', but isn't one to the binding.
+	requireMissing(t, c, "\u212aey")
+}
+
+func TestARefusedFile_IsLoggedWithoutItsOwnSpelling(t *testing.T) {
+	if runningAsRoot() {
+		t.Skip("Running as root, whose files are trusted.")
+	}
+	f := newFixture(t)
+	f.write("Prod-Db-Admin", "value")
+	var log bytes.Buffer
+	c, err := New(f.folder, securefile.AdministratorsOnly(), f.ring, f.format, Options{Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The error quotes the path opened: the file's own spelling, not the one asked for.
+	_, err = c.Decrypt(t.Context(), "PROD-DB-ADMIN", make([]byte, 16))
+	if !errors.Is(err, securefile.ErrUntrusted) || !strings.Contains(err.Error(), "Prod-Db-Admin") {
+		t.Errorf("got %v; want securefile.ErrUntrusted naming the file as the folder spells it", err)
+	}
+	if log.Len() == 0 || strings.Contains(strings.ToLower(log.String()), "prod-db-admin") {
+		t.Errorf("the log is empty or names the secret: %s", log.String())
+	}
+}
+
 func TestAFileThatFailsAuthentication_IsntCached_SoAFixedFileIsReadNextTime(t *testing.T) {
 	f := newFixture(t)
 	f.write("admin", "secret")

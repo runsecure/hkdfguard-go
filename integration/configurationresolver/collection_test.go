@@ -287,6 +287,77 @@ func TestCollection_Invalidate_ForgetsWhichSourceHoldsAPlainValue(t *testing.T) 
 	}
 }
 
+// spelling is name in its i-th ASCII-case spelling: bit j of i upper-cases letter j.
+func spelling(name string, i int) string {
+	spelled := []byte(name)
+	for j := range spelled {
+		if i>>j&1 != 0 {
+			spelled[j] -= 'a' - 'A'
+		}
+	}
+	return string(spelled)
+}
+
+func TestCollection_Invalidate_ForgetsEverySpellingOfTheName(t *testing.T) {
+	source := newPlainSource("conn", "${password}", "Conn", "${password}", "CONN", "${password}", "conns", "${password}",
+		"password", "s3cret", "Host", "db")
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(source)
+	for _, name := range []string{"conn", "Conn", "CONN", "conns", "Host"} {
+		decryptString(t, collection, name)
+	}
+
+	source.set("password", "rotated")
+	if !collection.Invalidate("cOnN") {
+		t.Error("Invalidate(cOnN) = false")
+	}
+	for _, name := range []string{"conn", "Conn", "CONN"} {
+		if got := decryptString(t, collection, name); got != "rotated" {
+			t.Errorf("after Invalidate, %s = %q", name, got)
+		}
+	}
+	if got := decryptString(t, collection, "conns"); got != "s3cret" {
+		t.Errorf("conns = %q, but it wasn't invalidated", got)
+	}
+	if !collection.Invalidate("HOST") || collection.Invalidate("HOST") {
+		t.Error("Invalidate(HOST) didn't forget Host once")
+	}
+}
+
+// Security review P-10: one value can't be cached once for every way of writing its name.
+func TestCollection_SpellingsOfOneName_AreKeptUpToALimit_TheOldestForgottenFirst(t *testing.T) {
+	source := newPlainSource("value", "v")
+	for i := range MaxCachedSpellings + 1 {
+		source.set(spelling("template", i), "${value}")
+		source.set(spelling("literal", i), "x")
+	}
+	collection := newCollection(t, ResolvingOptions{}).AddTemplateSource(source)
+	decrypt := func(name string) {
+		t.Helper()
+		if n, err := collection.Decrypt(bg, name, make([]byte, 16)); n != 1 || err != nil {
+			t.Fatalf("Decrypt(%s) = %d, %v", name, n, err)
+		}
+	}
+	for i := range MaxCachedSpellings + 1 {
+		decrypt(spelling("template", i))
+		decrypt(spelling("literal", i))
+	}
+
+	for i := MaxCachedSpellings; i >= 0; i-- {
+		want := 1
+		if i == 0 {
+			want = 2 // forgotten when the last was remembered
+		}
+		decrypt(spelling("template", i))
+		if got := source.decryptCount(spelling("template", i)); got != want {
+			t.Errorf("template spelling %d read %d times, want %d", i, got, want)
+		}
+		decrypt(spelling("literal", i))
+		if got := source.lengthLookupCount(spelling("literal", i)); got != want {
+			t.Errorf("literal spelling %d looked for %d times, want %d", i, got, want)
+		}
+	}
+}
+
 func TestCollection_Clear_ForgetsEverything(t *testing.T) {
 	collection, source := newConnCollection(t)
 	decryptString(t, collection, "conn")

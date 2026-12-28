@@ -417,6 +417,14 @@ ring, err := dek.Build(ctx, dek.Config{
 - **JSON naming a member twice in one object is refused.** `encryptedconfig.FlattenJSON` fails with
   `ErrDuplicateKey`, and `dek.OptionsFromJSON` with an error naming the member, for an exact
   duplicate at any depth - .NET's configuration refuses one too - instead of taking the last.
+- **`cache/filepersecret` matches names ignoring ASCII case on every platform**, as values are bound
+  and as .NET does: `DB-PASSWORD` finds the file `db-password` on Linux too. Every spelling shares one
+  cached value, where a filesystem that ignores case had one cached for each, without limit.
+- **A resolving collection can't cache one value once per spelling of its name.**
+  `ResolvingProtectedCacheCollection` keeps at most eight spellings (`MaxCachedSpellings`) that differ
+  only in ASCII case, forgetting the oldest; it kept every one.
+- **`Invalidate` on a resolving collection forgets every case spelling.** `Invalidate("conn")` left
+  `Conn` holding the value resolved before a rotation.
 - **The read loops are bounded.** `pipeline.ReadBody` and the configuration resolver's
   `ReadKeysFrom` fail with `io.ErrNoProgress` after 100 reads in a row that return no bytes and no
   error, instead of spinning; `ReadKeysFrom` also refuses a source of 64 MiB or more.

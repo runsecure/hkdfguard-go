@@ -201,6 +201,9 @@ Some things to know:
   missing, as an empty value can't be cached.
 - **Names match exactly**, as the sources' own names may. The collection keeps `Db` and `db` apart,
   even though HkdfGuard's caches otherwise ignore ASCII case.
+  `Invalidate(name)` forgets every
+  spelling that differs only in ASCII case, and at most eight (`MaxCachedSpellings`) are kept at once: a
+  ninth makes the oldest be resolved again on its next lookup.
 - **Resolved values are capped** at `MaxResolvedLength` bytes, 1 MiB by default. A longer one fails
   with `ErrResolvedValueTooLong`. Set it, and the token, through `ResolvingOptions`.
 - **Add every source and provider before the first lookup.** `Add`, `AddTemplateSource` and

@@ -16,6 +16,11 @@ import (
 // DefaultMaxResolvedLength is the default ResolvingOptions.MaxResolvedLength: 1 MiB.
 const DefaultMaxResolvedLength = 1 << 20
 
+// MaxCachedSpellings is how many spellings of one name, differing only in ASCII case, a
+// ResolvingProtectedCacheCollection remembers at once; a new one past that makes the oldest be
+// looked up again.
+const MaxCachedSpellings = 8
+
 // ResolvingOptions configures a ResolvingProtectedCacheCollection. The zero value is the default.
 type ResolvingOptions struct {
 	// Token marks an item; nil means NewDefaultToken: "${", "}" and the escape "$".
@@ -56,7 +61,9 @@ type ResolvingOptions struct {
 // forgotten the same way. Add every source and provider before the first lookup.
 //
 // Names match exactly, as the sources' own names may: "Db" and "db" are two names here, though
-// HkdfGuard's caches otherwise ignore ASCII case.
+// HkdfGuard's caches otherwise ignore ASCII case. As most sources do, "Db" and "db" may be one value:
+// Invalidate forgets every spelling of a name that differs only in ASCII case, and at most
+// MaxCachedSpellings of them are kept, the oldest forgotten first.
 //
 // A source that fails fails the lookup, as in cache.Collection, and the same advice holds: add
 // local sources before remote ones. Every lookup passes the caller's context to each source.
@@ -77,6 +84,7 @@ type ResolvingProtectedCacheCollection struct {
 
 	gate       sync.Mutex // held to change generation, and to keep a result only for the generation it was read under
 	generation atomic.Int64
+	spellings  map[string][]string // guarded by gate: the names in resolved and plain, by foldASCII, oldest first
 }
 
 var _ hkdfguard.ProtectedReadOnlyCache = (*ResolvingProtectedCacheCollection)(nil)
@@ -103,6 +111,7 @@ func NewResolvingProtectedCacheCollection(ring hkdfguard.KeyRing, options Resolv
 		token:             token,
 		maxResolvedLength: maxResolvedLength,
 		resolved:          resolvedStore{ring: ring},
+		spellings:         map[string][]string{},
 	}, nil
 }
 
@@ -170,15 +179,43 @@ func (c *ResolvingProtectedCacheCollection) AddValueProvider(valueProvider Value
 	return c
 }
 
-// Invalidate forgets name's resolved value, or which source holds it, so the next lookup reads it
-// again. It reports whether anything was remembered for name.
+// Invalidate forgets name's resolved value, or which source holds it - and those of every spelling
+// of it that differs only in ASCII case - so the next lookup reads it again. It reports whether
+// anything was remembered for name in any spelling.
 func (c *ResolvingProtectedCacheCollection) Invalidate(name string) bool {
 	c.gate.Lock()
 	defer c.gate.Unlock()
 	c.generation.Add(1)
+	folded := foldASCII(name)
+	forgot := false
+	for _, spelling := range c.spellings[folded] {
+		forgot = c.forget(spelling) || forgot
+	}
+	delete(c.spellings, folded)
+	return forgot
+}
+
+// forget drops what is remembered for name, in this spelling alone. The caller holds gate.
+func (c *ResolvingProtectedCacheCollection) forget(name string) bool {
 	resolved := c.resolved.remove(storeKey(name))
 	_, plain := c.plain.LoadAndDelete(name)
 	return resolved || plain
+}
+
+// remembered records that something was stored for name, forgetting the oldest of its spellings
+// when that makes more than MaxCachedSpellings: whoever chooses the names looked up could otherwise
+// have one value cached once for every way of writing its name. The caller holds gate.
+func (c *ResolvingProtectedCacheCollection) remembered(name string) {
+	folded := foldASCII(name)
+	spellings := c.spellings[folded]
+	if slices.Contains(spellings, name) {
+		return
+	}
+	if len(spellings) >= MaxCachedSpellings {
+		c.forget(spellings[0])
+		spellings = slices.Delete(spellings, 0, 1)
+	}
+	c.spellings[folded] = append(spellings, name)
 }
 
 // Clear forgets every resolved value, and every source a value was found in.
@@ -188,6 +225,7 @@ func (c *ResolvingProtectedCacheCollection) Clear() {
 	c.generation.Add(1)
 	c.resolved.clear()
 	c.plain.Clear()
+	clear(c.spellings)
 }
 
 // Decrypt decrypts name's value into result and returns the number of bytes written, or 0 if no
@@ -383,6 +421,7 @@ func (c *ResolvingProtectedCacheCollection) remember(name string, source hkdfgua
 	defer c.gate.Unlock()
 	if generation == c.generation.Load() {
 		c.plain.Store(name, source)
+		c.remembered(name)
 	}
 	return locatedSource
 }
@@ -432,7 +471,22 @@ func (c *ResolvingProtectedCacheCollection) keep(ctx context.Context, name strin
 	if generation != c.generation.Load() {
 		return nil
 	}
-	return c.resolved.set(ctx, storeKey(name), resolved[:written])
+	if err := c.resolved.set(ctx, storeKey(name), resolved[:written]); err != nil {
+		return err
+	}
+	c.remembered(name)
+	return nil
+}
+
+// foldASCII is name with 'A'-'Z' lowered and nothing else changed, as the caches match names.
+func foldASCII(name string) string {
+	folded := []byte(name)
+	for i, b := range folded {
+		if 'A' <= b && b <= 'Z' {
+			folded[i] = b + ('a' - 'A')
+		}
+	}
+	return string(folded)
 }
 
 // storeKey is name's key in the resolved store. hkdfguard.CacheAAD upper-cases ASCII letters, as

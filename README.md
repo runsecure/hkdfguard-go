@@ -809,7 +809,9 @@ with `.`, and not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM
 with or without an extension) (`filepersecret.IsValidName`), so it can't reach outside the folder
 or open something else. Any other name (for example `ConnectionStrings:Admin`), a missing or empty
 file and a missing folder all return 0, so the cache can sit in a `cache.Collection` beside other
-sources; a missing secret isn't remembered, so a file added later is found. A file over 64 KiB
+sources; a missing secret isn't remembered, so a file added later is found. Names match ignoring
+ASCII case on every platform, as values are bound: `DB-PASSWORD` finds the file `db-password`, on
+Linux too, and a folder holding both fails with `filepersecret.ErrAmbiguousName`. A file over 64 KiB
 (`filepersecret.MaxFileLength`) fails with `securefile.ErrTooLarge`, a value under a key version the
 ring doesn't hold with `hkdfguard.ErrKeyNotFound`, one not in the format with
 `dek.ErrInvalidFormat`; any other read failure is returned as `securefile` reports it. A cached

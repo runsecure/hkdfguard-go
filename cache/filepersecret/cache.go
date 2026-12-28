@@ -50,8 +50,9 @@ type Cache struct {
 	formatProvider hkdfguard.EncryptedFormatProvider
 	logger         *slog.Logger
 
-	// Each loaded secret's value as its file held it - encrypted, bound to its name - by exact name,
-	// since each spelling is bound, and authenticated, separately. Each a *hkdfguard.KeyTrackingValue.
+	// Each loaded secret's value as its file held it - encrypted, bound to its name - by name in
+	// lower case, as the binding ignores ASCII case: one entry for a file, however its name is spelled.
+	// Each a *hkdfguard.KeyTrackingValue.
 	values sync.Map
 }
 
@@ -165,13 +166,17 @@ func (c *Cache) MaxDecryptedLength(ctx context.Context, name string) (int, bool,
 // can't be a file name or there is no value. Concurrent misses may each load the file; the first
 // stored is kept.
 func (c *Cache) value(ctx context.Context, name string) (*hkdfguard.KeyTrackingValue, bool, error) {
-	if cached, ok := c.values.Load(name); ok {
-		return cached.(*hkdfguard.KeyTrackingValue), true, nil
+	// Checked first: only an ASCII name is valid, so lower-casing one is ignoring ASCII case alone.
+	valid := IsValidName(name)
+	if valid {
+		if cached, ok := c.values.Load(strings.ToLower(name)); ok {
+			return cached.(*hkdfguard.KeyTrackingValue), true, nil
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if !IsValidName(name) {
+	if !valid {
 		return nil, false, nil
 	}
 	return c.load(ctx, name)
@@ -203,24 +208,23 @@ func (c *Cache) load(ctx context.Context, name string) (*hkdfguard.KeyTrackingVa
 		return nil, false, nil
 	}
 	cachevalue.RecordPopulate(ctx, diagnostics.ResultSuccess)
-	stored, _ := c.values.LoadOrStore(name, value)
+	stored, _ := c.values.LoadOrStore(strings.ToLower(name), value)
 	return stored.(*hkdfguard.KeyTrackingValue), true, nil
 }
 
 // readValue is name's value from its trusted file, parsed and authenticated; found is false if the
 // file or folder doesn't exist, or the file is empty.
 func (c *Cache) readValue(ctx context.Context, name string) (*hkdfguard.KeyTrackingValue, bool, error) {
-	contents, err := securefile.ReadTrustedFile(ctx, filepath.Join(c.folderPath, name), c.trust, MaxFileLength)
-	missing := errors.Is(err, fs.ErrNotExist)
-	if err != nil && !missing {
+	file, err := c.fileFor(name)
+	if err != nil || file == "" {
 		return nil, false, err
 	}
-	// Checked on a miss too: a spelling with no file of its own still matches the others.
-	if err := c.refuseCaseTwins(name); err != nil {
-		return nil, false, err
-	}
-	if missing {
+	contents, err := securefile.ReadTrustedFile(ctx, filepath.Join(c.folderPath, file), c.trust, MaxFileLength)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
 	}
 	encrypted := string(bytes.TrimSpace(contents))
 	if encrypted == "" {
@@ -239,33 +243,35 @@ func (c *Cache) readValue(ctx context.Context, name string) (*hkdfguard.KeyTrack
 	return &value, true, nil
 }
 
-// refuseCaseTwins fails with ErrAmbiguousName when the folder holds more than one entry whose name is
-// name ignoring ASCII case, as a filesystem that matches names exactly can. Only names are listed,
-// after the trusted read. A missing folder holds none.
-func (c *Cache) refuseCaseTwins(name string) error {
+// fileFor is the name, as the folder spells it, of the one entry whose name is name ignoring ASCII
+// case, and "" when there is none or no folder. It fails with ErrAmbiguousName when there is more
+// than one, as a filesystem that matches names exactly can hold. Only names are listed here; whether
+// the file is trusted is for the read to decide.
+func (c *Cache) fileFor(name string) (string, error) {
 	folder, err := os.Open(c.folderPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return "", nil
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer folder.Close()
 	entries, err := folder.Readdirnames(-1)
 	if err != nil {
-		return err
+		return "", err
 	}
-	found := 0
+	found := ""
 	for _, entry := range entries {
 		// Of one length, as name is ASCII: EqualFold alone would match the Kelvin sign to 'k'.
-		if len(entry) == len(name) && strings.EqualFold(entry, name) {
-			found++
+		if len(entry) != len(name) || !strings.EqualFold(entry, name) {
+			continue
 		}
+		if found != "" {
+			return "", ErrAmbiguousName
+		}
+		found = entry
 	}
-	if found > 1 {
-		return ErrAmbiguousName
-	}
-	return nil
+	return found, nil
 }
 
 // isReservedDeviceName reports whether Windows reserves name for a device: its stem - what comes
