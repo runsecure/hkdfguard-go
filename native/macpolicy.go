@@ -27,8 +27,12 @@ import (
 //  2. Path integrity. No component of the path, from the file up to /, may be a symbolic link, or
 //     writable by anyone other than its owner - except that the system directories above an
 //     install (/, /Library, /Library/Application Support, /Users) may also be writable by the
-//     wheel or admin group when root owns them. Every component of a system install must be owned
-//     by root; of a user install (in a build that allows one), by root or the current user.
+//     wheel or admin group when root owns them and they are sticky. Without the sticky bit a
+//     member of admin could, with no password, rename the install's folder aside between these
+//     checks and dlopen. An extended ACL entry for a group is refused everywhere: it can grant
+//     deleting what is in a folder, which the sticky bit doesn't stop. Every component of a system
+//     install must be owned by root; of a user install (in a build that allows one), by root or
+//     the current user.
 //  3. Code signature. The file's signature must be valid and satisfy macCodeRequirement, and a
 //     second pass with revocation checking must not report the signing certificate revoked.
 //     Its version - LC_ID_DYLIB's current_version, which the signature covers - must be at
@@ -94,8 +98,8 @@ const (
 	probeExport = "hkdfguard_wrap_dek"
 )
 
-// gid 0 (wheel) and 80 (admin): on macOS, root-owned system directories such as
-// /Library/Application Support may be writable by these groups. Both are administrators.
+// gid 0 (wheel) and 80 (admin), which may write to a root-owned, sticky system directory: in one,
+// only root can rename or remove what root owns.
 var macAdministrativeGroups = []uint32{0, 80}
 
 // The only directories that exception applies to: the system ones above the two installs, which
@@ -345,23 +349,16 @@ func macVerifyComponent(path string, status fileStatus, trustedOwners []uint32) 
 	}
 
 	if status.perm&permGroupWrite != 0 &&
-		!(status.uid == 0 && slices.Contains(macAdministrativeGroups, status.gid) && slices.Contains(macSharedSystemDirectories, path)) {
-		return untrusted("'%s' is writable by group %d; the HkdfGuard native library is only loaded from a location only its owner can modify (administrators may also write only to the system directories above an install: %s).",
+		!(status.uid == 0 && status.perm&permSticky != 0 && slices.Contains(macAdministrativeGroups, status.gid) && slices.Contains(macSharedSystemDirectories, path)) {
+		return untrusted("'%s' is writable by group %d; the HkdfGuard native library is only loaded from a location only its owner can modify (administrators may also write to the system directories above an install, but only if sticky: %s). Remove group write (chmod g-w).",
 			path, status.gid, strings.Join(macSharedSystemDirectories, ", "))
 	}
 
-	// An extended ACL entry grants what the mode bits don't show; the same rule applies to it: a
-	// user only as a trusted owner could own it, a group only as an administrative group may write
-	// a shared system directory.
+	// An extended ACL entry grants what the mode bits don't show; so only a
+	// trusted owner may hold one. A group never may, not even an administrative one on a shared
+	// system directory: the entry can grant deleting what is in it, whatever the sticky bit says.
 	for _, grant := range status.aclWriteGrants {
-		allowed := false
-		switch {
-		case grant == unknownACLGrantee:
-		case grant.group:
-			allowed = slices.Contains(macAdministrativeGroups, grant.id) && slices.Contains(macSharedSystemDirectories, path)
-		default:
-			allowed = grant.id == 0 || slices.Contains(trustedOwners, grant.id)
-		}
+		allowed := grant != unknownACLGrantee && !grant.group && (grant.id == 0 || slices.Contains(trustedOwners, grant.id))
 		if !allowed {
 			return untrusted("'%s' has an access control list entry that lets %s change it; the HkdfGuard native library is only loaded from a location only its owner can modify. Remove the entry (chmod -a).", path, grant)
 		}

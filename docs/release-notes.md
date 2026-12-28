@@ -226,6 +226,17 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Fixes
 
+- **macOS: the native loader no longer trusts a folder administrators can rearrange.** `/`, `/Library`,
+  `/Library/Application Support` and `/Users` could be writable by `wheel` or `admin`, so a process
+  of an administrator's could, with no password, rename the install's folder aside between its
+  verification and its loading. **Group write is now accepted there only if the folder is also
+  sticky, and an extended ACL entry for a group is refused on every folder.** The folders macOS
+  27.3 ships pass as they are. If one is refused, run `sudo chmod g-w` on it, or `chmod -a` for an
+  ACL entry.
+- **`securefile.VerifyPrivateFolder` refuses a path holding `..`** on Linux and macOS, with an error. It checked the
+  path with `..` removed as text, but the system resolves `..` after following symbolic links, so a
+  caller that then wrote to the path it had passed could write to a folder that wasn't checked. Pass
+  `filepath.Abs`'s result, and write to that same path. The pipeline writers already did.
 - **Certificate keys refuse MD5 and SHA-1 signatures.** Every key `options/certificate` loads - from
   a file, the Windows store or the macOS keychain - now fails a signature over an MD5 or SHA-1
   digest, or TLS 1.0 and 1.1's MD5+SHA1, with `ErrUnsupported`, so TLS negotiates a SHA-2 signature
@@ -365,8 +376,7 @@ ring, err := dek.Build(ctx, dek.Config{
 - **On macOS, the native loader reads extended ACLs.** It checked only owners and mode bits, so
   `chmod +a "everyone allow write"` on the library or a folder above it went unseen. An ACL entry
   that lets anyone but root or the install's owner change a file or folder now refuses it, as the
-  same grant in the mode bits would; an administrative group may write only the shared system
-  folders above an install, as with the mode bits. Deny entries, read-only grants and entries that
+  same grant in the mode bits would; an entry for a group always does. Deny entries, read-only grants and entries that
   only pass to new children are ignored. (`securefile` already read them.)
 - **Pipeline secret names can no longer make the same file name.** A pipeline file name is the
   secret name with each `/` and `#` replaced by `__`, so `a/b`, `a#b` and `a__b` all wrote `a__b`,

@@ -4,6 +4,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -79,5 +81,32 @@ func TestVerifyPrivateFolder_OnRealFolders(t *testing.T) {
 	}
 	if err := VerifyPrivateFolder(link); err == nil {
 		t.Error("a link passed")
+	}
+}
+
+// <folder>/link/../out is <folder>/out as text, but the link's target's sibling to the system.
+func TestVerifyPrivateFolder_RefusesDotDot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows itself removes .. as text")
+	}
+	folder := t.TempDir()
+	if err := os.Chmod(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"out", "..out"} {
+		if err := os.Mkdir(filepath.Join(folder, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPrivateFolder(filepath.Join(folder, name)); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := os.Symlink("/usr/bin", filepath.Join(folder, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{folder + "/link/../out", folder + "/out/..", "..", "../out"} {
+		if err := VerifyPrivateFolder(path); err == nil || !strings.Contains(err.Error(), "holds '..'") {
+			t.Errorf("%s: %v", path, err)
+		}
 	}
 }

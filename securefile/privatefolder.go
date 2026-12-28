@@ -3,6 +3,9 @@ package securefile
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
 )
 
 // VerifyPrivateFolder fails unless folder, which must exist, is a folder only this process's user and
@@ -16,9 +19,17 @@ import (
 // to delete or rename what is in it, or to take control of it; and none is a symbolic link, junction
 // or other reparse point. On any other system only a link is refused.
 //
+// folder is absolute or relative to the working directory. Except on Windows it may hold no "..", which
+// is an error: after a symbolic link the system takes that as the parent of the link's target, so the
+// folder checked need not be the one written to. Pass filepath.Abs's result, and write to that same path.
+//
 // The error wraps ErrUntrusted when the folder, or one above it, could be changed by someone else or
 // is a link, and fs.ErrNotExist when it doesn't exist.
 func VerifyPrivateFolder(folder string) error {
+	// Abs removes ".." as text; the system resolves it after following links. (Windows removes it as text too.)
+	if runtime.GOOS != "windows" && slices.Contains(strings.Split(folder, "/"), "..") {
+		return fmt.Errorf("securefile: '%s' holds '..', which the system resolves only after following symbolic links, so the folder checked might not be the one written to; pass the full path, and write to that same path", folder)
+	}
 	full, err := filepath.Abs(folder)
 	if err != nil {
 		return err
