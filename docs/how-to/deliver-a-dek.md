@@ -151,6 +151,18 @@ from it beside others from the run before. If the service must see one run's fil
 never a mix, write `WriteJSONSecrets` (one file, read by `cache/jsonsecretsfile`), or write into a
 new folder and rename it, or switch a link to it, once the write has succeeded.
 
+The folder must be one that only the account writing it, and administrators, can change, all the way
+up; otherwise nothing is written and the call fails with an error matching
+`securefile.ErrUntrusted`. On Windows, a folder made directly
+under a drive's root usually lets every signed-in user modify it. Set one up first, from an elevated
+prompt, naming the account the pipeline runs as (a group is refused, even one it belongs to):
+
+```powershell
+mkdir C:\HkdfGuardSecrets
+icacls C:\HkdfGuardSecrets /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "BUILD01\pipeline:(OI)(CI)M"
+icacls C:\HkdfGuardSecrets /setowner "*S-1-5-32-544" /T
+```
+
 > **Security:** the DEK leaves the protector only through `WriteDEK` (or `KeyBase64`), to the
 > `hkdfguard` tool, as in the next steps. Never write it to a secret store, a pipeline variable, an
 > artifact, a cache or a log.

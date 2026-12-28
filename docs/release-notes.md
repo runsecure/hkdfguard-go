@@ -427,6 +427,12 @@ ring, err := dek.Build(ctx, dek.Config{
   full control there - could swap a subfolder for a junction in between. It now opens each entry
   without following a link, checks the handle resolves to exactly where the entry should be, and
   deletes it through that handle; an entry that resolves anywhere else stops the removal.
+- **Windows: the pipeline writers check who can change the output folder.** `securefile.VerifyPrivateFolder`
+  looked only for a link or junction there. It now also reads the owner and access control list of the
+  folder and of every folder above it, as it already did on Linux and macOS, and refuses one that
+  anyone but the account writing and administrators could change, or swap for another. That includes
+  most folders made directly under a drive's root. See
+  [Name the secrets](how-to/deliver-a-dek.md#name-the-secrets).
 - **macOS: an ACL entry granting only a generic right is seen.** `securefile` read each extended
   ACL entry's rights through libc, which has no name for the generic rights, so an entry granting
   only `GENERIC_WRITE` or `GENERIC_ALL` - which the kernel honours, and `ls -le` shows as granting
