@@ -22,8 +22,9 @@ import (
 // MaxSecretNameLength is the longest name Key Vault accepts for a secret.
 const MaxSecretNameLength = 127
 
-// ErrInvalidArgument reports an argument New refuses: a vault URL that isn't an https URL, no
-// credential or key ring, or client options that log response bodies.
+// ErrInvalidArgument reports an argument New refuses: a vault URL that isn't an https vault
+// address alone, no credential or key ring, or client options that log response bodies or turn off
+// challenge resource verification.
 var ErrInvalidArgument = errors.New("azurekeyvault: invalid argument")
 
 // ErrInvalidResponse reports a Get Secret response for a secret other than the one asked for.
@@ -33,11 +34,12 @@ var ErrInvalidResponse = errors.New("azurekeyvault: invalid Key Vault response")
 // Options are a cache's optional settings; the zero value gives its Key Vault client the SDK's
 // defaults and logs nothing.
 type Options struct {
-	// ClientOptions configure the cache's Key Vault client - retries, transport, the API version,
-	// challenge resource verification; nil is the SDK's defaults. They are copied by New, which adds
+	// ClientOptions configure the cache's Key Vault client - retries, transport, the API version;
+	// nil is the SDK's defaults. They are copied by New, which adds
 	// its own policy to the copy only: the caller's value, and any other client built from it, is
 	// left as it was. Options that log response bodies (Logging.IncludeBody) are refused, since they
-	// would log every secret's value.
+	// would log every secret's value, and so is DisableChallengeResourceVerification, which would
+	// send the bearer token to whatever a server's challenge names.
 	ClientOptions *azsecrets.ClientOptions
 
 	// Logger receives a debug record per fetched name while sensitive logging is enabled
@@ -89,8 +91,9 @@ type Options struct {
 // default, so give each call a context with one, or set ClientOptions.Retry.TryTimeout. A response
 // must come from the vault asked: its id must be an https URL on vaultURL's host.
 //
-// It fails with ErrInvalidArgument when vaultURL isn't an https URL, credential or ring is nil, or
-// options.ClientOptions log response bodies; or with the SDK's error when it refuses the client
+// It fails with ErrInvalidArgument when vaultURL isn't an https URL or holds a path, query, fragment
+// or credentials, credential or ring is nil, or options.ClientOptions log response bodies or set
+// DisableChallengeResourceVerification; or with the SDK's error when it refuses the client
 // options.
 func New(vaultURL string, credential azcore.TokenCredential, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
 	vaultHost, reason := answercheck.KeyVaultHost(vaultURL)
@@ -110,6 +113,11 @@ func New(vaultURL string, credential azcore.TokenCredential, ring hkdfguard.KeyR
 	}
 	if clientOptions.Logging.IncludeBody {
 		return nil, fmt.Errorf("%w: logging response bodies would log every secret's value; turn Logging.IncludeBody off for this client", ErrInvalidArgument)
+	}
+	// With it, the credential's bearer token goes to whatever resource the server's challenge names,
+	// not only to Key Vault: a hostile address would receive it.
+	if clientOptions.DisableChallengeResourceVerification {
+		return nil, fmt.Errorf("%w: DisableChallengeResourceVerification would send the bearer token to whatever the server's challenge names; leave it off", ErrInvalidArgument)
 	}
 	// Clipped, so the append copies rather than writing into spare capacity of the caller's slice.
 	// Last of the per-retry policies: closest to the transport, so every policy the caller added

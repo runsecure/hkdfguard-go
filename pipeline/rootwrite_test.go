@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/cache/filepersecret"
 	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
@@ -108,6 +110,36 @@ func TestAFolderOthersCanWrite_OrALink_IsRefused_AndNothingIsWritten(t *testing.
 	if entries, err := os.ReadDir(folder); err != nil || len(entries) != 0 {
 		t.Errorf("the folder holds %v, %v", entries, err)
 	}
+}
+
+// The temporary file's name must fit wherever the final one does: a run that failed on a long name
+// would leave the files after it as they were.
+func TestTheLongestFileName_IsWritten_AndReplaced(t *testing.T) {
+	long := strings.Repeat("n", 255)
+	if !filepersecret.IsValidName(long) {
+		t.Fatal("the cache can't read a 255-character name")
+	}
+	folder := t.TempDir()
+	for _, value := range []string{"first", "second"} {
+		w := pulledWriter(map[string]string{"a": value, long: value, "z": value})
+		if err := w.WriteProtectedSecretFiles(folder); err != nil {
+			t.Fatal(err)
+		}
+		requireOnlyFiles(t, folder, "a", long, "z")
+		if got, err := os.ReadFile(filepath.Join(folder, long)); err != nil || string(got) != value {
+			t.Errorf("got %q, %v; want %q", got, err, value)
+		}
+	}
+
+	folder = t.TempDir()
+	if err := pulledWriter(map[string]string{long: "new"}).WriteProtectedSecretFiles(folder, hkdfguard.ReplaceExisting(false)); err != nil {
+		t.Fatal(err)
+	}
+	requireOnlyFiles(t, folder, long)
+	if err := pulledWriter(map[string]string{"x": "json"}).WriteJSONSecrets(filepath.Join(folder, long)); err != nil {
+		t.Fatal(err)
+	}
+	requireOnlyFiles(t, folder, long)
 }
 
 func TestWriteProtectedSecretFiles_ReplacesALinkToAFileOutside_RatherThanWritingThroughIt(t *testing.T) {

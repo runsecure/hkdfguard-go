@@ -226,6 +226,13 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Fixes
 
+- **Azure: `DisableChallengeResourceVerification` and a vault URL with more than a host are refused.**
+  The option sent the bearer token to whatever a server's challenge named. The Azure Key Vault cache
+  and pipeline writer now fail with `ErrInvalidArgument` when it is set, and unless the vault URL is
+  `https://{vault}...` alone: no path, query, fragment or credentials. As in the .NET port.
+- **Pipeline writers can write a file name of 234 to 255 characters.** The temporary file's name was
+  the final name and 22 characters more, too long for the filesystem, so the write failed partway
+  through and left new and old values side by side. It is now random alone.
 - **macOS: the native loader no longer trusts a folder administrators can rearrange.** `/`, `/Library`,
   `/Library/Application Support` and `/Users` could be writable by `wheel` or `admin`, so a process
   of an administrator's could, with no password, rename the install's folder aside between its

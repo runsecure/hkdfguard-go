@@ -33,9 +33,11 @@ func SecretsManager(name string, answered *string) string {
 }
 
 // KeyVaultHost is the host of the vault at vaultURL as KeyVault compares it - lowercased, without
-// the https default port - and reason is why vaultURL isn't an https URL with a host ("" when it
-// is). The reason names the URL by scheme, host and path alone, never its user information, query
-// or fragment, and doesn't quote one that can't be parsed.
+// the https default port - and reason is why vaultURL isn't a vault's https URL alone ("" when it
+// is). User information, a path but "/", a query and a fragment are refused, empty ones too: the SDK
+// appends each request's path to the URL, so any of them would send requests, and the bearer token,
+// somewhere other than the vault's API. The reason names a URL that isn't https by scheme, host and
+// path alone, and doesn't quote any other.
 func KeyVaultHost(vaultURL string) (host, reason string) {
 	u, err := url.Parse(vaultURL)
 	if err != nil {
@@ -44,6 +46,10 @@ func KeyVaultHost(vaultURL string) (host, reason string) {
 	if u.Scheme != "https" || u.Host == "" {
 		return "", fmt.Sprintf("the vault URL '%s' isn't one: https://{vault}.vault.azure.net/",
 			(&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String())
+	}
+	// A URL ending in a bare '#' parses the same as one without it.
+	if u.User != nil || u.Path != "" && u.Path != "/" || u.ForceQuery || u.RawQuery != "" || strings.Contains(vaultURL, "#") {
+		return "", "the vault URL must be https://{vault}.vault.azure.net/ (or a sovereign cloud's) alone, with no path, query, fragment or credentials (it isn't quoted here, since it may hold credentials)"
 	}
 	return canonicalHost(u), ""
 }

@@ -191,6 +191,21 @@ func TestNew_ChecksTheVaultCredentialAndOptions(t *testing.T) {
 			}
 			return err
 		},
+		"an https vault URL with credentials": func() error {
+			_, err := New("https://user:hunter2@x.vault.azure.net/", fakeCredential{}, protector, names, Options{})
+			if err != nil && strings.Contains(err.Error(), "hunter2") {
+				t.Errorf("the error quotes the URL: %v", err)
+			}
+			return err
+		},
+		"a vault URL with a path": func() error {
+			_, err := New("https://x.vault.azure.net/elsewhere", fakeCredential{}, protector, names, Options{})
+			return err
+		},
+		"no challenge verification": func() error {
+			_, err := New(vaultURL, fakeCredential{}, protector, names, Options{ClientOptions: &azsecrets.ClientOptions{DisableChallengeResourceVerification: true}})
+			return err
+		},
 		"logged bodies": func() error {
 			_, err := New(vaultURL, fakeCredential{}, protector, names, Options{ClientOptions: logging})
 			return err

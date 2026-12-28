@@ -397,6 +397,15 @@ func TestOptionsThatLogResponseBodies_AreRefused(t *testing.T) {
 	}
 }
 
+// It would send the bearer token to whatever a server's challenge names.
+func TestDisablingChallengeResourceVerification_IsRefused(t *testing.T) {
+	options := &azsecrets.ClientOptions{DisableChallengeResourceVerification: true}
+
+	if _, err := New(vaultURL, fakeCredential{}, newRing(t), Options{ClientOptions: options}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "DisableChallengeResourceVerification") {
+		t.Fatalf("got %v; want ErrInvalidArgument", err)
+	}
+}
+
 type markerPolicy struct{}
 
 func (markerPolicy) Do(req *policy.Request) (*http.Response, error) { return req.Next() }
@@ -456,9 +465,10 @@ func TestTheDefaultOptions_MakeNoCallUntilASecretIsRequested(t *testing.T) {
 	requireMissing(t, c, "not:a:secret")
 }
 
-// A refused vault URL is named by scheme, host and path alone: it may carry credentials.
+// A refused vault URL is never quoted with what may be credentials.
 func TestNew_ARefusedVaultURL_IsNeverQuotedWhole(t *testing.T) {
-	for _, vaultURL := range []string{"http://user:hunter2@myvault.vault.azure.net/?sig=hunter2#hunter2", "https://user:hunter2@[::1/"} {
+	for _, vaultURL := range []string{"http://user:hunter2@myvault.vault.azure.net/?sig=hunter2#hunter2", "https://user:hunter2@[::1/",
+		"https://user:hunter2@myvault.vault.azure.net/", "https://myvault.vault.azure.net/hunter2", "https://myvault.vault.azure.net/?sig=hunter2", "https://myvault.vault.azure.net/#hunter2"} {
 		_, err := New(vaultURL, fakeCredential{}, newRing(t), Options{})
 		if !errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("got %v", err)

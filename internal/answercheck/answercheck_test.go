@@ -87,7 +87,12 @@ func TestKeyVaultHost_RequiresHTTPS_AndNeverQuotesCredentials(t *testing.T) {
 		}
 	}
 	for _, vaultURL := range []string{"", "v.vault.azure.net", "http://v.vault.azure.net/", "https:///path",
-		"http://user:hunter2@v.vault.azure.net/?sig=token#frag", "https://user:hunter2@[::1/"} {
+		"http://user:hunter2@v.vault.azure.net/?sig=token#frag", "https://user:hunter2@[::1/",
+		// Anything beside the vault's address.
+		"https://user:hunter2@v.vault.azure.net/", "https://hunter2@v.vault.azure.net", "https://@v.vault.azure.net/",
+		"https://v.vault.azure.net/hunter2", "https://v.vault.azure.net/secrets/", "https://v.vault.azure.net//", "https://v.vault.azure.net/%2F",
+		"https://v.vault.azure.net/?sig=token", "https://v.vault.azure.net?sig=token", "https://v.vault.azure.net/?",
+		"https://v.vault.azure.net/#token", "https://v.vault.azure.net/#"} {
 		host, reason := KeyVaultHost(vaultURL)
 		if host != "" || reason == "" || strings.Contains(reason, "hunter2") || strings.Contains(reason, "token") {
 			t.Errorf("%q: %q, %q", vaultURL, host, reason)
