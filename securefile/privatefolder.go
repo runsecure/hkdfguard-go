@@ -15,7 +15,7 @@ import (
 // for a root-owned sticky one such as /tmp; and a symbolic link on the way is followed only if root or
 // the user owns it. The folder itself must not be a symbolic link. On Windows the folder and every
 // folder above it are owned by the user, SYSTEM, Administrators or TrustedInstaller; the folder grants
-// no one else the right to change it or what is in it; no folder above it grants anyone else the right
+// no one else the right to change it or what is in it, or is created in it; no folder above it grants anyone else the right
 // to delete or rename what is in it, or to take control of it; and none is a symbolic link, junction
 // or other reparse point. On any other system only a link is refused.
 //

@@ -456,7 +456,8 @@ ring, err := dek.Build(ctx, dek.Config{
   looked only for a link or junction there. It now also reads the owner and access control list of the
   folder and of every folder above it, as it already did on Linux and macOS, and refuses one that
   anyone but the account writing and administrators could change, or swap for another. That includes
-  most folders made directly under a drive's root. See
+  most folders made directly under a drive's root, and a folder whose permissions let anyone else
+  change only the files created in it. See
   [Name the secrets](how-to/deliver-a-dek.md#name-the-secrets).
 - **macOS: an ACL entry granting only a generic right is seen.** `securefile` read each extended
   ACL entry's rights through libc, which has no name for the generic rights, so an entry granting

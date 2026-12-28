@@ -175,6 +175,11 @@ const guardedFolderRights = guardedRights | rightWriteAttributes
 // sidOwnerRights is OWNER RIGHTS: whoever owns the item at the time.
 const sidOwnerRights = "S-1-3-4"
 
+// sidCreatorOwner is CREATOR OWNER: in an inherit-only entry, replaced by whoever creates the file.
+// (CREATOR GROUP becomes that user's primary group, which can be every user of a domain, so it isn't
+// trusted.)
+const sidCreatorOwner = "S-1-3-0"
+
 // ACE types (winnt.h).
 const (
 	aceAllowed               = 0x00
@@ -365,7 +370,8 @@ func whyUntrustedWindows(security winSecurity, item string, guarded uint32, trus
 // account writing, and the administrators can change:
 //
 //   - It, and every folder above it, is owned by SYSTEM, Administrators, TrustedInstaller or user.
-//   - It grants no one else guardedFolderRights. A folder above it grants no one else
+//   - It grants no one else guardedFolderRights, on itself or, through an inherit-only entry, on what
+//     is created in it, since each file written there would take that entry. A folder above it grants no one else
 //     guardedParentRights; creating new entries there is allowed, since it can't affect a folder that
 //     already exists. On the drive root Delete is ignored too: a root can't be deleted or renamed,
 //     and a data drive's grants it to Authenticated Users.
@@ -409,8 +415,28 @@ func verifyPrivateWindowsFolder(folders []string, user string, getSecurity func(
 		if why := whyUntrustedWindows(security, folder, guarded, trusted, owners, accountName); why != "" {
 			return refused(why)
 		}
+		if i == len(folders)-1 {
+			created := append(slices.Clone(trusted), sidCreatorOwner)
+			if why := whyUntrustedWindows(onlyInherited(security), folder, guarded, created, owners, accountName); why != "" {
+				return refused(why + ", on what is created in it")
+			}
+		}
 	}
 	return nil
+}
+
+// onlyInherited is security with its inherit-only entries alone, as they apply to what is created in
+// the folder.
+func onlyInherited(security winSecurity) winSecurity {
+	var aces []winACE
+	for _, ace := range security.aces {
+		if ace.flags&inheritOnlyACE != 0 {
+			ace.flags &^= inheritOnlyACE
+			aces = append(aces, ace)
+		}
+	}
+	security.aces = aces
+	return security
 }
 
 // extendedLength is a long path (absolute and normalized) in its extended-length form, which Win32

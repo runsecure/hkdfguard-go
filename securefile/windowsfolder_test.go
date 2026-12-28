@@ -49,6 +49,10 @@ func TestWindowsPrivateFolder_AcceptsAFolderOnlyTheUserAndAdministratorsCanChang
 		"others may create entries above it": {winParent: winFolder(sidAdministrators, allow(sidAuthenticated, rightsWrite))},
 		"an entry above that only what is created inherits": {winParent: winFolder(sidAdministrators, allow(sidAuthenticated, rightsModify, inheritOnlyACE))},
 		"a data drive's root":                               {winRoot: winFolder(sidSystem, allow(sidAuthenticated, rightsModify))},
+		"what is created in it is the trusted's to change, and anyone's to read": {winOut: winFolder(sidWriter,
+			allow(sidSystem, rightsFullControl, inheritOnlyACE), allow(sidWriter, rightsFullControl, inheritOnlyACE),
+			allow(sidOwnerRights, rightsFullControl, inheritOnlyACE), allow(sidCreatorOwner, rightsFullControl, inheritOnlyACE),
+			allow(sidAuthenticated, 0x1200a9, inheritOnlyACE), winACE{aceType: aceDenied, flags: inheritOnlyACE, mask: rightsModify, sid: sidUsers})},
 	} {
 		if err := verifyWinFolder(changed, ""); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -73,6 +77,19 @@ func TestWindowsPrivateFolder_RefusesAFolderSomeoneElseCouldChange(t *testing.T)
 	requireKeyFileError(t, verifyWinFolder(map[string]winSecurity{winRoot: winFolder(sidSystem, allow(sidUsers, rightDeleteSubdirectoriesAndFiles))}, ""), ErrUntrusted,
 		fmt.Sprintf("'%s' grants ", winRoot))
 	requireKeyFileError(t, verifyWinFolder(map[string]winSecurity{winOut: {owner: sidWriter, daclAbsent: true}}, ""), ErrUntrusted, "no DACL")
+}
+
+func TestWindowsPrivateFolder_RefusesAFolderWhoseNewFilesSomeoneElseCouldChange(t *testing.T) {
+	const creatorGroup = "S-1-3-1"
+	for _, sid := range []string{sidAuthenticated, creatorGroup} {
+		for _, rights := range []uint32{rightWriteData, rightWriteAttributes, rightDelete, rightChangePermissions, rightGenericAll, rightGenericWrite, rightsModify} {
+			err := verifyWinFolder(map[string]winSecurity{winOut: winFolder(sidWriter, allow(sid, rights, inheritOnlyACE))}, "")
+			requireKeyFileError(t, err, ErrUntrusted, fmt.Sprintf("'%s' grants ", winOut))
+			requireKeyFileError(t, err, ErrUntrusted, ", on what is created in it. ")
+		}
+	}
+	unevaluable := winACE{aceType: aceAllowedCallbackObject, flags: inheritOnlyACE, mask: rightsModify}
+	requireKeyFileError(t, verifyWinFolder(map[string]winSecurity{winOut: winFolder(sidWriter, unevaluable)}, ""), ErrUntrusted, "can't evaluate, on what is created in it")
 }
 
 func TestWindowsPrivateFolder_RefusesAnotherOwner_AndALink(t *testing.T) {
