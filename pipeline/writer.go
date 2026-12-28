@@ -241,7 +241,9 @@ func (w *Writer) PullSecrets(ctx context.Context) error {
 // The folder must be one only this user and the administrators can change, as
 // securefile.VerifyPrivateFolder checks: on Linux and macOS owned by this user or root and writable by
 // no one else, as every folder above it must be (a root-owned sticky one such as /tmp aside); and
-// nowhere a symbolic link or junction. Otherwise nothing is written and the error wraps
+// nowhere a symbolic link or junction. On Windows its owner and access control list decide, and those
+// of the folders above it: one made directly under a drive's root, which usually lets every signed-in
+// user modify it, is refused. Otherwise nothing is written and the error wraps
 // securefile.ErrUntrusted.
 //
 // Each file is atomic; the set is not. Files are written one at a time, so a failure or a stop
@@ -252,7 +254,7 @@ func (w *Writer) PullSecrets(ctx context.Context) error {
 //
 // Only encrypted values are written, but cache/filepersecret refuses a folder or file anyone but
 // administrators and the principals it trusts can modify: write them where the deployment can set
-// that, or set it once they're written. A folder made here is given mode 0755 and a file 0644, less
+// that. A folder made here is given mode 0755 and a file 0644, less
 // the umask. A replaced file is a new file: it keeps the old one's permission bits, but not its
 // owner or any ACL set on it, and inherits the folder's ACL where the platform has them.
 //
