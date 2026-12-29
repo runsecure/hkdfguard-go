@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// The rules for who may read a secret file (KeyFileTrustOptions.RequirePrivateSecrets), whether an
+// The rules for who may read a secret file (KeyFileTrustOptions.AllowSharedSecrets), whether an
 // opened file is the one checked, the macOS rights word, and the Windows principals never trusted:
 // checked on every platform, free of system calls.
 
@@ -17,7 +17,7 @@ const uidService = 1003 // the account the service runs as, which reads its key
 func privateTrust(readerGroups ...uint32) KeyFileTrust {
 	return NewKeyFileTrust(KeyFileTrustOptions{
 		UnixUserIDs: []uint32{uidDeployer}, UnixGroupIDs: []uint32{gidDeployers},
-		RequirePrivateSecrets: true, SecretReaderUnixGroupIDs: readerGroups,
+		SecretReaderUnixGroupIDs: readerGroups,
 	})
 }
 
@@ -278,17 +278,20 @@ func TestWindowsSecretReaders_RefuseWhatIsntASid_OrAGroupEveryoneIsIn(t *testing
 
 func TestKeyFileTrust_KeepsThePrivateOptions_AndCopiesTheirLists(t *testing.T) {
 	groups, sids := []uint32{3001}, []string{sidServiceReader}
-	trust := NewKeyFileTrust(KeyFileTrustOptions{RequirePrivateSecrets: true, SecretReaderUnixGroupIDs: groups, SecretReaderWindowsPrincipals: sids})
+	trust := NewKeyFileTrust(KeyFileTrustOptions{AllowSharedSecrets: true, SecretReaderUnixGroupIDs: groups, SecretReaderWindowsPrincipals: sids})
 	groups[0], sids[0] = 9, "changed"
-	if !trust.RequirePrivateSecrets() || fmt.Sprint(trust.SecretReaderUnixGroupIDs()) != "[3001]" ||
+	if !trust.AllowSharedSecrets() || fmt.Sprint(trust.SecretReaderUnixGroupIDs()) != "[3001]" ||
 		fmt.Sprint(trust.SecretReaderWindowsPrincipals()) != "["+sidServiceReader+"]" {
-		t.Fatalf("got %v %v %v", trust.RequirePrivateSecrets(), trust.SecretReaderUnixGroupIDs(), trust.SecretReaderWindowsPrincipals())
+		t.Fatalf("got %v %v %v", trust.AllowSharedSecrets(), trust.SecretReaderUnixGroupIDs(), trust.SecretReaderWindowsPrincipals())
 	}
 	trust.SecretReaderUnixGroupIDs()[0] = 9
 	if trust.SecretReaderUnixGroupIDs()[0] != 3001 {
 		t.Fatal("the accessor handed out the list itself")
 	}
-	if AdministratorsOnly().RequirePrivateSecrets() {
-		t.Fatal("RequirePrivateSecrets is on by default")
+	if private := trust.WithoutSharedSecrets(); private.AllowSharedSecrets() || fmt.Sprint(private.SecretReaderUnixGroupIDs()) != "[3001]" || !trust.AllowSharedSecrets() {
+		t.Fatal("WithoutSharedSecrets didn't turn off that alone, on a copy")
+	}
+	if AdministratorsOnly().AllowSharedSecrets() {
+		t.Fatal("AllowSharedSecrets is on by default")
 	}
 }

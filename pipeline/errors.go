@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 var (
@@ -28,6 +30,10 @@ var (
 	// ErrNotPulled reports WriteProtectedSecretFiles called before a pull has completed - the .NET
 	// InvalidOperationException.
 	ErrNotPulled = errors.New("pipeline: no secrets have been pulled: call PullSecrets first")
+
+	// ErrIncomplete reports a write of an incomplete set: the last pull found no value for some of the
+	// secrets named (PullSecrets returned a *MissingSecretsError) and Options.AllowPartial isn't set.
+	ErrIncomplete = errors.New("pipeline: the last pull found no value for some of the secrets named")
 )
 
 // MissingSecretsError reports every secret name PullSecrets found no value for, once every other
@@ -38,16 +44,16 @@ type MissingSecretsError struct {
 }
 
 func (e *MissingSecretsError) Error() string {
-	return "pipeline: the secret store holds no value for: " + strings.Join(e.SecretNames, ", ")
+	return printable.Text("pipeline: the secret store holds no value for: " + strings.Join(e.SecretNames, ", "))
 }
 
 // Is reports whether target is ErrSecretNotFound.
 func (e *MissingSecretsError) Is(target error) bool { return target == ErrSecretNotFound }
 
 func invalidArgument(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalidArgument, fmt.Sprintf(format, args...))
+	return fmt.Errorf("%w: %s", ErrInvalidArgument, printable.Text(fmt.Sprintf(format, args...)))
 }
 
 func invalidData(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalidSecretData, fmt.Sprintf(format, args...))
+	return fmt.Errorf("%w: %s", ErrInvalidSecretData, printable.Text(fmt.Sprintf(format, args...)))
 }

@@ -46,6 +46,23 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
   a proxy's own JSON - as a secret with no keys, so a `cache.Collection` answered from a later
   source. It now fails with `ErrInvalidSecretData`. `cache.CaptureJSONKeysRequiring` does the same
   for other stores.
+- **A writer refuses to write an incomplete set of secrets.** After a pull that found some values
+  missing, `WriteProtectedSecretFiles`, `WriteJSONSecrets` and their stream forms fail with the new
+  `pipeline.ErrIncomplete`. Set `Options.AllowPartial` on any of the pipeline modules to write what was
+  found. `pipeline/awssecretsmanager.New` takes an `Options` for it.
+- **A folder is created only inside a folder that passes the checks.** The writers used to make the
+  whole path first. `securefile.MakePrivateFolder` does it for any caller.
+- **An iteration count below 2,000 is refused** in a PKCS#12 file or encrypted PEM key read with a
+  password (`certificate.ErrInvalidFile`), and every way a file fails to decrypt gives one error.
+- **The environment no longer chooses Vault's CA.** `ConfigureTLS` fails while `VAULT_CACERT`,
+  `VAULT_CACERT_BYTES`, `VAULT_CAPATH`, `SSL_CERT_FILE` or `SSL_CERT_DIR` is set and `TLSOptions` names
+  no CA, unless `TLSOptions.AllowEnvironmentCA` is set; `New` refuses an https client under the last two.
+- **A Vault mount path holding `sys`, `auth` or `identity` is refused**, as is a KV version 1 secret
+  path, unless `Options.AllowReservedMountSegments` is set; never as the first segment.
+- **The AWS modules refuse a plain-http endpoint** anywhere but loopback, and an HTTP client with
+  `InsecureSkipVerify`.
+- **A key version must fit 32 bits**, in `managed.NewPipelineDataProtector` and when a value is formatted,
+  as it always had to when one was read.
 - **The file caches log "completed" (event 1) only once the operation has succeeded**, as the other
   caches do.
 
@@ -180,13 +197,14 @@ ring, err := dek.Build(ctx, dek.Config{
   nothing. `native.SessionMemoryBytes` gives the size. The Go port of the Python and Ruby ports'
   `SessionMemory.reserve`. Without it, a process holding more than about six keys fails with
   status -118 - possibly weeks in, when a rotation adds a key.
-- **Opt-in check of who may read a private key.** `securefile.KeyFileTrustOptions.RequirePrivateSecrets`
-  refuses a secret file - one read through `securefile.ParseTrustedFile`, as a certificate's PEM
+- **A check of who may read a private key.** `securefile` now refuses a secret file - one read through `securefile.ParseTrustedFile`, as a certificate's PEM
   private key or PKCS#12 file and a Vault client key are - that anyone but the administrators, the
   trusted principals, the process's own account and the new `SecretReaderUnixGroupIDs` and
   `SecretReaderWindowsPrincipals` may read: by the mode's other or group bits, an ACL entry, or a
-  Windows DACL entry. It is off by default. The Vault modules' `ConfigureTLS` now reads
-  `ClientKey` as a secret file, so the option covers it.
+  Windows DACL entry. `KeyFileTrustOptions.AllowSharedSecrets` turns it off, except for a private key
+  no password protects and a Vault client key (`KeyFileTrust.WithoutSharedSecrets`).
+- **`Options.RequireHTTPS`** in the Vault modules refuses plain http on loopback too. Without it, each
+  connection is now checked to be to loopback before anything is sent on it.
 - **ChaCha20-Poly1305** (`hkdfguard.ChaCha20Poly1305`) alongside AES-256-GCM
   (`hkdfguard.AES256GCM`), chosen per key: native keys, managed keys and the pipeline. A
   ChaCha20-Poly1305 value from the pipeline decrypts on the host, and in every port.

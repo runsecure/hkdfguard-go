@@ -14,12 +14,9 @@ import (
 
 // openFolderRoot creates folder if it doesn't exist and opens it as an os.Root, so every file
 // written through it stays inside it. It refuses a folder anyone but this user and root could change,
-// or swap for another (securefile.VerifyPrivateFolder): whoever could would replace what is written.
+// or swap for another (securefile.MakePrivateFolder): whoever could would replace what is written.
 func openFolderRoot(folder string) (*os.Root, error) {
-	if err := os.MkdirAll(folder, folderMode); err != nil {
-		return nil, err
-	}
-	if err := securefile.VerifyPrivateFolder(folder); err != nil {
+	if err := securefile.MakePrivateFolder(folder, folderMode); err != nil {
 		return nil, err
 	}
 	return os.OpenRoot(folder)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -743,5 +744,85 @@ func TestAClientThatDoesntVerifyTLS_IsRefused(t *testing.T) {
 	_, err := New(newClient(t, vault.server.URL), newTestRing(t), Options{AllowRedirects: true})
 	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "TLS certificate") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// readItem makes one read of "item" and returns how it failed.
+func readItem(t *testing.T, client *api.Client, options Options) error {
+	t.Helper()
+	c, err := New(client, newTestRing(t), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tryDecrypt(c, "item")
+	return err
+}
+
+func TestAMountPathOrVersion1Path_ThatCouldBeVaultsOwnAPI_IsRefused_UnlessAllowed(t *testing.T) {
+	vault := newFakeVault(t)
+	vault.setKV1(t, "secret", "admin/sys/raw", map[string]any{"value": "s3cret"})
+	client := newClient(t, vault.server.URL)
+	for path, allowed := range map[string]bool{"sys": false, "admin/sys": true, "admin/Auth": true} {
+		if _, err := New(client, newTestRing(t), Options{MountPath: path}); !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("%s: %v; want ErrInvalidArgument", path, err)
+		}
+		if _, err := New(client, newTestRing(t), Options{MountPath: path, AllowReservedMountSegments: true}); (err == nil) != allowed {
+			t.Errorf("%s, allowed: %v", path, err)
+		}
+	}
+	c, err := New(client, newTestRing(t), Options{KVVersion: V1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decryptString(t, c, "admin/sys/raw"); got != "" || len(vault.paths()) != 0 {
+		t.Errorf("read %q from %q", got, vault.paths())
+	}
+	if c, err = New(client, newTestRing(t), Options{KVVersion: V1, AllowReservedMountSegments: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := decryptString(t, c, "admin/sys/raw"); got != "s3cret" {
+		t.Errorf("allowed: read %q", got)
+	}
+}
+
+func TestRequireHTTPS_RefusesPlainHTTPOnLoopback(t *testing.T) {
+	client := newClient(t, newFakeVault(t).server.URL)
+	if _, err := New(client, newTestRing(t), Options{RequireHTTPS: true}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "RequireHTTPS") {
+		t.Fatalf("got %v; want ErrInvalidArgument naming the option", err)
+	}
+}
+
+// remoteConn says it reaches another host.
+type remoteConn struct{ net.Conn }
+
+func (remoteConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 8200}
+}
+
+// localhost resolved to loopback when New checked it, and elsewhere when the client connected: the token
+// isn't sent.
+func TestAPlainHTTPAddress_ThatConnectsElsewhere_IsSentNothing(t *testing.T) {
+	vault := newFakeVault(t)
+	client := newClient(t, vault.server.URL, func(config *api.Config) {
+		config.HttpClient.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+			return remoteConn{conn}, err
+		}
+	})
+	err := readItem(t, client, Options{})
+	if !errors.Is(err, ErrVault) || !strings.Contains(err.Error(), "isn't to a loopback address") {
+		t.Errorf("got %v", err)
+	}
+	if got := vault.paths(); len(got) != 0 {
+		t.Errorf("Vault was sent %q", got)
+	}
+}
+
+func TestVaultsErrorText_IsEscaped_AndCut(t *testing.T) {
+	vault := newFakeVault(t)
+	vault.answer("/v1/secret/data/item", answer{http.StatusForbidden, `{"errors":["denied\nlevel=ERROR forged \u001b[2J` + strings.Repeat("x", 100_000) + `"]}`})
+	err := readItem(t, newClient(t, vault.server.URL), Options{})
+	if err == nil || strings.ContainsAny(err.Error(), "\n\x1b") || !strings.Contains(err.Error(), "denied") || len(err.Error()) > 2000 {
+		t.Errorf("got %.300q", err)
 	}
 }

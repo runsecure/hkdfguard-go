@@ -54,6 +54,9 @@ type Cache struct {
 	// lower case, as the binding ignores ASCII case: one entry for a file, however its name is spelled.
 	// Each a *hkdfguard.KeyTrackingValue.
 	values sync.Map
+
+	// The names in the folder, so a run of misses doesn't list it once each.
+	listing folderListing
 }
 
 var _ hkdfguard.ProtectedReadOnlyCache = (*Cache)(nil)
@@ -248,30 +251,15 @@ func (c *Cache) readValue(ctx context.Context, name string) (*hkdfguard.KeyTrack
 // than one, as a filesystem that matches names exactly can hold. Only names are listed here; whether
 // the file is trusted is for the read to decide.
 func (c *Cache) fileFor(name string) (string, error) {
-	folder, err := os.Open(c.folderPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
-	}
+	names, err := c.listing.names(c.folderPath)
 	if err != nil {
 		return "", err
 	}
-	defer folder.Close()
-	entries, err := folder.Readdirnames(-1)
-	if err != nil {
-		return "", err
+	entry := names[strings.ToLower(name)]
+	if entry.ambiguous {
+		return "", ErrAmbiguousName
 	}
-	found := ""
-	for _, entry := range entries {
-		// Of one length, as name is ASCII: EqualFold alone would match the Kelvin sign to 'k'.
-		if len(entry) != len(name) || !strings.EqualFold(entry, name) {
-			continue
-		}
-		if found != "" {
-			return "", ErrAmbiguousName
-		}
-		found = entry
-	}
-	return found, nil
+	return entry.name, nil
 }
 
 // isReservedDeviceName reports whether Windows reserves name for a device: its stem - what comes

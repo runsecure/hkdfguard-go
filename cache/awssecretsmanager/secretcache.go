@@ -14,6 +14,7 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/internal/answercheck"
+	"github.com/runsecure/hkdfguard-go/internal/awscheck"
 )
 
 // MaxSecretNameLength is the longest name Secrets Manager accepts for a secret.
@@ -92,10 +93,22 @@ type Options struct {
 // decryption, socket reads, and any the application's HTTPClient adds).
 //
 // The client is the application's: it creates and configures it (credentials, region, retries,
-// timeouts, HTTP client). It fails with ErrInvalidArgument when client or ring is nil.
+// timeouts, HTTP client). It fails with ErrInvalidArgument when client or ring is nil, when it
+// doesn't verify the server's certificate (InsecureSkipVerify), or when its endpoint is plain http
+// anywhere but loopback - checked again on each request, for an endpoint New can't see.
 func New(client Client, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
 	if client == nil {
 		return nil, fmt.Errorf("%w: a Secrets Manager client is required (a *secretsmanager.Client)", ErrInvalidArgument)
+	}
+	if c, ok := client.(interface{ Options() secretsmanager.Options }); ok {
+		options := c.Options()
+		reason := awscheck.BaseEndpoint(options.BaseEndpoint)
+		if reason == "" {
+			reason = awscheck.HTTPClient(options.HTTPClient)
+		}
+		if reason != "" {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidArgument, reason)
+		}
 	}
 	if ring == nil {
 		return nil, fmt.Errorf("%w: a key ring is required", ErrInvalidArgument)
@@ -131,6 +144,7 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 	// The value reaches the sink through the capture middleware; the output holds it blanked, so it
 	// isn't read here.
 	capture := &captureMiddleware{sink: sink}
+	defer capture.finish()
 	out, err := s.client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{SecretId: aws.String(name)}, capture.apply)
 	if err != nil {
 		if notFound := (*types.ResourceNotFoundException)(nil); errors.As(err, &notFound) {

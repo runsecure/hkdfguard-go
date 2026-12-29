@@ -122,7 +122,7 @@ func decodeProtectedPKCS12(data, password []byte, protected bool) (*pkcs12Conten
 		return nil, fmt.Errorf("%w: the PKCS#12 contents: %v", ErrInvalidFile, err)
 	}
 
-	budget := &iterationBudget{}
+	budget := &iterationBudget{passwordless: len(password) == 0}
 	// The passwords to try: the one given; for none, the empty BMPString (00 00) and no bytes at all.
 	candidates := [][]byte{password}
 	if len(password) == 0 {
@@ -239,8 +239,9 @@ func readAuthenticatedSafe(authSafe, password []byte, budget *iterationBudget, p
 			hkdfguard.Wipe(plaintext)
 			if err != nil {
 				// Contents that decrypted to nonsense were decrypted with the wrong password.
+				// Which part of them made no sense isn't said: see decryptPKCS8.
 				if errors.Is(err, ErrInvalidFile) {
-					err = fmt.Errorf("%w: %v", ErrWrongPassword, err)
+					err = ErrWrongPassword
 				}
 				return fail(err)
 			}
@@ -350,8 +351,10 @@ func decryptPKCS8(der, password []byte, budget *iterationBudget) (crypto.Signer,
 	defer hkdfguard.Wipe(plaintext)
 	key, err := parsePKCS8(plaintext)
 	if err != nil {
-		// A key that decrypted to nonsense was decrypted with the wrong password.
-		return nil, fmt.Errorf("%w: the key doesn't decrypt to one", ErrWrongPassword)
+		// A key that decrypted to nonsense was decrypted with the wrong password. The error is the one
+		// decryptPBE gives for bad padding: were the two told apart, someone who could alter the file
+		// and see how loading it failed could decrypt it a byte at a time (a padding oracle).
+		return nil, ErrWrongPassword
 	}
 	return key, nil
 }

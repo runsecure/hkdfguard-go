@@ -26,7 +26,7 @@ func ExampleNew() {
 		log.Fatal(err)
 	}
 	writer, err := awssecretsmanager.New(secretsmanager.NewFromConfig(cfg), protector,
-		[]string{"prod/app#username", "prod/app#password", "prod/api-key"})
+		[]string{"prod/app#username", "prod/app#password", "prod/api-key"}, awssecretsmanager.Options{})
 	if err != nil {
 		log.Fatal(err)
 	}

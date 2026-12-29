@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"sync"
 
@@ -90,6 +91,23 @@ type session struct {
 	budget *encryptionBudget
 	logger *slog.Logger
 }
+
+// String describes the session without its key, which fmt would otherwise print.
+func (s *session) String() string {
+	if s == nil {
+		return "managed.session(nil)"
+	}
+	return fmt.Sprintf("managed.session(%v, key redacted)", s.algorithm)
+}
+
+// GoString is String, for %#v.
+func (s *session) GoString() string { return s.String() }
+
+// Format writes String whatever the verb, so none of them prints the key.
+func (s *session) Format(state fmt.State, _ rune) { _, _ = io.WriteString(state, s.String()) }
+
+// LogValue is String, for log/slog.
+func (s *session) LogValue() slog.Value { return slog.StringValue(s.String()) }
 
 // newSession builds a session for algorithm over dek, taking ownership of dek: it is zeroed before
 // this returns or fails when the session doesn't keep it (ChaCha20-Poly1305 keeps K_chacha only),

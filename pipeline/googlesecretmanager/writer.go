@@ -45,6 +45,10 @@ type Options struct {
 	// a REST response is a JSON body the client decodes out of the writer's reach, while over gRPC
 	// the buffer the response arrived in is zeroed.
 	REST bool
+
+	// AllowPartial lets the secrets a pull found be written when it found no value for some of the
+	// others; see pipeline.Options.
+	AllowPartial bool
 }
 
 // newClient makes the Secret Manager client New uses: gRPC unless rest, with options, and a logger
@@ -123,7 +127,7 @@ func New(ctx context.Context, projectID string, protector hkdfguard.PipelineData
 	if err != nil {
 		return nil, err
 	}
-	writer, err := newWriterWithClient(client, projectID, protector, secretNames)
+	writer, err := newWriterWithClient(client, projectID, protector, secretNames, options.AllowPartial)
 	if err != nil {
 		_ = client.Close()
 		return nil, err
@@ -133,7 +137,7 @@ func New(ctx context.Context, projectID string, protector hkdfguard.PipelineData
 
 // newWriterWithClient is New over client, which the writer closes when it is closed if client is an
 // io.Closer.
-func newWriterWithClient(client secretClient, projectID string, protector hkdfguard.PipelineDataProtector, secretNames []string) (*pipeline.Writer, error) {
+func newWriterWithClient(client secretClient, projectID string, protector hkdfguard.PipelineDataProtector, secretNames []string, allowPartial bool) (*pipeline.Writer, error) {
 	if client == nil {
 		return nil, invalidArgument("a Secret Manager client is required.")
 	}
@@ -141,10 +145,11 @@ func newWriterWithClient(client secretClient, projectID string, protector hkdfgu
 		return nil, invalidArgument("'%s' isn't a Google Cloud project ID or number.", projectID)
 	}
 	writer, err := pipeline.New(protector, secretNames, &secretStore{
-		client:      client,
-		projectID:   projectID,
-		callOptions: []gax.CallOption{gax.WithGRPCOptions(grpc.ForceCodecV2(receiveBufferScrubber{}))},
-	}, pipeline.Options{})
+		client:    client,
+		projectID: projectID,
+		callOptions: []gax.CallOption{gax.WithGRPCOptions(
+			grpc.ForceCodecV2(receiveBufferScrubber{}), grpc.MaxCallRecvMsgSize(gsmcheck.MaxResponseBytes))},
+	}, pipeline.Options{AllowPartial: allowPartial})
 	if err != nil {
 		return nil, &argumentError{err: err}
 	}

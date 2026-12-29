@@ -18,7 +18,7 @@
 //	if err != nil { ... }
 //	defer protector.Close()
 //	writer, err := awssecretsmanager.New(secretsmanager.NewFromConfig(cfg), protector,
-//		[]string{"prod/app#username", "prod/app#password", "prod/api-key"})
+//		[]string{"prod/app#username", "prod/app#password", "prod/api-key"}, awssecretsmanager.Options{})
 //	if err != nil { ... }
 //	defer writer.Close()
 //	if err := writer.PullSecrets(ctx); err != nil { ... }

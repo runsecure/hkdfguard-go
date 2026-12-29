@@ -463,7 +463,7 @@ func TestAPemCertificate_WithAnEncryptedKey_IsOpenedWithItsPassword(t *testing.T
 		t.Fatal("the password wasn't wiped")
 	}
 
-	options.File.KeyPath = writeFile(t, "wrong.key", encryptedPKCS8PEM(t, testKey(), "another password", 1000))
+	options.File.KeyPath = writeFile(t, "wrong.key", encryptedPKCS8PEM(t, testKey(), "another password", minIterations))
 	if _, err := loaderFor(passwords, platformWindows, nil).Load(options, ""); !errors.Is(err, ErrWrongPassword) {
 		t.Fatalf("a key under another password: %v", err)
 	}
@@ -473,7 +473,7 @@ func TestAPemKey_EncryptedOrNot_MustBeWhatThePasswordSays(t *testing.T) {
 	original := selfSigned(t, testKey(), testSubject, -10, 300)
 	certPath := writeFile(t, "tls.crt", certificatePEM(original))
 	plain := writeFile(t, "plain.key", plainKeyPEM(t, testKey()))
-	encrypted := writeFile(t, "encrypted.key", encryptedPKCS8PEM(t, testKey(), testPassword, 1000))
+	encrypted := writeFile(t, "encrypted.key", encryptedPKCS8PEM(t, testKey(), testPassword, minIterations))
 	loader := loaderFor(newFakePasswords(), platformWindows, nil)
 
 	_, err := loader.Load(&Options{File: &FileOptions{Format: FormatPEM, Path: certPath, KeyPath: plain, PasswordSecretName: "tls-password"}}, "")

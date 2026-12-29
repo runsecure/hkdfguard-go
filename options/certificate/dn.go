@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // A distinguished name, decoded: its relative distinguished names in the order it is written -
@@ -284,10 +286,10 @@ func quoteValue(v string) string {
 	return `"` + strings.ReplaceAll(v, `"`, `""`) + `"`
 }
 
-// describeSubject is a certificate's subject as messages name it.
+// describeSubject is a certificate's subject as messages name it: whoever had it issued chose the text.
 func describeSubject(certificate *x509.Certificate) string {
 	if name, err := subjectOf(certificate); err == nil {
-		return name.String()
+		return printable.Text(name.String())
 	}
-	return certificate.Subject.String()
+	return printable.Text(certificate.Subject.String())
 }

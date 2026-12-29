@@ -155,9 +155,10 @@ func newCacheWithClient(client secretClient, projectID string, ring hkdfguard.Ke
 		return nil, invalidArgument("'%s' isn't a Google Cloud project ID or number.", projectID)
 	}
 	return cache.NewRemote(ring, &secretStore{
-		client:      client,
-		projectID:   projectID,
-		callOptions: []gax.CallOption{gax.WithGRPCOptions(grpc.ForceCodecV2(receiveBufferScrubber{}))},
+		client:    client,
+		projectID: projectID,
+		callOptions: []gax.CallOption{gax.WithGRPCOptions(
+			grpc.ForceCodecV2(receiveBufferScrubber{}), grpc.MaxCallRecvMsgSize(gsmcheck.MaxResponseBytes))},
 	}, cache.RemoteOptions{Matching: cache.Exact, MissLifetime: options.MissLifetime, Logger: options.Logger})
 }
 

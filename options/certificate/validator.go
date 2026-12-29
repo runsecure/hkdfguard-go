@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // The platforms a Validator judges for, by GOOS.
@@ -38,7 +40,9 @@ func (v *Validator) Validate(name string, options *Options) error {
 		return fmt.Errorf("%w: options is nil", ErrInvalidArgument)
 	}
 	var failures []string
-	fail := func(format string, args ...any) { failures = append(failures, fmt.Sprintf(format, args...)) }
+	fail := func(format string, args ...any) {
+		failures = append(failures, printable.Text(fmt.Sprintf(format, args...)))
+	}
 
 	type source struct {
 		name     string

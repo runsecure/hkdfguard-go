@@ -238,14 +238,14 @@ func parseSecret(t *testing.T, path string, trust KeyFileTrust) error {
 // who may read them, and lets readerGroups read.
 func privateForThisUser(readerGroups ...uint32) KeyFileTrust {
 	return NewKeyFileTrust(KeyFileTrustOptions{
-		UnixUserIDs: []uint32{uint32(os.Geteuid())}, RequirePrivateSecrets: true, SecretReaderUnixGroupIDs: readerGroups,
+		UnixUserIDs: []uint32{uint32(os.Geteuid())}, SecretReaderUnixGroupIDs: readerGroups,
 	})
 }
 
-// Under RequirePrivateSecrets a secret file others may read is refused, a group-readable one unless
-// its group may read secrets; ReadTrustedFile, for contents that aren't secret, isn't held to it,
-// and neither is a trust that doesn't ask.
-func TestParseUnix_RequirePrivateSecrets_RefusesASecretFileOthersMayRead(t *testing.T) {
+// A secret file others may read is refused, a group-readable one unless its group may read secrets;
+// ReadTrustedFile, for contents that aren't secret, isn't held to it, and neither is a trust that
+// allows sharing.
+func TestParseUnix_RefusesASecretFileOthersMayRead(t *testing.T) {
 	path := filepath.Join(keyFileDirectory(t), "key.pem")
 	writeUnixKeyFile(t, path, []byte("secret"), 0o600)
 	if err := parseSecret(t, path, privateForThisUser()); err != nil {
@@ -259,8 +259,8 @@ func TestParseUnix_RequirePrivateSecrets_RefusesASecretFileOthersMayRead(t *test
 	if _, err := ReadTrustedFile(t.Context(), path, privateForThisUser(), 4096); err != nil {
 		t.Fatalf("0644 through ReadTrustedFile: %v", err)
 	}
-	if err := parseSecret(t, path, NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{uint32(os.Geteuid())}})); err != nil {
-		t.Fatalf("0644 without RequirePrivateSecrets: %v", err)
+	if err := parseSecret(t, path, NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{uint32(os.Geteuid())}, AllowSharedSecrets: true})); err != nil {
+		t.Fatalf("0644 with AllowSharedSecrets: %v", err)
 	}
 
 	writeUnixKeyFile(t, path, []byte("secret"), 0o640)

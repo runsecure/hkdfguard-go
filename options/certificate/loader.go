@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
@@ -30,9 +31,10 @@ type LoaderOptions struct {
 	// certificate or key file the loader reads: every file - a PKCS#12 file, a PEM certificate or
 	// key, a Linux certificate file - is refused unless only they could have written or replaced it
 	// (securefile.ReadTrustedFile). The zero value is securefile.AdministratorsOnly(). Add the
-	// account or group your deployment writes these files as. With its RequirePrivateSecrets set,
-	// a PKCS#12 file or PEM private key is also refused if anyone but those, the service's account
-	// and the secret reader groups may read it; a certificate isn't, as it holds nothing secret.
+	// account or group your deployment writes these files as. A PKCS#12 file
+	// or PEM private key is also refused if anyone but those, the service's account and the secret
+	// reader groups may read it; a certificate isn't, as it holds nothing secret. AllowSharedSecrets
+	// turns that off for a file read with a password, never for an unprotected private key.
 	FileTrust securefile.KeyFileTrust
 }
 
@@ -123,7 +125,7 @@ func (l *Loader) LoadContext(ctx context.Context, options *Options, name string)
 		return nil, err
 	}
 	if !ok || maxLength == 0 {
-		return nil, fmt.Errorf("%w: the password source holds no secret named '%s'", ErrPasswordNotFound, passwordName)
+		return nil, fmt.Errorf("%w: the password source holds no secret named '%s'", ErrPasswordNotFound, printable.Text(passwordName))
 	}
 	password := make([]byte, maxLength)
 	defer hkdfguard.Wipe(password)
@@ -135,7 +137,7 @@ func (l *Loader) LoadContext(ctx context.Context, options *Options, name string)
 	// and the secret may be empty or gone by now. Never the empty password: that would let a file
 	// with no password stand where one was required.
 	if n == 0 {
-		return nil, fmt.Errorf("%w: the password source holds no secret named '%s', or it is empty", ErrPasswordNotFound, passwordName)
+		return nil, fmt.Errorf("%w: the password source holds no secret named '%s', or it is empty", ErrPasswordNotFound, printable.Text(passwordName))
 	}
 	return l.open(ctx, options, password[:n], true)
 }
@@ -201,22 +203,22 @@ func (l *Loader) fromStore(store *StoreOptions, requirePrivateKey bool) (*Certif
 	storeName, _ := store.name()
 	subject, err := parseDistinguishedName(store.Subject)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s isn't a distinguished name", ErrInvalidOptions, store.Subject)
+		return nil, fmt.Errorf("%w: %s isn't a distinguished name", ErrInvalidOptions, printable.Text(store.Subject))
 	}
 	var issuer distinguishedName
 	if strings.TrimSpace(store.Issuer) != "" {
 		if issuer, err = parseDistinguishedName(store.Issuer); err != nil {
-			return nil, fmt.Errorf("%w: %s isn't a distinguished name", ErrInvalidOptions, store.Issuer)
+			return nil, fmt.Errorf("%w: %s isn't a distinguished name", ErrInvalidOptions, printable.Text(store.Issuer))
 		}
 	}
 	thumbprint, ok := store.thumbprint()
 	if !ok {
-		return nil, fmt.Errorf("%w: %s isn't a SHA-256 or SHA-1 thumbprint", ErrInvalidOptions, store.Thumbprint)
+		return nil, fmt.Errorf("%w: %s isn't a SHA-256 or SHA-1 thumbprint", ErrInvalidOptions, printable.Text(store.Thumbprint))
 	}
 	// What the certificate must be, for the messages below.
-	wanted := fmt.Sprintf("whose subject is '%s'", store.Subject)
+	wanted := fmt.Sprintf("whose subject is '%s'", printable.Text(store.Subject))
 	if issuer != nil {
-		wanted += fmt.Sprintf(" and issuer is '%s'", store.Issuer)
+		wanted += fmt.Sprintf(" and issuer is '%s'", printable.Text(store.Issuer))
 	}
 	if thumbprint != "" {
 		wanted += fmt.Sprintf(" and thumbprint is %s", thumbprint)
@@ -340,7 +342,7 @@ func (l *Loader) readCertificates(ctx context.Context, path, setting string) ([]
 func (l *Loader) fromFile(ctx context.Context, file *FileOptions, requirePrivateKey bool, password []byte, hasPassword bool) (*Certificate, error) {
 	format, _ := file.format()
 	if format == FormatPKCS12 {
-		return l.fromPKCS12(ctx, file.Path, password, hasPassword, file.AllowUnprotectedPrivateKey)
+		return l.fromPKCS12(ctx, file.Path, password, hasPassword, requirePrivateKey, file.AllowUnprotectedPrivateKey)
 	}
 
 	certificates, err := l.readCertificates(ctx, file.Path, "File.Path")
@@ -352,7 +354,7 @@ func (l *Loader) fromFile(ctx context.Context, file *FileOptions, requirePrivate
 	}
 
 	// The key file's buffer is zeroed once parsed.
-	key, err := securefile.ParseTrustedFile(ctx, file.KeyPath, l.trust, maxFileBytes, func(keyData []byte) (crypto.Signer, error) {
+	key, err := securefile.ParseTrustedFile(ctx, file.KeyPath, l.keyTrust(hasPassword), maxFileBytes, func(keyData []byte) (crypto.Signer, error) {
 		return parsePEMKey(keyData, password, hasPassword)
 	})
 	if err != nil {
@@ -370,10 +372,19 @@ func (l *Loader) fromFile(ctx context.Context, file *FileOptions, requirePrivate
 	return nil, fmt.Errorf("%w: no certificate in %s is the key's", ErrInvalidFile, file.Path)
 }
 
-func (l *Loader) fromPKCS12(ctx context.Context, path string, password []byte, hasPassword, allowUnprotected bool) (*Certificate, error) {
+// keyTrust is the trust to read a private key's file with. Whoever may read a key no password protects
+// has the key, so FileTrust can't allow that one to be shared.
+func (l *Loader) keyTrust(protected bool) securefile.KeyFileTrust {
+	if protected {
+		return l.trust
+	}
+	return l.trust.WithoutSharedSecrets()
+}
+
+func (l *Loader) fromPKCS12(ctx context.Context, path string, password []byte, hasPassword, requirePrivateKey, allowUnprotected bool) (*Certificate, error) {
 	// The file holds the key - encrypted in a shrouded key bag, or not at all in a plain one - so its
 	// buffer is zeroed once parsed.
-	return securefile.ParseTrustedFile(ctx, path, l.trust, maxFileBytes, func(data []byte) (*Certificate, error) {
+	return securefile.ParseTrustedFile(ctx, path, l.keyTrust(hasPassword || !requirePrivateKey), maxFileBytes, func(data []byte) (*Certificate, error) {
 		return parsePKCS12(data, password, hasPassword, allowUnprotected)
 	})
 }

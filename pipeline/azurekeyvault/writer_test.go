@@ -21,8 +21,8 @@ import (
 // fake Key Vault transport.
 type contractStore struct{ vault *fakeVault }
 
-func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string) (hkdfguard.SecretPipelineWriter, error) {
-	return New(vaultURL, fakeCredential{}, protector, secretNames, Options{ClientOptions: c.vault.options()})
+func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string, allowPartial bool) (hkdfguard.SecretPipelineWriter, error) {
+	return New(vaultURL, fakeCredential{}, protector, secretNames, Options{AllowPartial: allowPartial, ClientOptions: c.vault.options()})
 }
 func (c contractStore) SetText(name, text string) { c.vault.set(name, text) }
 func (c contractStore) SetKeys(name, json string) { c.vault.set(name, json) }

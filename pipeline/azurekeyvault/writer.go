@@ -41,6 +41,10 @@ type Options struct {
 	// would log every secret's value, and so is DisableChallengeResourceVerification, which would
 	// send the bearer token to whatever a server's challenge names.
 	ClientOptions *azsecrets.ClientOptions
+
+	// AllowPartial lets the secrets a pull found be written when it found no value for some of the
+	// others; see pipeline.Options.
+	AllowPartial bool
 }
 
 // New returns a *pipeline.Writer pulling secretNames from the vault at vaultURL
@@ -125,7 +129,7 @@ func New(vaultURL string, credential azcore.TokenCredential, protector hkdfguard
 	if err != nil {
 		return nil, err
 	}
-	writer, err := pipeline.New(protector, secretNames, secretStore{client: client, vaultHost: vaultHost}, pipeline.Options{})
+	writer, err := pipeline.New(protector, secretNames, secretStore{client: client, vaultHost: vaultHost}, pipeline.Options{AllowPartial: options.AllowPartial})
 	if err != nil {
 		return nil, &argumentError{err: err}
 	}

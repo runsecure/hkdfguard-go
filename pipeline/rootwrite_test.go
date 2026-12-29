@@ -330,3 +330,33 @@ func TestWithoutReplace_APlantedLinkAtTheName_IsNotReplacedNorWrittenThrough(t *
 	}
 	o.requireUnchanged(t)
 }
+
+// The folder's path is checked before anything is made on it: a folder others can write, or a link in
+// it, gets no new folder, here or wherever the link points.
+func TestAFolderUnderOneOthersCanWrite_IsNotMade(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs POSIX modes")
+	}
+	shared, outside := filepath.Join(t.TempDir(), "shared"), t.TempDir()
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(shared, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	w := pulledWriter(map[string]string{"item": "encrypted"})
+	for _, folder := range []string{filepath.Join(shared, "link", "a", "b"), filepath.Join(shared, "a", "b")} {
+		if err := w.WriteProtectedSecretFiles(folder); !errors.Is(err, securefile.ErrUntrusted) {
+			t.Errorf("%s: got %v", folder, err)
+		}
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Errorf("the link's target holds %v, %v", entries, err)
+	}
+	if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 {
+		t.Errorf("the shared folder holds %v, %v", entries, err)
+	}
+}

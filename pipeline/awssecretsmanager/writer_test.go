@@ -3,9 +3,11 @@ package awssecretsmanager
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -28,8 +30,8 @@ import (
 // Secrets Manager endpoint.
 type contractStore struct{ aws *fakeSecretsManager }
 
-func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string) (hkdfguard.SecretPipelineWriter, error) {
-	return New(c.aws.client(), protector, secretNames)
+func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string, allowPartial bool) (hkdfguard.SecretPipelineWriter, error) {
+	return New(c.aws.client(), protector, secretNames, Options{AllowPartial: allowPartial})
 }
 func (c contractStore) SetText(name, text string) { c.aws.setString(name, text) }
 func (c contractStore) SetKeys(name, json string) { c.aws.setString(name, json) }
@@ -48,7 +50,7 @@ func TestContract(t *testing.T) {
 
 func newWriter(t *testing.T, client Client, protector hkdfguard.PipelineDataProtector, names ...string) *pipeline.Writer {
 	t.Helper()
-	w, err := New(client, protector, names)
+	w, err := New(client, protector, names, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +267,7 @@ func TestANameNoFileCanHave_IsRefused(t *testing.T) {
 	protector := pipelinetest.NewProtector(t)
 	for _, secretName := range []string{"ConnectionStrings:Admin", "user@example", "a+b", "a=b", ".hidden",
 		"arn:aws:secretsmanager:us-east-1:123456789012:secret:item-AbCdEf"} {
-		_, err := New(client, protector, []string{secretName})
+		_, err := New(client, protector, []string{secretName}, Options{})
 		if !errors.Is(err, ErrInvalidArgument) || !errors.Is(err, pipeline.ErrInvalidArgument) {
 			t.Errorf("%q: %v; want ErrInvalidArgument and pipeline.ErrInvalidArgument", secretName, err)
 		}
@@ -287,7 +289,7 @@ func TestIsValidSecretName_IsSecretsManagersRule(t *testing.T) {
 }
 
 func TestNew_RefusesANilClient(t *testing.T) {
-	if _, err := New(nil, pipelinetest.NewProtector(t), []string{"item"}); !errors.Is(err, ErrInvalidArgument) {
+	if _, err := New(nil, pipelinetest.NewProtector(t), []string{"item"}, Options{}); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("New: %v; want ErrInvalidArgument", err)
 	}
 }
@@ -312,5 +314,55 @@ func TestAResponseForAnotherSecret_IsRefused_AndNothingIsKept(t *testing.T) {
 				t.Fatal("something was kept")
 			}
 		})
+	}
+}
+
+// wrappedClient hides the client it hands every call on to, so New can't see its options.
+type wrappedClient struct{ Client }
+
+// readItem makes one read of "item" and returns how it failed.
+func readItem(t *testing.T, client Client) error {
+	t.Helper()
+	w, err := New(client, pipelinetest.NewProtector(t), []string{"item"}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w.PullSecrets(t.Context())
+}
+
+// A secret comes back in an answer TLS alone protects: plain http is taken on loopback only, in New where
+// the client shows its endpoint, and on the request itself where it doesn't.
+func TestAPlainHTTPEndpoint_IsRefused_UnlessItIsLoopback(t *testing.T) {
+	fake := newFakeSecretsManager(t)
+	fake.setString("item", "s3cret")
+	at := func(endpoint string) *secretsmanager.Client {
+		return fake.client(func(o *secretsmanager.Options) { o.BaseEndpoint = &endpoint })
+	}
+	remote := at("http://secretsmanager.example.com")
+	if _, err := New(remote, pipelinetest.NewProtector(t), []string{"item"}, Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "isn't https") {
+		t.Errorf("New: %v; want ErrInvalidArgument", err)
+	}
+	if err := readItem(t, wrappedClient{remote}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "isn't https") {
+		t.Errorf("a read: %v; want ErrInvalidArgument", err)
+	}
+	if got := fake.getNames(); len(got) != 0 {
+		t.Errorf("sent %q", got)
+	}
+	for _, endpoint := range []string{"http://127.0.0.1:4566", "https://secretsmanager.example.com"} {
+		if err := readItem(t, at(endpoint)); err != nil {
+			t.Errorf("%s: %v", endpoint, err)
+		}
+	}
+}
+
+func TestAClientThatDoesntVerifyTLS_IsRefused(t *testing.T) {
+	client := newFakeSecretsManager(t).client(func(o *secretsmanager.Options) {
+		o.HTTPClient = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	})
+	if _, err := New(client, pipelinetest.NewProtector(t), []string{"item"}, Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "InsecureSkipVerify") {
+		t.Errorf("New: %v; want ErrInvalidArgument", err)
+	}
+	if err := readItem(t, wrappedClient{client}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "InsecureSkipVerify") {
+		t.Errorf("a read: %v; want ErrInvalidArgument", err)
 	}
 }

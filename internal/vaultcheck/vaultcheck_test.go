@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/runsecure/hkdfguard-go/internal/loopback"
 )
 
 type wrappingTransport struct{ inner http.RoundTripper }
@@ -42,7 +45,7 @@ func TestSRVLookup_RefusesOnlyALookupThatWouldChooseTheHost(t *testing.T) {
 			t.Errorf("%s: the reason doesn't say how to fix it: %q", name, reason)
 		}
 	}
-	if Check("https://vault.example.com", on, func() *http.Client { return nil }, true, "secret") == "" {
+	if Check("https://vault.example.com", on, func() *http.Client { return nil }, Allowed{Redirects: true}, "secret") == "" {
 		t.Error("Check accepted a client that looks its host up")
 	}
 }
@@ -113,18 +116,18 @@ func TestAddress_TakesLocalhostOverHTTP_OnlyWhenItResolvesToLoopbackAlone(t *tes
 		"elsewhere":     {{IP: net.ParseIP("203.0.113.7")}},
 		"nothing":       nil,
 	}
-	previous := lookupHost
-	t.Cleanup(func() { lookupHost = previous })
+	previous := loopback.LookupHost
+	t.Cleanup(func() { loopback.LookupHost = previous })
 
 	for name, answer := range answers {
-		lookupHost = func(context.Context, string) ([]net.IPAddr, error) { return answer, nil }
+		loopback.LookupHost = func(context.Context, string) ([]net.IPAddr, error) { return answer, nil }
 		accepted := Address("http://localhost:8200") == ""
 		if accepted != (name == "loopback only") {
 			t.Errorf("%s: accepted = %v", name, accepted)
 		}
 	}
 
-	lookupHost = func(context.Context, string) ([]net.IPAddr, error) { return nil, errors.New("no resolver") }
+	loopback.LookupHost = func(context.Context, string) ([]net.IPAddr, error) { return nil, errors.New("no resolver") }
 	if Address("http://localhost:8200") == "" {
 		t.Error("a failed lookup was accepted")
 	}
@@ -210,4 +213,58 @@ func TestIsMissingSecretBody_AcceptsOnlyVaultsTwoShapes(t *testing.T) {
 			t.Errorf("%q: %v; want %v", body, got, want)
 		}
 	}
+}
+
+func TestMountPath_RefusesVaultsOwnAPIs(t *testing.T) {
+	for path, want := range map[string]struct{ byDefault, allowed bool }{
+		"secret": {true, true}, "team/kv": {true, true}, "system": {true, true}, "team/sys-kv": {true, true},
+		"sys": {false, false}, "AUTH/kv": {false, false}, "identity": {false, false},
+		"admin/sys": {false, true}, "a/b/Auth/token": {false, true}, "ns/identity": {false, true},
+		"../sys": {false, false}, "a//b": {false, false},
+	} {
+		if got := MountPath(path, false) == ""; got != want.byDefault {
+			t.Errorf("%s: accepted = %v", path, got)
+		}
+		if got := MountPath(path, true) == ""; got != want.allowed {
+			t.Errorf("%s, allowed: accepted = %v", path, got)
+		}
+	}
+	if HasReservedSegment("app/system") || !HasReservedSegment("app/SYS/raw") {
+		t.Error("HasReservedSegment doesn't compare whole segments, ignoring case")
+	}
+}
+
+func TestHTTPSOnly_RefusesPlainHTTP_ButNotAUnixSocket(t *testing.T) {
+	socket := &struct{ config *fakeAddressConfig }{&fakeAddressConfig{"unix:///run/vault.sock"}}
+	plain := &struct{ config *fakeAddressConfig }{&fakeAddressConfig{"http://127.0.0.1:8200"}}
+	if HTTPSOnly("http://127.0.0.1:8200", plain) == "" {
+		t.Error("loopback http was accepted")
+	}
+	if reason := HTTPSOnly("http://localhost", socket); reason != "" {
+		t.Errorf("a Unix socket: %q", reason)
+	}
+	if reason := HTTPSOnly("https://vault.example.com", plain); reason != "" {
+		t.Errorf("https: %q", reason)
+	}
+}
+
+func TestErrorText_IsPrintable_AndBounded(t *testing.T) {
+	got := ErrorText([]string{"1 error occurred:\n\t* permission denied\n\n", "\x1b[2Jforged\r\nline"})
+	if strings.ContainsAny(got, "\n\r\t\x1b") || !strings.Contains(got, "permission denied; ") {
+		t.Errorf("got %q", got)
+	}
+	if got := ErrorText([]string{strings.Repeat("x", 1<<20)}); len(got) > maxErrorText+3 {
+		t.Errorf("%d characters", len(got))
+	}
+}
+
+func TestLimitErrorBody_LeavesASecretAlone(t *testing.T) {
+	for status, limited := range map[int]bool{200: false, 204: false, 404: true, 500: true, 301: true} {
+		response := &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(strings.Repeat("x", MaxErrorBody+1)))}
+		LimitErrorBody(response)
+		if body, err := io.ReadAll(response.Body); err != nil || (len(body) == MaxErrorBody) != limited {
+			t.Errorf("%d: %d bytes, %v", status, len(body), err)
+		}
+	}
+	LimitErrorBody(nil)
 }

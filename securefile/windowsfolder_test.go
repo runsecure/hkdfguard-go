@@ -33,7 +33,11 @@ func verifyWinFolder(changed map[string]winSecurity, link string, path ...string
 	if len(path) == 0 {
 		path = []string{winRoot, winParent, winOut}
 	}
-	return verifyPrivateWindowsFolder(path, sidWriter,
+	return verifyWinFolderAs(false, folders, link, path)
+}
+
+func verifyWinFolderAs(asParent bool, folders map[string]winSecurity, link string, path []string) error {
+	return verifyPrivateWindowsFolder(path, asParent, sidWriter,
 		func(folder string) (winSecurity, error) { return folders[folder], nil },
 		func(folder string) (uint32, error) {
 			if folder == link {
@@ -115,4 +119,23 @@ func TestExtendedLength_IsGivenToLongPathsOnly(t *testing.T) {
 			t.Errorf("%s: got %s", path, got)
 		}
 	}
+}
+
+// A folder that another is only to be made in may let others create entries, as a data drive's root does,
+// but not take over what is made there; and it may not be a link.
+func TestWindowsPrivateFolder_AsAParent_IsHeldToTheRuleForAFolderAbove(t *testing.T) {
+	check := func(parent winSecurity, link string) error {
+		folders := map[string]winSecurity{winRoot: winFolder(sidTrustedInstaller), winParent: parent}
+		return verifyWinFolderAs(true, folders, link, []string{winRoot, winParent})
+	}
+	if err := check(winFolder(sidSystem, allow(sidAuthenticated, rightsWrite)), ""); err != nil {
+		t.Error(err)
+	}
+	dataDrive := map[string]winSecurity{winRoot: winFolder(sidSystem, allow(sidAuthenticated, rightsModify))}
+	if err := verifyWinFolderAs(true, dataDrive, "", []string{winRoot}); err != nil {
+		t.Error(err)
+	}
+	requireKeyFileError(t, check(winFolder(sidSystem, allow(sidUsers, rightDeleteSubdirectoriesAndFiles)), ""), ErrUntrusted, "grants ")
+	requireKeyFileError(t, check(winFolder(sidSomeoneElse), ""), ErrUntrusted)
+	requireKeyFileError(t, check(winFolder(sidSystem), winParent), ErrUntrusted, "reparse point")
 }

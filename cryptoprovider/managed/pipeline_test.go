@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"log/slog"
+	"math"
 	"strings"
 	"testing"
 
@@ -295,5 +299,53 @@ func TestPipeline_Close_ZeroesTheKeyAndBase64_AndFailsLaterUse(t *testing.T) {
 func TestPipeline_RequiresAFormatProvider(t *testing.T) {
 	if _, err := NewPipelineDataProtector(nil, pipelineVersion, hkdfguard.AES256GCM); err == nil {
 		t.Error("a nil format provider was accepted")
+	}
+}
+
+// Neither a protector nor its session shows its key however it is printed or logged.
+func TestPipeline_PrintedOrLogged_NeverShowsTheKey(t *testing.T) {
+	p := newTestPipeline(t)
+	key := p.key
+	leaks := []string{
+		hex.EncodeToString(key), strings.ToUpper(hex.EncodeToString(key)), base64.StdEncoding.EncodeToString(key),
+		strings.Trim(fmt.Sprint(key), "[]"), strings.TrimSuffix(strings.TrimPrefix(fmt.Sprintf("%#v", key), "[]byte{"), "}"), string(key),
+	}
+	for name, value := range map[string]any{"protector": p, "session": p.session} {
+		printed := map[string]string{}
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%d", "%o", "%b", "%c"} {
+			printed[verb] = fmt.Sprintf(verb, value)
+		}
+		var text, structured bytes.Buffer
+		slog.New(slog.NewTextHandler(&text, nil)).Info("made", "value", value)
+		slog.New(slog.NewJSONHandler(&structured, nil)).Info("made", "value", value)
+		printed["slog text"], printed["slog JSON"] = text.String(), structured.String()
+		for how, got := range printed {
+			if !strings.Contains(got, "key redacted") {
+				t.Errorf("%s, %s: %q", name, how, got)
+			}
+			for _, leak := range leaks {
+				if strings.Contains(got, leak) {
+					t.Errorf("%s, %s: shows the key", name, how)
+				}
+			}
+		}
+	}
+	if got := fmt.Sprintf("%v %v", (*PipelineDataProtector)(nil), (*session)(nil)); strings.Contains(got, "PANIC") {
+		t.Errorf("nil: %s", got)
+	}
+}
+
+// Every reader takes a key version of 32 bits, so a protector never stamps another.
+func TestPipeline_RefusesAKeyVersionNoHostCouldRead(t *testing.T) {
+	for version, accepted := range map[int]bool{
+		0: true, math.MaxInt32: true, math.MinInt32: true, math.MaxInt32 + 1: false, math.MinInt32 - 1: false,
+	} {
+		p, err := NewPipelineDataProtector(testFormatProvider{}, version, hkdfguard.AES256GCM)
+		if (err == nil) != accepted {
+			t.Errorf("%d: %v", version, err)
+		}
+		if p != nil {
+			_ = p.Close()
+		}
 	}
 }

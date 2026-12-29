@@ -199,10 +199,10 @@ func TestDarwinKeyFile_RefusesAnEntryGrantingOnlyGenericWrite(t *testing.T) {
 	requireReadsBack(t, path, key)
 }
 
-// Under RequirePrivateSecrets, an extended ACL entry letting everyone read a 0600 file refuses it -
+// An extended ACL entry letting everyone read a 0600 file refuses it -
 // a plain read_data entry, or one carrying only GENERIC_READ.
-func TestDarwinKeyFile_RequirePrivateSecrets_RefusesAnEntryLettingEveryoneRead(t *testing.T) {
-	trust := NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{uint32(os.Geteuid())}, RequirePrivateSecrets: true})
+func TestDarwinKeyFile_RefusesAnEntryLettingEveryoneRead(t *testing.T) {
+	trust := NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{uint32(os.Geteuid())}})
 	for name, set := range map[string]func(t *testing.T, path string){
 		"read":         func(t *testing.T, path string) { chmodACL(t, path, "+a", "everyone allow read") },
 		"generic read": func(t *testing.T, path string) { setRawACL(t, path, darwinACLGenericRead) },

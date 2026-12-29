@@ -110,3 +110,103 @@ func TestVerifyPrivateFolder_RefusesDotDot(t *testing.T) {
 		}
 	}
 }
+
+// What a folder is made in is held to the rule for a folder above the one written into: /tmp will do.
+func TestResolvePrivateParent_TakesAStickyFolder_AndRefusesOneSomeoneElseCouldChange(t *testing.T) {
+	const other = 1001
+	files := writerFiles().link("/work", "/home/ci", 0).link("/tmp/planted", "/home/ci", other).
+		dir("/shared", owned{mode: 0o777}).dir("/theirs", owned{owner: other})
+	for _, folder := range []string{"/tmp", "/home/ci", "/work"} {
+		if _, err := resolvePrivateParent(folder, uidWriter, files.getStatus, files.readLink); err != nil {
+			t.Errorf("%s: %v", folder, err)
+		}
+	}
+	for folder, why := range map[string]string{
+		"/tmp/planted": "symbolic link owned by uid 1001", "/shared": "writable by every user", "/theirs": "owned by uid 1001",
+	} {
+		_, err := resolvePrivateParent(folder, uidWriter, files.getStatus, files.readLink)
+		requireKeyFileError(t, err, ErrUntrusted, why)
+	}
+}
+
+func TestMakePrivateFolder_CreatesEachFolder_AndAcceptsOneAlreadyThere(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(root, "a", "b", "c")
+	for range 2 {
+		if err := MakePrivateFolder(folder, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := VerifyPrivateFolder(folder); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(filepath.Dir(folder)); err != nil || info.Mode().Perm()&^0o750 != 0 {
+			t.Errorf("mode %v, %v", info.Mode(), err)
+		}
+		if err := MakePrivateFolder(root+"/a/../d", 0o750); err == nil {
+			t.Error("a path holding '..' was made")
+		}
+	}
+}
+
+// Nothing is made inside a folder someone else could change, or through a link they planted there.
+func TestMakePrivateFolder_CreatesNothing_UnderAFolderThatFailsTheCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Windows rules are checked by TestWindowsPrivateFolder_AsAParent_IsHeldToTheRuleForAFolderAbove")
+	}
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mkdir := func(name string, mode os.FileMode) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	link := func(target, name string) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	outside, shared := mkdir("outside", 0o777), mkdir("shared", 0o777)
+	cases := map[string]string{
+		"a shared folder":      filepath.Join(shared, "a", "b"),
+		"a link to one":        filepath.Join(link(outside, "link"), "a", "b"),
+		"a link to nothing":    filepath.Join(link(filepath.Join(root, "none"), "dangling"), "a"),
+		"a link as the folder": link(filepath.Join(root, "none"), "last"),
+	}
+	if os.Geteuid() == 0 {
+		private := mkdir("private", 0o700)
+		planted := link(private, "planted")
+		if err := os.Lchown(planted, 1001, 1001); err != nil {
+			t.Fatal(err)
+		}
+		cases["another's link"] = filepath.Join(planted, "a")
+	}
+	for name, folder := range cases {
+		if err := MakePrivateFolder(folder, 0o750); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	for _, folder := range []string{"outside", "shared", "none", "private"} {
+		if entries, _ := os.ReadDir(filepath.Join(root, folder)); len(entries) != 0 {
+			t.Errorf("%s holds %v", folder, entries)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(root, "none")); err == nil {
+		t.Error("a dangling link's target was made")
+	}
+}

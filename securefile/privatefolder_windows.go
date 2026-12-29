@@ -9,7 +9,7 @@ import (
 
 // verifyPrivateFolderOnPlatform wires verifyPrivateWindowsFolder to real folders through Win32;
 // exercised by the Windows-only real-folder tests.
-func verifyPrivateFolderOnPlatform(folder string) error {
+func verifyPrivateFolderOnPlatform(folder string, asParent bool) error {
 	info, err := os.Lstat(folder)
 	if err != nil {
 		return err
@@ -26,7 +26,7 @@ func verifyPrivateFolderOnPlatform(folder string) error {
 	for parent := filepath.Dir(folder); parent != folders[0]; parent = filepath.Dir(parent) {
 		folders = append([]string{parent}, folders...)
 	}
-	return verifyPrivateWindowsFolder(folders, processUserSID(), folderSecurity, folderAttributes, accountName)
+	return verifyPrivateWindowsFolder(folders, asParent, processUserSID(), folderSecurity, folderAttributes, accountName)
 }
 
 func folderSecurity(folder string) (winSecurity, error) {

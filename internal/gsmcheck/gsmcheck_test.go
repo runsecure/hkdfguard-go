@@ -31,3 +31,15 @@ func TestResponse_RequiresTheChecksumOfAPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestIsProjectID_IsGooglesRule_NotAPathPiece(t *testing.T) {
+	for id, want := range map[string]bool{
+		"my-project": true, "123456789012": true, "example.com:my-project": true, "p": true,
+		"": false, ".": false, "..": false, "example.com:..": false, ":": false, "a..b": false, "My-Project": false,
+		"-project": false, "project-": false, "1project": false, "a/b": false, "a b": false, "my.project": false, "p\n": false,
+	} {
+		if got := IsProjectID(id); got != want {
+			t.Errorf("IsProjectID(%q) = %v", id, got)
+		}
+	}
+}

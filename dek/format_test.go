@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -111,6 +112,17 @@ func TestACustomLimit_AppliesToFormatAndParse_AndMustBePositive(t *testing.T) {
 	for _, limit := range []int{0, -1} {
 		if _, err := NewDefaultFormatProviderWithLimit(limit); err == nil {
 			t.Errorf("limit %d accepted", limit)
+		}
+	}
+}
+
+// What Format writes, Parse reads: a key version over 32 bits is refused, not written.
+func TestFormat_RefusesAKeyVersionParseWould(t *testing.T) {
+	provider := NewDefaultFormatProvider()
+	for version, accepted := range map[int]bool{1: true, math.MaxInt32: true, math.MaxInt32 + 1: false, math.MinInt32 - 1: false} {
+		formatted, err := provider.Format(t.Context(), hkdfguard.KeyTrackingValue{KeyVersion: version, Value: []byte("AAAA")})
+		if (err == nil) != accepted || err != nil && !errors.Is(err, ErrInvalidFormat) {
+			t.Errorf("%d: %q, %v", version, formatted, err)
 		}
 	}
 }

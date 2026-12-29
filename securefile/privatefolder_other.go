@@ -4,8 +4,12 @@ package securefile
 
 import "os"
 
-func verifyPrivateFolderOnPlatform(folder string) error {
-	info, err := os.Lstat(folder)
+func verifyPrivateFolderOnPlatform(folder string, asParent bool) error {
+	examine := os.Lstat
+	if asParent {
+		examine = os.Stat // a link above the folder is followed
+	}
+	info, err := examine(folder)
 	if err != nil {
 		return err
 	}

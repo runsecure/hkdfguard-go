@@ -224,7 +224,7 @@ type winSecurity struct {
 // messages.
 type accountNameFunc func(sid string) string
 
-// secretReaders returns who may read a secret file under KeyFileTrust.RequirePrivateSecrets, as
+// secretReaders returns who may read a secret file, as
 // canonical SID strings: the trusted principals, the account this process runs as (processUser,
 // "" if it can't be read), and SecretReaderWindowsPrincipals, each of which must be a SID and not
 // one every account is in (ErrInvalidTrust).
@@ -379,7 +379,10 @@ func whyUntrustedWindows(security winSecurity, item string, guarded uint32, trus
 //
 // They are checked from the root down, so once one has passed, no one else can swap what is below it
 // for another, during the check or the writes that follow it.
-func verifyPrivateWindowsFolder(folders []string, user string, getSecurity func(string) (winSecurity, error),
+//
+// When asParent, the last of folders is only to have a folder created in it, so it is held to what a
+// folder above the one written into is.
+func verifyPrivateWindowsFolder(folders []string, asParent bool, user string, getSecurity func(string) (winSecurity, error),
 	getAttributes func(string) (uint32, error), accountName accountNameFunc) error {
 	trusted := append(slices.Clone(alwaysTrusted), sidOwnerRights) // whoever owns it is one of the trusted
 	if user != "" {
@@ -408,14 +411,15 @@ func verifyPrivateWindowsFolder(folders []string, user string, getSecurity func(
 				return refused(fmt.Sprintf("'%s' is a symbolic link, junction or other reparse point; write to the real folder", folder))
 			}
 		}
-		if i == len(folders)-1 {
+		writtenInto := i == len(folders)-1 && !asParent
+		if writtenInto {
 			guarded = guardedFolderRights
 		}
 		const owners = "this user, SYSTEM, Administrators or TrustedInstaller"
 		if why := whyUntrustedWindows(security, folder, guarded, trusted, owners, accountName); why != "" {
 			return refused(why)
 		}
-		if i == len(folders)-1 {
+		if writtenInto {
 			created := append(slices.Clone(trusted), sidCreatorOwner)
 			if why := whyUntrustedWindows(onlyInherited(security), folder, guarded, created, owners, accountName); why != "" {
 				return refused(why + ", on what is created in it")
@@ -463,7 +467,7 @@ const (
 // readRights is any right that lets a principal read a file's contents.
 const readRights = rightReadData | rightMaximumAllowed | rightGenericAll | rightGenericRead
 
-// verifyPrivate refuses a secret file, under KeyFileTrust.RequirePrivateSecrets, whose DACL lets
+// verifyPrivate refuses a secret file whose DACL lets
 // anyone but readers (secretReaders) read it: an Allow entry granting any of readRights to another
 // principal. Inherit-only and Deny entries are ignored, and a missing DACL or an entry that can't be
 // evaluated refused, as verifyTrustedOnly does.
@@ -489,11 +493,10 @@ func verifyPrivate(security winSecurity, fullPath string, readers []string, acco
 	return nil
 }
 
-// notPrivateWindows is the refusal of a secret file others may read, under
-// KeyFileTrust.RequirePrivateSecrets.
+// notPrivateWindows is the refusal of a secret file others may read.
 func notPrivateWindows(path, format string, args ...any) *KeyFileError {
 	return keyFileError(ErrUntrusted, path, "'%s' is not private: %s. Let only administrators, the service's account and "+
-		"KeyFileTrustOptions.SecretReaderWindowsPrincipals read it, or turn off RequirePrivateSecrets.", path, fmt.Sprintf(format, args...))
+		"KeyFileTrustOptions.SecretReaderWindowsPrincipals read it, or, if a strong password protects it, set AllowSharedSecrets.", path, fmt.Sprintf(format, args...))
 }
 
 // rightNames names an access mask's bits, as describeRights does: .NET's FileSystemRights names,

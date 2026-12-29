@@ -149,14 +149,18 @@ jobs:
         run: |
           set -euo pipefail
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=$auth" \
-            fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          # In git's environment, not its arguments, which any process on the machine can read.
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="$auth" \
+            git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           [[ "$(git cat-file -t "refs/tags/$TAG")" == tag ]] \
             || { echo "::error::$TAG is not an annotated, signed tag"; exit 1; }
           signers="$RUNNER_TEMP/release-signers"
           git show refs/remotes/origin/main:.github/release-signers > "$signers" \
             || { echo "::error::main has no .github/release-signers"; exit 1; }
-          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$TAG" \
+          # git picks the verifier from the signature itself, not from gpg.format: OpenPGP's and X.509's are
+          # replaced with a program that always fails, so only an SSH signature is ever accepted.
+          git -c gpg.format=ssh -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false \
+            -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$TAG" \
             || { echo "::error::$TAG is not signed by a key in main's .github/release-signers"; exit 1; }
           named="$(git cat-file tag "refs/tags/$TAG" | sed -n '/^$/q; s/^tag //p')"
           [[ "$named" == "$TAG" ]] \
@@ -176,9 +180,10 @@ jobs:
           API: ${{ github.api_url }}
         run: |
           set -euo pipefail
-          # HTTPS only, redirects included, so the token is never sent in the clear.
-          runs="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
-            "$API/repos/$REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$COMMIT&status=success&per_page=1")"
+          # HTTPS only, redirects included, so the token is never sent in the clear; and on curl's
+          # standard input, not in its arguments, which any process on the machine can read.
+          runs="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H @- -H "Accept: application/vnd.github+json" \
+            "$API/repos/$REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$COMMIT&status=success&per_page=1" <<<"Authorization: Bearer $TOKEN")"
           count="$(jq -r '.total_count' <<<"$runs")"
           [[ "$count" =~ ^[0-9]+$ && "$count" -gt 0 ]] \
             || { echo "::error::$COMMIT has no successful CI run (ci.yml); tag a commit CI has passed"; exit 1; }
@@ -260,7 +265,9 @@ jobs:
 
       # Signed, verifiable statement that this exact module zip (by SHA-256) was produced by this
       # workflow, from this commit, in this repository. Verify one with:
-      #   gh attestation verify <file> --repo runsecure/hkdfguard-go
+      #   gh attestation verify <file> --repo runsecure/hkdfguard-go \
+      #     --signer-workflow runsecure/hkdfguard-go/.github/workflows/release.yml --source-ref refs/tags/<tag>
+      # --repo alone would accept an attestation any workflow of the repository made, on any branch.
       # Attestations need a public repository, or GitHub Enterprise Cloud for a private one.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -283,5 +290,5 @@ jobs:
           fi
           gh release create "$TAG" artifacts/* \
             --title "$MODULE_PATH $VERSION" \
-            --notes "Go module \`$MODULE_PATH\` at \`$VERSION\`: \`go get $MODULE_PATH@$VERSION\`. The attached zip is the module zip the Go module proxy serves for this tag, with its SHA-256, its \`h1:\` hash (as \`go.sum\` records it) and a build-provenance attestation (\`gh attestation verify <file> --repo $REPOSITORY\`)." \
+            --notes "Go module \`$MODULE_PATH\` at \`$VERSION\`: \`go get $MODULE_PATH@$VERSION\`. The attached zip is the module zip the Go module proxy serves for this tag, with its SHA-256, its \`h1:\` hash (as \`go.sum\` records it) and a build-provenance attestation (\`gh attestation verify <file> --repo $REPOSITORY --signer-workflow $REPOSITORY/.github/workflows/release.yml --source-ref refs/tags/$TAG\`)." \
             --generate-notes "${extra[@]}" --repo "$REPOSITORY"

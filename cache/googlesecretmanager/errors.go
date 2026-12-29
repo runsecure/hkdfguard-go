@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 var (
@@ -20,7 +22,7 @@ var (
 
 // invalidArgument returns an error wrapping ErrInvalidArgument with a formatted reason.
 func invalidArgument(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalidArgument, fmt.Sprintf(format, args...))
+	return fmt.Errorf("%w: %s", ErrInvalidArgument, printable.Text(fmt.Sprintf(format, args...)))
 }
 
 // invalidResponse returns an error wrapping ErrInvalidResponse with a formatted reason.

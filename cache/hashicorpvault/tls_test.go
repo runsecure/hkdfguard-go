@@ -1,9 +1,11 @@
 package hashicorpvault
 
 import (
+	"bytes"
 	"encoding/pem"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,7 +30,7 @@ func tlsVault(t *testing.T, vault *fakeVault) (address string, caPEM []byte) {
 
 // unsetVaultTLSEnvironment keeps a VAULT_* TLS variable the developer set from reaching the test.
 func unsetVaultTLSEnvironment(t *testing.T) {
-	for _, name := range []string{"VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_SKIP_VERIFY"} {
+	for _, name := range []string{"VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_SKIP_VERIFY", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
 		t.Setenv(name, "")
 	}
 }
@@ -116,7 +118,7 @@ func TestConfigureTLS_RefusesAFileInAnUntrustedLocation(t *testing.T) {
 	}
 	check("in the options", TLSOptions{CACert: path})
 	t.Setenv("VAULT_CACERT", path)
-	check("in VAULT_CACERT", TLSOptions{})
+	check("in VAULT_CACERT", TLSOptions{AllowEnvironmentCA: true})
 }
 
 func TestConfigureTLS_RefusesWhatCantMakeTLSSettings(t *testing.T) {
@@ -177,5 +179,82 @@ func TestNew_RefusesAPlainHTTPClient_ThatWouldSendTheTokenThroughAProxy(t *testi
 	client := newClient(t, vault.server.URL)
 	if _, err := New(client, newTestRing(t), Options{}); err != nil {
 		t.Fatalf("no proxy: %v", err)
+	}
+}
+
+// The environment chooses the CA only when asked to: each variable that would is refused by name, and a
+// warning names it when it is allowed.
+func TestConfigureTLS_TakesACAFromTheEnvironment_OnlyWhenAllowed(t *testing.T) {
+	vault := newFakeVault(t)
+	_, caPEM := tlsVault(t, vault)
+	for name, value := range map[string]string{
+		"VAULT_CACERT": "/ca.pem", "VAULT_CAPATH": "/ca", "VAULT_CACERT_BYTES": string(caPEM), "SSL_CERT_FILE": "/ca.pem", "SSL_CERT_DIR": "/ca",
+	} {
+		t.Run(name, func(t *testing.T) {
+			unsetVaultTLSEnvironment(t)
+			config := api.DefaultConfig()
+			t.Setenv(name, value)
+			err := ConfigureTLS(t.Context(), config, TLSOptions{})
+			if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), name) {
+				t.Fatalf("got %v; want ErrInvalidArgument naming the variable", err)
+			}
+			if err := ConfigureTLS(t.Context(), config, TLSOptions{CACertPEM: caPEM}); err != nil {
+				t.Errorf("with a CA named: %v", err)
+			}
+			var logged bytes.Buffer
+			err = ConfigureTLS(t.Context(), config, TLSOptions{AllowEnvironmentCA: true, Logger: slog.New(slog.NewTextHandler(&logged, nil))})
+			if errors.Is(err, ErrInvalidArgument) || !strings.Contains(logged.String(), "level=WARN") ||
+				!strings.Contains(logged.String(), "event.id=4 event.name=CertificateAuthoritiesFromEnvironment variable="+name) || strings.Contains(logged.String(), value) {
+				t.Errorf("allowed: %v, logged %q", err, logged.String())
+			}
+		})
+	}
+}
+
+func TestNew_RefusesAnHTTPSClient_WhoseRootsTheEnvironmentChose(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	configured := func(options TLSOptions) *api.Client {
+		return newClient(t, "https://vault.example.com:8200", func(config *api.Config) {
+			if err := ConfigureTLS(t.Context(), config, options); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	plain := newClient(t, "https://vault.example.com:8200")
+	t.Setenv("SSL_CERT_FILE", "/ca.pem")
+	allowed := configured(TLSOptions{AllowEnvironmentCA: true})
+	if _, err := New(plain, newTestRing(t), Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "SSL_CERT_FILE") {
+		t.Errorf("got %v; want ErrInvalidArgument naming the variable", err)
+	}
+	if _, err := New(allowed, newTestRing(t), Options{}); err != nil {
+		t.Errorf("allowed: %v", err)
+	}
+}
+
+// An error's body isn't read whole: a client ConfigureTLS configured stops at 64 KiB.
+func TestConfigureTLS_LimitsAnErrorsBody(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	var sent atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		for chunk := make([]byte, 64*1024); sent.Load() < 256<<20; sent.Add(int64(len(chunk))) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	client := newClient(t, server.URL, func(config *api.Config) {
+		if err := ConfigureTLS(t.Context(), config, TLSOptions{CACertPEM: caPEM}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var e *Error
+	if err := readItem(t, client, Options{}); !errors.As(err, &e) || e.StatusCode != http.StatusForbidden {
+		t.Errorf("got %v", err)
+	}
+	if got := sent.Load(); got > 64<<20 {
+		t.Errorf("%d MiB of an error's body were read", got>>20)
 	}
 }

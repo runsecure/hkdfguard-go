@@ -8,11 +8,16 @@ package gsmcheck
 import (
 	"fmt"
 	"hash/crc32"
+	"regexp"
 	"strings"
 )
 
 // MaxSecretNameLength is the longest ID Secret Manager accepts for a secret.
 const MaxSecretNameLength = 255
+
+// MaxResponseBytes is the most of an answer over gRPC the client receives: a payload is at most 64 KiB,
+// where gRPC's own default would take 4 MiB, and the Secret Manager client's any size.
+const MaxResponseBytes = 1 << 20
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
@@ -30,19 +35,12 @@ func IsValidSecretName(name string) bool {
 	return true
 }
 
-// IsProjectID reports whether id can be spliced into a resource name as its project: 1 or more
-// ASCII letters, digits, hyphens, dots and colons.
-func IsProjectID(id string) bool {
-	if id == "" {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		if c := id[i]; !isASCIILetterOrDigit(c) && c != '-' && c != '.' && c != ':' {
-			return false
-		}
-	}
-	return true
-}
+// IsProjectID reports whether id is a project's number or ID, as it is spliced into a resource name:
+// digits alone; or a lowercase letter, then lowercase letters, digits and hyphens, not ending in a
+// hyphen - after a domain and ':' in a legacy domain-scoped ID ("example.com:my-project").
+func IsProjectID(id string) bool { return projectID.MatchString(id) }
+
+var projectID = regexp.MustCompile(`^(?:[0-9]+|(?:[a-z0-9]+(?:[.-][a-z0-9]+)*:)?[a-z](?:[a-z0-9-]*[a-z0-9])?)$`)
 
 func isASCIILetterOrDigit(c byte) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9'

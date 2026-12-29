@@ -1,7 +1,10 @@
 package securefile
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -26,15 +29,63 @@ import (
 // The error wraps ErrUntrusted when the folder, or one above it, could be changed by someone else or
 // is a link, and fs.ErrNotExist when it doesn't exist.
 func VerifyPrivateFolder(folder string) error {
-	// Abs removes ".." as text; the system resolves it after following links. (Windows removes it as text too.)
-	if runtime.GOOS != "windows" && slices.Contains(strings.Split(folder, "/"), "..") {
-		return fmt.Errorf("securefile: '%s' holds '..', which the system resolves only after following symbolic links, so the folder checked might not be the one written to; pass the full path, and write to that same path", folder)
-	}
-	full, err := filepath.Abs(folder)
+	full, err := absoluteFolder(folder)
 	if err != nil {
 		return err
 	}
-	if err := verifyPrivateFolderOnPlatform(full); err != nil {
+	return requirePrivateFolder(full, false)
+}
+
+// MakePrivateFolder creates folder, and each folder above it that doesn't exist, with mode less the
+// umask, and then requires what VerifyPrivateFolder does of it, whether or not it was there. Nothing is
+// created inside a folder until that folder has been checked: were the whole path made first and
+// checked after, a symbolic link someone else planted on it would have folders made wherever it points.
+//
+// It fails as VerifyPrivateFolder does, and when a folder can't be created.
+func MakePrivateFolder(folder string, mode fs.FileMode) error {
+	full, err := absoluteFolder(folder)
+	if err != nil {
+		return err
+	}
+	var missing []string // the deepest first
+	existing := full
+	for {
+		_, err := os.Lstat(existing)
+		if err == nil {
+			break
+		}
+		parent := filepath.Dir(existing)
+		if !errors.Is(err, fs.ErrNotExist) || parent == existing {
+			return err
+		}
+		missing = append(missing, existing)
+		existing = parent
+	}
+	for _, next := range slices.Backward(missing) {
+		if err := requirePrivateFolder(filepath.Dir(next), true); err != nil {
+			return err
+		}
+		// One there by now is another writer's, or was planted since: the next check decides.
+		if err := os.Mkdir(next, mode); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+	}
+	return requirePrivateFolder(full, false)
+}
+
+// absoluteFolder is folder's full path, refusing one that holds "..". Abs removes ".." as text; the
+// system resolves it after following links. (Windows removes it as text too.)
+func absoluteFolder(folder string) (string, error) {
+	if runtime.GOOS != "windows" && slices.Contains(strings.Split(folder, "/"), "..") {
+		return "", fmt.Errorf("securefile: '%s' holds '..', which the system resolves only after following symbolic links, so the folder checked might not be the one written to; pass the full path, and write to that same path", folder)
+	}
+	return filepath.Abs(folder)
+}
+
+// requirePrivateFolder checks the folder at full, a full path: as VerifyPrivateFolder describes or, when
+// asParent, as it describes a folder above the one written into.
+func requirePrivateFolder(full string, asParent bool) error {
+	if err := verifyPrivateFolderOnPlatform(full, asParent); err != nil {
 		return fmt.Errorf("securefile: '%s' isn't a folder only this user can change, so nothing was written: %w", full, err)
 	}
 	return nil

@@ -3,10 +3,12 @@ package awssecretsmanager
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -592,5 +594,56 @@ func TestAResponseForAnotherSecret_IsRefused_AndNothingIsCached(t *testing.T) {
 				t.Fatalf("after: %q, %v; want the secret fetched again", result[:n], err)
 			}
 		})
+	}
+}
+
+// wrappedClient hides the client it hands every call on to, so New can't see its options.
+type wrappedClient struct{ Client }
+
+// readItem makes one read of "item" and returns how it failed.
+func readItem(t *testing.T, client Client) error {
+	t.Helper()
+	c, err := New(client, newRing(t), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = c.MaxDecryptedLength(t.Context(), "item")
+	return err
+}
+
+// A secret comes back in an answer TLS alone protects: plain http is taken on loopback only, in New where
+// the client shows its endpoint, and on the request itself where it doesn't.
+func TestAPlainHTTPEndpoint_IsRefused_UnlessItIsLoopback(t *testing.T) {
+	fake := newFakeSecretsManager(t)
+	fake.setString("item", "s3cret")
+	at := func(endpoint string) *secretsmanager.Client {
+		return fake.client(func(o *secretsmanager.Options) { o.BaseEndpoint = &endpoint })
+	}
+	remote := at("http://secretsmanager.example.com")
+	if _, err := New(remote, newRing(t), Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "isn't https") {
+		t.Errorf("New: %v; want ErrInvalidArgument", err)
+	}
+	if err := readItem(t, wrappedClient{remote}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "isn't https") {
+		t.Errorf("a read: %v; want ErrInvalidArgument", err)
+	}
+	if got := fake.getNames(); len(got) != 0 {
+		t.Errorf("sent %q", got)
+	}
+	for _, endpoint := range []string{"http://127.0.0.1:4566", "https://secretsmanager.example.com"} {
+		if err := readItem(t, at(endpoint)); err != nil {
+			t.Errorf("%s: %v", endpoint, err)
+		}
+	}
+}
+
+func TestAClientThatDoesntVerifyTLS_IsRefused(t *testing.T) {
+	client := newFakeSecretsManager(t).client(func(o *secretsmanager.Options) {
+		o.HTTPClient = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	})
+	if _, err := New(client, newRing(t), Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "InsecureSkipVerify") {
+		t.Errorf("New: %v; want ErrInvalidArgument", err)
+	}
+	if err := readItem(t, wrappedClient{client}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "InsecureSkipVerify") {
+		t.Errorf("a read: %v; want ErrInvalidArgument", err)
 	}
 }

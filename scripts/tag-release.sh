@@ -105,10 +105,11 @@ successful_ci_runs() {
         response="$(gh api "${query}")" || die "could not look up CI runs for $1 with gh"
     else
         command -v curl >/dev/null || die "neither gh nor curl is installed, so CI can't be checked"
-        local auth=()
-        [[ -z ${GITHUB_TOKEN:-} ]] || auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-        # HTTPS only, redirects included, so the token is never sent in the clear.
-        response="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/${query}")" ||
+        local auth=""
+        [[ -z ${GITHUB_TOKEN:-} ]] || auth="Authorization: Bearer ${GITHUB_TOKEN}"
+        # HTTPS only, redirects included, so the token is never sent in the clear. It goes to curl on its
+        # standard input: every account on this machine can read a running command's arguments.
+        response="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H @- -H "Accept: application/vnd.github+json" "https://api.github.com/${query}" <<<"${auth}")" ||
             die "could not look up CI runs for $1 (install and sign in to gh, or set GITHUB_TOKEN for a private repository)"
     fi
     local count
@@ -134,11 +135,14 @@ release_signers() {
 }
 
 # require_signed_tag refuses a tag that isn't an annotated tag, for itself, signed by a key in the
-# signers file $2 - what release.yml checks.
+# signers file $2 - what release.yml checks. git picks the verifier from the signature itself, not from
+# gpg.format, so an OpenPGP or X.509 signature by any key this machine's keyring trusts would pass too:
+# their programs are replaced with one that always fails, leaving SSH signatures and the signers file.
 require_signed_tag() {
     [[ $(git cat-file -t "refs/tags/$1") == tag ]] || die "local tag $1 is not an annotated, signed tag; delete it (git tag -d $1) and run this again"
     [[ $(git cat-file tag "refs/tags/$1" | sed -n '/^$/q; s/^tag //p') == "$1" ]] || die "local tag $1 is a tag object for another tag; delete it (git tag -d $1)"
-    git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$2" verify-tag "$1" >/dev/null 2>&1 ||
+    git -c gpg.format=ssh -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false \
+        -c gpg.ssh.allowedSignersFile="$2" verify-tag "$1" >/dev/null 2>&1 ||
         die "tag $1 is not signed by a key main's .github/release-signers lists; delete it (git tag -d $1), set git's user.signingkey to a listed key, and run this again"
 }
 

@@ -99,12 +99,17 @@ defer protector.Close() // zeroes the DEK
 cfg, err := config.LoadDefaultConfig(ctx)
 if err != nil { ... }
 writer, err := awssecretsmanager.New(secretsmanager.NewFromConfig(cfg), protector,
-	[]string{"prod/orders#db-password", "prod/orders#api-key"})
+	[]string{"prod/orders#db-password", "prod/orders#api-key"}, awssecretsmanager.Options{})
 if err != nil { ... }
 defer writer.Close()
 if err := writer.PullSecrets(ctx); err != nil { ... }
 if err := writer.WriteJSONSecrets("out/secrets.json"); err != nil { ... }
 ```
+
+If the store holds no value for one of the names, `PullSecrets` fails with a
+`*pipeline.MissingSecretsError` naming them all, and the writer then refuses to write
+(`pipeline.ErrIncomplete`): a host would otherwise start without them. Set `Options.AllowPartial` to
+write the rest anyway.
 
 Every pipeline run makes a new DEK. No exported API gives the protector one from outside, so no
 DEK is ever shared by two runs.

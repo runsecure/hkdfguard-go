@@ -15,7 +15,7 @@ import (
 // over the open file, the path to name in its messages, and when the open file was last modified
 // (fstat, so it is this file's and no other's); exercised by the Unix-only real-file tests. noun
 // is what the messages call the file ("key file"). secret marks contents that are themselves
-// secret, which trust's RequirePrivateSecrets holds to who may read them.
+// secret, which are held to who may read them unless trust allows sharing.
 func openOnPlatform(_ context.Context, path string, trust KeyFileTrust, noun string, secret bool, consume func(read readFunc, name string, modified time.Time) error) error {
 	absolute := path
 	if !strings.HasPrefix(path, "/") {
@@ -58,7 +58,7 @@ func openOnPlatform(_ context.Context, path string, trust KeyFileTrust, noun str
 	if err := requireSameFile(checked, opened, resolved, path); err != nil {
 		return err
 	}
-	if secret && trust.requirePrivateSecrets {
+	if secret && !trust.allowSharedSecrets {
 		readers, err := accessACLReaders(resolved, opened.mode)
 		if err != nil {
 			return err
