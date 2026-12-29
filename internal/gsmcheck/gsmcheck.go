@@ -8,6 +8,8 @@ package gsmcheck
 import (
 	"fmt"
 	"hash/crc32"
+	"io"
+	"net/http"
 	"regexp"
 	"strings"
 )
@@ -15,9 +17,74 @@ import (
 // MaxSecretNameLength is the longest ID Secret Manager accepts for a secret.
 const MaxSecretNameLength = 255
 
-// MaxResponseBytes is the most of an answer over gRPC the client receives: a payload is at most 64 KiB,
-// where gRPC's own default would take 4 MiB, and the Secret Manager client's any size.
+// MaxResponseBytes is the most of an answer the client receives, over gRPC or REST: a payload is at most
+// 64 KiB (88 KiB as REST's base64), where gRPC's own default would take 4 MiB, and the Secret Manager
+// client's any size.
 const MaxResponseBytes = 1 << 20
+
+// MaxErrorBytes is the most of an error answer's body read over REST: Google's own are a few hundred bytes.
+const MaxErrorBytes = 64 * 1024
+
+// ErrResponseTooLarge is what reading a REST answer longer than MaxResponseBytes fails with.
+var ErrResponseTooLarge = fmt.Errorf("the response is longer than %d bytes, far more than a secret can be", MaxResponseBytes)
+
+// LimitResponses is a copy of client - which the REST client reads each answer of whole, into memory -
+// whose answers are limited, after any decompression: reading a 2xx answer fails with
+// ErrResponseTooLarge past MaxResponseBytes, and any other is cut at MaxErrorBytes, so that its status
+// is still reported.
+func LimitResponses(client *http.Client) *http.Client {
+	limited := *client
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	limited.Transport = limitedTransport{base}
+	return &limited
+}
+
+type limitedTransport struct{ base http.RoundTripper }
+
+func (t limitedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := t.base.RoundTrip(request)
+	if response == nil || response.Body == nil {
+		return response, err
+	}
+	var reader io.Reader = &limitedReader{reader: response.Body, left: MaxResponseBytes}
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		reader = io.LimitReader(response.Body, MaxErrorBytes)
+	}
+	response.Body = struct {
+		io.Reader
+		io.Closer
+	}{reader, response.Body}
+	return response, err
+}
+
+// limitedReader reads at most left bytes of reader, and fails if it holds more.
+type limitedReader struct {
+	reader io.Reader
+	left   int
+}
+
+func (r *limitedReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.left < 0 {
+		return 0, ErrResponseTooLarge
+	}
+	// One byte more than is left tells an answer that ends there from one that goes on.
+	if len(p) > r.left+1 {
+		p = p[:r.left+1]
+	}
+	n, err := r.reader.Read(p)
+	if n <= r.left {
+		r.left -= n
+		return n, err
+	}
+	n, r.left = r.left, -1
+	return n, ErrResponseTooLarge
+}
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 

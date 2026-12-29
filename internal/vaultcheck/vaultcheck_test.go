@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -267,4 +268,29 @@ func TestLimitErrorBody_LeavesASecretAlone(t *testing.T) {
 		}
 	}
 	LimitErrorBody(nil)
+}
+
+func TestLimitErrorBodies_LimitsOnce_ThenAsksTheCheckItWasGiven(t *testing.T) {
+	refused := errors.New("the client's own")
+	calls := 0
+	own := func(_ context.Context, response *http.Response, _ error) (bool, error) {
+		calls++
+		if body, _ := io.ReadAll(response.Body); len(body) != MaxErrorBody {
+			t.Errorf("%d bytes reached the client's own check", len(body))
+		}
+		return true, refused
+	}
+	for name, check := range map[string]CheckRetry{"its own": LimitErrorBodies(own, nil), "the fallback": LimitErrorBodies(nil, own)} {
+		calls = 0
+		response := &http.Response{StatusCode: 500, Body: io.NopCloser(strings.NewReader(strings.Repeat("x", MaxErrorBody+1)))}
+		if retry, err := check(t.Context(), response, nil); !retry || !errors.Is(err, refused) || calls != 1 {
+			t.Errorf("%s: %v, %v after %d calls", name, retry, err, calls)
+		}
+		if limitsErrorBodies(own) || !limitsErrorBodies(check) {
+			t.Errorf("%s: whether it limits isn't known", name)
+		}
+		if again := LimitErrorBodies(check, nil); reflect.ValueOf(again).UnsafePointer() != reflect.ValueOf(check).UnsafePointer() {
+			t.Errorf("%s: limited twice", name)
+		}
+	}
 }

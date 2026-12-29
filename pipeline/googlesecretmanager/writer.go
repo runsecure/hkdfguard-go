@@ -10,6 +10,8 @@ import (
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"github.com/googleapis/gax-go/v2"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
+	httptransport "google.golang.org/api/transport/http"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -57,9 +59,31 @@ type Options struct {
 func newClient(ctx context.Context, rest bool, options []option.ClientOption) (*secretmanager.Client, error) {
 	options = append(slices.Clone(options), option.WithLogger(slog.New(slog.DiscardHandler)))
 	if rest {
-		return secretmanager.NewRESTClient(ctx, options...)
+		return newRESTClient(ctx, options)
 	}
 	return secretmanager.NewClient(ctx, options...)
+}
+
+// newRESTClient is secretmanager.NewRESTClient with every answer limited in size (see
+// gsmcheck.LimitResponses), which no option of the SDK's does. So the HTTP client is made here, as
+// NewRESTClient makes it - its default options first, which it doesn't export - and given to
+// NewRESTClient with the endpoint alone: the other options are already in it, and some are refused
+// beside option.WithHTTPClient. An HTTP client among options is copied, not changed.
+func newRESTClient(ctx context.Context, options []option.ClientOption) (*secretmanager.Client, error) {
+	httpClient, endpoint, err := httptransport.NewClient(ctx, append([]option.ClientOption{
+		internaloption.WithDefaultEndpoint("https://secretmanager.googleapis.com"),
+		internaloption.WithDefaultEndpointTemplate("https://secretmanager.UNIVERSE_DOMAIN"),
+		internaloption.WithDefaultMTLSEndpoint("https://secretmanager.mtls.googleapis.com"),
+		internaloption.WithDefaultUniverseDomain("googleapis.com"),
+		internaloption.WithDefaultAudience("https://secretmanager.googleapis.com/"),
+		internaloption.WithDefaultScopes(secretmanager.DefaultAuthScopes()...),
+		internaloption.EnableNewAuthLibrary(),
+	}, options...)...)
+	if err != nil {
+		return nil, err
+	}
+	return secretmanager.NewRESTClient(ctx, option.WithEndpoint(endpoint),
+		option.WithHTTPClient(gsmcheck.LimitResponses(httpClient)), option.WithLogger(slog.New(slog.DiscardHandler)))
 }
 
 // New returns a *pipeline.Writer pulling secretNames from one Google Cloud project's Secret Manager

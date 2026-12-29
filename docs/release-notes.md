@@ -368,6 +368,14 @@ ring, err := dek.Build(ctx, dek.Config{
   with `ErrInvalidSecretData`.
 - **A lone UTF-16 surrogate in a secret is refused.** A `\u` escape for one has no UTF-8 form and was
   read as U+FFFD, a different value; it now fails with `ErrInvalidSecretData`.
+- **Vault error bodies are read up to 64 KiB, whoever configured the client.** Only `ConfigureTLS`
+  limited them, so a client that never went through it, such as a local Vault Agent's over plain http,
+  read an error response of any size into memory. `New` in both Vault modules now installs the same
+  limit, through the client's `CheckRetry`, which still decides as it did. It applies to every request
+  that client makes. An error longer than that is reported by its status alone.
+- **Google Secret Manager responses are limited over REST too.** With `Options.REST`, the client read a
+  response of any size into memory. One over 1 MiB now fails with an error, as it does over gRPC, and
+  at most 64 KiB of an error response is read. An `option.WithHTTPClient` client is copied, not changed.
 - **Azure error bodies are read up to 64 KiB.** azcore reads an error response's body whole and
   quotes it in its error. The Azure Key Vault cache and pipeline writer now wrap the client's
   transport - yours, or one configured as azcore's default - so no more is read.

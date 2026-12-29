@@ -118,9 +118,9 @@ type secretStore struct {
 // The secret never becomes a string: the raw response's body is read off the network into a buffer
 // of the writer's own (pipeline.ReadBody), and each value is unescaped into another and encrypted
 // from there; every buffer that held it is zeroed. What can't be zeroed is below the client: Go's
-// HTTP stack's own buffers, and the token, which the client holds as a Go string. The client reads
-// an error's body whole unless ConfigureTLS has limited it (to 64 KiB); bound how long a pull
-// takes with api.Config.Timeout (VAULT_CLIENT_TIMEOUT) or the pull's context. A 404 means the
+// HTTP stack's own buffers, and the token, which the client holds as a Go string. The client would
+// read an error's body whole: New limits it to 64 KiB, through the client's CheckRetry, for every
+// request the client makes. Bound how long a pull takes with api.Config.Timeout (VAULT_CLIENT_TIMEOUT) or the pull's context. A 404 means the
 // secret is missing only when its body is Vault's own answer for that - an empty error list, or a
 // deleted KV version 2 secret's metadata; any other 404 fails the pull.
 //
@@ -138,9 +138,9 @@ type secretStore struct {
 // too, what pipeline.New refuses - no protector, no secret names, a name that isn't a path (see
 // IsValidSecretName) with a key after '#' if any, one whose file name cache/filepersecret can't
 // read, two with the same file name in any case, or a default key holding '#'. The protector and
-// the client are the caller's: the writer never closes them, and never changes the client. The client
-// is checked once, here: don't change it - its address, transport or TLS configuration - once New
-// has returned.
+// the client are the caller's: the writer never closes them, and changes nothing of the client but its
+// CheckRetry, which still decides as it did. The client is checked once, here: don't change it - its
+// address, transport, TLS configuration or CheckRetry - once New has returned.
 func New(client *api.Client, protector hkdfguard.PipelineDataProtector, secretNames []string, options Options) (*pipeline.Writer, error) {
 	if client == nil {
 		return nil, invalidArgument("a Vault client is required (an *api.Client).")
@@ -174,6 +174,8 @@ func New(client *api.Client, protector hkdfguard.PipelineDataProtector, secretNa
 	if err != nil {
 		return nil, &argumentError{err: err}
 	}
+	// Last, so a client New refuses is left as it was.
+	client.SetCheckRetry(vaultcheck.LimitErrorBodies(client.CheckRetry(), api.DefaultRetryPolicy))
 	return writer, nil
 }
 

@@ -234,8 +234,9 @@ What can't be zeroed:
 - **A secret that's missing, or a key it doesn't hold, is read again on every lookup.** Neither is
   remembered, so a secret created later is found.
 - **Only KV.** Dynamic secrets (database credentials, leases) aren't read.
-- **An error response's body is read whole by the Vault client**, unless `ConfigureTLS` configured it,
-  which caps it at 64 KiB. Without that, reach Vault over a path you trust and bound each lookup with
+- **At most 64 KiB of an error response is read.** `New` sees to it through the client's `CheckRetry`,
+  so it holds for every request that client makes; your own `CheckRetry` still decides. Calling
+  `SetCheckRetry` after `New` removes the limit. Bound how long a lookup takes with
   `api.Config.Timeout` or the lookup's context.
 - **Only Vault's own 404 means "missing".** A 404 whose body isn't Vault's answer for an empty path
   (`{"errors":[]}`, or a deleted KV version 2 secret's metadata) - a gateway's, or another

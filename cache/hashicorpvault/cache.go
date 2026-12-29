@@ -124,9 +124,9 @@ type secretStore struct {
 // The secret never becomes a string: the raw response's body is read off the network into a buffer
 // of the cache's own, and each value is unescaped into another and encrypted from there
 // (cache.CaptureJSONKeysRequiring); every buffer that held it is zeroed. Error answers, which hold no secret,
-// are parsed by the client, which reads an error's body whole unless ConfigureTLS has limited it
-// (to 64 KiB); bound how long a lookup takes with api.Config.Timeout (VAULT_CLIENT_TIMEOUT) or the
-// lookup's context. A 404 means
+// are parsed by the client, which would read an error's body whole: New limits it to 64 KiB, through
+// the client's CheckRetry, for every request the client makes. Bound how long a lookup takes with
+// api.Config.Timeout (VAULT_CLIENT_TIMEOUT) or the lookup's context. A 404 means
 // the secret is missing only when its body is Vault's own answer for that - an empty error list, or
 // a deleted KV version 2 secret's metadata; any other 404, a gateway's or another service's, fails
 // the lookup. What can't be zeroed is below the client: Go's HTTP stack's own buffers
@@ -143,9 +143,9 @@ type secretStore struct {
 // redirect through - since the redirect would carry X-Vault-Token wherever it points. It also
 // refuses a mount path that isn't a Vault path, or holds sys, auth or identity (see
 // Options.AllowReservedMountSegments), a default key that isn't a key, and a KV version that isn't
-// one. The ring and the client are the caller's: the cache never closes keys, and never changes
-// the client. The client is checked once, here: don't change it - its address, transport or TLS
-// configuration - once New has returned.
+// one. The ring and the client are the caller's: the cache never closes keys, and changes nothing
+// of the client but its CheckRetry, which still decides as it did. The client is checked once, here:
+// don't change it - its address, transport, TLS configuration or CheckRetry - once New has returned.
 func New(client *api.Client, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
 	if client == nil {
 		return nil, invalidArgument("a Vault client is required (an *api.Client).")
@@ -181,7 +181,13 @@ func New(client *api.Client, ring hkdfguard.KeyRing, options Options) (*cache.Re
 	default:
 		return nil, invalidArgument("the KV version must be V1 or V2, not %d.", options.KVVersion)
 	}
-	return cache.NewRemote(ring, store, cache.RemoteOptions{Matching: cache.Exact, DefaultKey: key, MissLifetime: options.MissLifetime, Logger: options.Logger})
+	secrets, err := cache.NewRemote(ring, store, cache.RemoteOptions{Matching: cache.Exact, DefaultKey: key, MissLifetime: options.MissLifetime, Logger: options.Logger})
+	if err != nil {
+		return nil, err
+	}
+	// Last, so a client New refuses is left as it was.
+	client.SetCheckRetry(vaultcheck.LimitErrorBodies(client.CheckRetry(), api.DefaultRetryPolicy))
+	return secrets, nil
 }
 
 // IsValidSecretName reports whether name is a secret's path: '/'-separated segments of ASCII

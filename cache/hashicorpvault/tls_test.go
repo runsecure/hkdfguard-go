@@ -2,6 +2,7 @@ package hashicorpvault
 
 import (
 	"bytes"
+	"context"
 	"encoding/pem"
 	"errors"
 	"io/fs"
@@ -235,14 +236,7 @@ func TestNew_RefusesAnHTTPSClient_WhoseRootsTheEnvironmentChose(t *testing.T) {
 func TestConfigureTLS_LimitsAnErrorsBody(t *testing.T) {
 	unsetVaultTLSEnvironment(t)
 	var sent atomic.Int64
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-		for chunk := make([]byte, 64*1024); sent.Load() < 256<<20; sent.Add(int64(len(chunk))) {
-			if _, err := w.Write(chunk); err != nil {
-				return
-			}
-		}
-	}))
+	server := httptest.NewTLSServer(endlessRefusal(&sent))
 	t.Cleanup(server.Close)
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
 	client := newClient(t, server.URL, func(config *api.Config) {
@@ -256,5 +250,51 @@ func TestConfigureTLS_LimitsAnErrorsBody(t *testing.T) {
 	}
 	if got := sent.Load(); got > 64<<20 {
 		t.Errorf("%d MiB of an error's body were read", got>>20)
+	}
+}
+
+// endlessRefusal answers 403 with a body of 256 MiB, counting what was sent.
+func endlessRefusal(sent *atomic.Int64) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		for chunk := make([]byte, 64*1024); sent.Load() < 256<<20; sent.Add(int64(len(chunk))) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	})
+}
+
+// So does one ConfigureTLS never saw, such as a local Vault Agent's over plain http; the application's
+// own CheckRetry still decides.
+func TestNew_LimitsAnErrorsBody_OfAClientConfigureTLSNeverSaw(t *testing.T) {
+	var sent, checked atomic.Int64
+	server := httptest.NewServer(endlessRefusal(&sent))
+	t.Cleanup(server.Close)
+	client := newClient(t, server.URL)
+	client.SetCheckRetry(func(ctx context.Context, response *http.Response, err error) (bool, error) {
+		checked.Add(1)
+		return api.DefaultRetryPolicy(ctx, response, err)
+	})
+	var e *Error
+	if err := readItem(t, client, Options{}); !errors.As(err, &e) || e.StatusCode != http.StatusForbidden {
+		t.Errorf("got %v", err)
+	}
+	if got := sent.Load(); got > 64<<20 {
+		t.Errorf("%d MiB of an error's body were read", got>>20)
+	}
+	if checked.Load() != 1 {
+		t.Errorf("the application's CheckRetry was called %d times", checked.Load())
+	}
+}
+
+func TestNew_LeavesAClientItRefusesAsItWas(t *testing.T) {
+	client := newClient(t, "http://127.0.0.1:1")
+	client.SetCheckRetry(nil)
+	if _, err := New(client, newTestRing(t), Options{KVVersion: 3}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("got %v; want ErrInvalidArgument", err)
+	}
+	if client.CheckRetry() != nil {
+		t.Error("a refused client was changed")
 	}
 }

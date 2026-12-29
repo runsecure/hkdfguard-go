@@ -446,7 +446,7 @@ func TestAPlainHTTPAddress_ThatConnectsElsewhere_IsSentNothing(t *testing.T) {
 
 func TestVaultsErrorText_IsEscaped_AndCut(t *testing.T) {
 	vault := newFakeVault(t)
-	vault.answer("/v1/secret/data/item", answer{http.StatusForbidden, `{"errors":["denied\nlevel=ERROR forged \u001b[2J` + strings.Repeat("x", 100_000) + `"]}`})
+	vault.answer("/v1/secret/data/item", answer{http.StatusForbidden, `{"errors":["denied\nlevel=ERROR forged \u001b[2J` + strings.Repeat("x", 50_000) + `"]}`})
 	err := readItem(t, newClient(t, vault.server.URL), Options{})
 	if err == nil || strings.ContainsAny(err.Error(), "\n\x1b") || !strings.Contains(err.Error(), "denied") || len(err.Error()) > 2000 {
 		t.Errorf("got %.300q", err)

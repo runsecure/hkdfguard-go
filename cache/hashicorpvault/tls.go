@@ -72,7 +72,7 @@ type TLSOptions struct {
 //	client, err := api.NewClient(config)
 //
 // It also limits how much of an error answer's body the client reads, to 64 KiB, through
-// config.CheckRetry, which otherwise decides as it did.
+// config.CheckRetry, which otherwise decides as it did. New does the same to a client that doesn't.
 //
 // The client key's bytes are zeroed once parsed; the parsed key is held by the client as a Go
 // value, beyond reach. It fails with ErrInvalidArgument for a nil config, a transport that isn't a
@@ -119,19 +119,6 @@ func ConfigureTLS(ctx context.Context, config *api.Config, options TLSOptions) e
 	} else if err != nil {
 		return err // securefile's error for a file it refused, or the CA folder's listing error
 	}
-	limitErrorBodies(config)
+	config.CheckRetry = vaultcheck.LimitErrorBodies(config.CheckRetry, api.DefaultRetryPolicy)
 	return nil
-}
-
-// limitErrorBodies makes config's CheckRetry, which the client calls with each answer before it reads an
-// error's body, limit that body first.
-func limitErrorBodies(config *api.Config) {
-	checkRetry := config.CheckRetry
-	if checkRetry == nil {
-		checkRetry = api.DefaultRetryPolicy
-	}
-	config.CheckRetry = func(ctx context.Context, response *http.Response, err error) (bool, error) {
-		vaultcheck.LimitErrorBody(response)
-		return checkRetry(ctx, response, err)
-	}
 }

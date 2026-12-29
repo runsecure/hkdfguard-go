@@ -134,6 +134,38 @@ func LimitErrorBody(response *http.Response) {
 	}{io.LimitReader(response.Body, MaxErrorBody), response.Body}
 }
 
+// CheckRetry is the type of api.Config's CheckRetry, which the client calls with each answer before it
+// reads an error's body.
+type CheckRetry = func(ctx context.Context, response *http.Response, err error) (bool, error)
+
+// LimitErrorBodies is checkRetry - or fallback, when that is nil - with each answer's body limited first
+// (see LimitErrorBody). A checkRetry that came from here is returned as it is, so that a client given to
+// many caches doesn't gather a layer from each.
+func LimitErrorBodies(checkRetry, fallback CheckRetry) CheckRetry {
+	if checkRetry == nil {
+		checkRetry = fallback
+	}
+	if limitsErrorBodies(checkRetry) {
+		return checkRetry
+	}
+	return limiting(checkRetry)
+}
+
+// limiting is the one place the limiting function is made, so that limitsErrorBodies knows it by its
+// code. Inlined, it could be compiled more than once.
+//
+//go:noinline
+func limiting(checkRetry CheckRetry) CheckRetry {
+	return func(ctx context.Context, response *http.Response, err error) (bool, error) {
+		LimitErrorBody(response)
+		return checkRetry(ctx, response, err)
+	}
+}
+
+func limitsErrorBodies(checkRetry CheckRetry) bool {
+	return reflect.ValueOf(checkRetry).Pointer() == reflect.ValueOf(limiting(nil)).Pointer()
+}
+
 // maxErrorText is the most characters of a server's own error text put in a message.
 const maxErrorText = 1024
 
