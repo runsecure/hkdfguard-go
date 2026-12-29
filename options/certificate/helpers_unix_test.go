@@ -47,6 +47,9 @@ func TestAKeyFileOthersMayRead_IsTakenOnlyWhenAllowed_AndProtected(t *testing.T)
 	unprotected := func(format FileFormat, path, keyPath string) *Options {
 		return &Options{File: &FileOptions{Format: format, Path: path, KeyPath: keyPath, AllowUnprotectedPrivateKey: true}}
 	}
+	certificateOnly := func(path string, allowUnprotected bool) *Options {
+		return pfxOptions(path, "", allowUnprotected, false)
+	}
 	protected := func(format FileFormat, path, keyPath string) *Options {
 		return &Options{File: &FileOptions{Format: format, Path: path, KeyPath: keyPath, PasswordSecretName: "tls-password"}}
 	}
@@ -57,10 +60,14 @@ func TestAKeyFileOthersMayRead_IsTakenOnlyWhenAllowed_AndProtected(t *testing.T)
 		options *Options
 		taken   bool // when allowed
 	}{
-		"plain PEM key":     {unprotected(FormatPEM, certificate, shared("plain.key", plainKeyPEM(t, testKey()))), false},
-		"PFX, no password":  {unprotected(FormatPKCS12, shared("plain.pfx", encodePFX(t, testKey(), nil, original)), ""), false},
-		"encrypted PEM key": {protected(FormatPEM, certificate, shared("tls.key", encryptedPKCS8PEM(t, testKey(), testPassword, minIterations))), true},
-		"PFX":               {protected(FormatPKCS12, shared("tls.pfx", encodePFX(t, testKey(), ptr(testPassword), original)), ""), true},
+		"plain PEM key":    {unprotected(FormatPEM, certificate, shared("plain.key", plainKeyPEM(t, testKey()))), false},
+		"PFX, no password": {unprotected(FormatPKCS12, shared("plain.pfx", encodePFX(t, testKey(), nil, original)), ""), false},
+		// The key comes with the certificate though it isn't required, so it is as private.
+		"PFX, no password, key not required": {certificateOnly(shared("optional.pfx", encodePFX(t, testKey(), nil, original)), true), false},
+		// Without AllowUnprotectedPrivateKey the key is left behind, and the certificate isn't secret.
+		"PFX, no password, certificate alone": {certificateOnly(shared("alone.pfx", encodePFX(t, testKey(), ptr(""), original)), false), true},
+		"encrypted PEM key":                   {protected(FormatPEM, certificate, shared("tls.key", encryptedPKCS8PEM(t, testKey(), testPassword, minIterations))), true},
+		"PFX":                                 {protected(FormatPKCS12, shared("tls.pfx", encodePFX(t, testKey(), ptr(testPassword), original)), ""), true},
 	} {
 		load := func(trust securefile.KeyFileTrust) error {
 			options := testOptions()

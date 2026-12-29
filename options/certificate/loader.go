@@ -384,7 +384,10 @@ func (l *Loader) keyTrust(protected bool) securefile.KeyFileTrust {
 func (l *Loader) fromPKCS12(ctx context.Context, path string, password []byte, hasPassword, requirePrivateKey, allowUnprotected bool) (*Certificate, error) {
 	// The file holds the key - encrypted in a shrouded key bag, or not at all in a plain one - so its
 	// buffer is zeroed once parsed.
-	return securefile.ParseTrustedFile(ctx, path, l.keyTrust(hasPassword || !requirePrivateKey), maxFileBytes, func(data []byte) (*Certificate, error) {
+	//
+	// Shared only when a password protects the key, or parsePKCS12 leaves it behind: with
+	// allowUnprotected the key is returned even when it isn't required.
+	return securefile.ParseTrustedFile(ctx, path, l.keyTrust(hasPassword || !requirePrivateKey && !allowUnprotected), maxFileBytes, func(data []byte) (*Certificate, error) {
 		return parsePKCS12(data, password, hasPassword, allowUnprotected)
 	})
 }
