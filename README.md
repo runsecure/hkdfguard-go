@@ -569,11 +569,14 @@ runs. So must every folder on the executable's own `DT_RPATH`, if it has one and
 Linux library is not content-pinned; verify a release before installing it, naming the workflow and
 tag that must have built it: `gh attestation verify <file> --repo runsecure/hkdfguard-native-linux
 --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml --source-ref
-refs/tags/<tag>`. It carries no version of its own either, so its
-0.9.4 floor is checked against the installed package's version: `libhkdfguard1` in dpkg's database
-(`/var/lib/dpkg/status`), or on an RPM distribution the `hkdfguard-libs` (SUSE: `libhkdfguard1`)
-package that owns the file, as `/usr/bin/rpm` reports it - run only if it passes the same path
-checks, with an environment of its own. A library neither records as installed is refused.
+refs/tags/<tag>`. Its 0.9.4 floor is checked
+against the version the library states in an ELF note, which it has from 0.9.5 on, however it was
+installed: by a package, from the container overlay image or from the tarball. 0.9.4 has no note, so its
+installed package's version is used: `libhkdfguard1` in dpkg's database (`/var/lib/dpkg/status`), or on
+an RPM distribution the `hkdfguard-libs` (SUSE: `libhkdfguard1`) package that owns the file, as
+`/usr/bin/rpm` reports it - run only if it passes the same path checks, with an environment of its own.
+A library with neither is refused, and so is one without a note whose package is recorded as 0.9.5 or
+later, since it can't be that package's file.
 
 Any failed check returns an error wrapping `native.ErrUntrusted` (`native.ErrNotInstalled` when
 nothing is there, `native.ErrUnsupportedPlatform` without cgo or on an unsupported architecture);

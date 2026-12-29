@@ -57,6 +57,17 @@ func TestLinuxSystem_ThePackageDatabase_WhereThereIsOne_IsTrustedAndRead(t *test
 func TestLinuxSystem_TheInstalledLibrary_IsAtLeastTheMinimumVersion(t *testing.T) {
 	path := installedLinuxLibraryPath(t)
 
+	stated, found, err := elfReadVersionNoteFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found {
+		if err := linuxRequireStatedVersion(path, stated); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("the library states version %s", stated)
+		return
+	}
 	status, err := linuxReadPackageStatus()
 	if err != nil {
 		t.Fatal(err)

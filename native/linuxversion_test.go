@@ -41,8 +41,8 @@ func TestLinuxTheMinimumVersion_IsZeroNineFour(t *testing.T) {
 	}
 }
 
-func TestLinuxRequireMinimumVersion_AcceptsTheMinimumAndAbove(t *testing.T) {
-	for _, version := range []string{"0.9.4", "0.9.4-1", "0.9.4-1ubuntu1~24.04", "1:0.9.4-1", "0.9.4+build.7-1", "0.9.4.1", "0.9.5~rc1", "0.9.10", "0.10.0-1", "1.0.0"} {
+func TestLinuxRequireMinimumVersion_AcceptsReleasesFromTheMinimum_ThatHaveNoNote(t *testing.T) {
+	for _, version := range []string{"0.9.4", "0.9.4-1", "0.9.4-1ubuntu1~24.04", "1:0.9.4-1", "0.9.4+build.7-1", "0.9.4.1", "0.9.5~rc1"} {
 		status := dpkgStatus(hkdfguardStanza("install ok installed", "amd64", version))
 		if err := linuxRequireMinimumVersion(linuxTestLibrary, "amd64", status); err != nil {
 			t.Errorf("%s: %v", version, err)
@@ -60,6 +60,28 @@ func TestLinuxRequireMinimumVersion_AcceptsAnInstalledPackageWhateverItsSelectio
 	// ...but a held package older than the minimum is refused like any other.
 	requireUntrusted(t, linuxRequireMinimumVersion(linuxTestLibrary, "amd64", dpkgStatus(hkdfguardStanza("hold ok installed", "amd64", "0.9.3-1"))),
 		"older than the minimum")
+}
+
+// From 0.9.5 on, the package's file has a version note: one without isn't the package's.
+func TestLinuxRequireMinimumVersion_WithoutANote_RefusesAPackageWhoseFileWouldHaveOne(t *testing.T) {
+	for _, version := range []string{"0.9.5", "0.9.5-1", "0.9.5-1~ubuntu24.04.1", "0.9.10", "0.10.0-1", "1.0.0", "1:0.9.5-1"} {
+		status := dpkgStatus(hkdfguardStanza("install ok installed", "amd64", version))
+		requireUntrusted(t, linuxRequireMinimumVersion(linuxTestLibrary, "amd64", status), "not that package's", version, linuxTestLibrary)
+	}
+}
+
+func TestLinuxRequireStatedVersion(t *testing.T) {
+	for _, version := range []string{"0.9.4", "0.9.5", "0.9.5-rc.1", "0.9.10", "0.10.0", "1.0.0", "1.0.0-alpha-2", "65535.65535.65535"} {
+		if err := linuxRequireStatedVersion(linuxTestLibrary, version); err != nil {
+			t.Errorf("%s: %v", version, err)
+		}
+	}
+	for _, version := range []string{"0.9.3", "0.9.4-rc.1", "0.8.65535", "0.0.0"} {
+		requireUntrusted(t, linuxRequireStatedVersion(linuxTestLibrary, version), "older than the minimum", "0.9.4", version, linuxTestLibrary)
+	}
+	for _, version := range []string{"", "0.9", "0.9.5.1", "v0.9.5", "0.9.5-", "0.9.5~rc1", "0.9.5 ", "0.9.5\x00", "1:0.9.5", "+1.0.0", "1.0.65536", "1..0", "1.0.0-a\nb"} {
+		requireUntrusted(t, linuxRequireStatedVersion(linuxTestLibrary, version), "can't read", linuxTestLibrary)
+	}
 }
 
 func TestLinuxRequireMinimumVersion_RefusesAnOlderPackage(t *testing.T) {

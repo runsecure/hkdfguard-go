@@ -36,14 +36,15 @@ import (
 //     and every object in its dependency closure (each file's DT_NEEDED entries) must be bound to a
 //     file that passes the path checks. This catches what list mode can't see: a dependency name
 //     the process had already bound to some other object before the library was loaded.
-//  6. Version. The installed package must be at least linuxMinimumLibraryVersion, as dpkg records
-//     libhkdfguard1, or else as rpm reports the package that owns the file (linuxversion.go) -
-//     checked before dlopen, so an older release's code never runs here. The library file carries
-//     no version of its own, so one that neither records as installed is refused.
+//  6. Version. The library must be at least linuxMinimumLibraryVersion, by the version it states in
+//     its own ELF note, or, for a release before 0.9.5, which has none, by its installed package's:
+//     as dpkg records libhkdfguard1, or else as rpm reports the package that owns the file
+//     (linuxversion.go) - checked before dlopen, so an older release's code never runs here. A
+//     library with neither is refused.
 //
 // The library is not content-pinned: a release's authenticity is verified with Sigstore/cosign when
 // the package is installed, so path integrity is what the loader enforces. The version in rule 6
-// is therefore the package's, on root's word - the same word the file's location rests on.
+// is therefore the file's own or its package's, on root's word - the same word its location rests on.
 //
 // What rule 5 can't do. dlopen runs the library's and its dependencies' initializers (ELF
 // constructors, DT_INIT and DT_INIT_ARRAY) before it returns, so the checks after it find a

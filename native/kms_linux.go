@@ -47,24 +47,7 @@ func loadPlatformLibrary() (kmsLibrary, error) {
 		return nil, err
 	}
 
-	// The file carries no version of its own; the package manager's record says which release it
-	// is (linuxversion.go): dpkg's, or where dpkg has none, rpm's.
-	packages, err := linuxReadPackageStatus()
-	if err != nil {
-		return nil, err
-	}
-	architecture := linuxPackageArchitecture(runtime.GOARCH)
-	version, found := linuxInstalledPackageVersion(packages, linuxPackageName, architecture)
-	if !found {
-		paths := []string{path}
-		if chosen != path {
-			paths = append(paths, chosen)
-		}
-		if version, found, err = linuxRPMVersion(linuxRPMPath, paths, linuxRPMPackageNames); err != nil {
-			return nil, err
-		}
-	}
-	if err := linuxRequirePackageVersion(path, architecture, version, found); err != nil {
+	if err := linuxVerifyVersion(path, chosen); err != nil {
 		return nil, err
 	}
 
@@ -110,6 +93,36 @@ func loadPlatformLibrary() (kmsLibrary, error) {
 		return nil, err
 	}
 	return library, nil
+}
+
+// linuxVerifyVersion refuses the library at path (found at chosen) unless it is recent enough: by the
+// version it states itself, or, for a release too old to, by the package manager's record - dpkg's, or
+// where dpkg has none, rpm's (linuxversion.go).
+func linuxVerifyVersion(path, chosen string) error {
+	stated, found, err := elfReadVersionNoteFile(path)
+	if err != nil {
+		return untrustedCause(err, "Could not read the version '%s' states", path)
+	}
+	if found {
+		return linuxRequireStatedVersion(path, stated)
+	}
+
+	packages, err := linuxReadPackageStatus()
+	if err != nil {
+		return err
+	}
+	architecture := linuxPackageArchitecture(runtime.GOARCH)
+	version, found := linuxInstalledPackageVersion(packages, linuxPackageName, architecture)
+	if !found {
+		paths := []string{path}
+		if chosen != path {
+			paths = append(paths, chosen)
+		}
+		if version, found, err = linuxRPMVersion(linuxRPMPath, paths, linuxRPMPackageNames); err != nil {
+			return err
+		}
+	}
+	return linuxRequirePackageVersion(path, architecture, version, found)
 }
 
 // linuxVerifyLoaded checks what the dynamic linker actually mapped - the library itself and its

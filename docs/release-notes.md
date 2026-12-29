@@ -11,9 +11,11 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
 ### Host requirements
 
 - **The native library 0.9.4 or later** on every host: Linux, macOS and Windows. The loader refuses
-  anything older (`native.ErrUntrusted`): its signed version on Windows and macOS, and the
-  installed package's version on Linux, as dpkg records it (`libhkdfguard1`) or, on an RPM
-  distribution, as rpm reports the package that owns the file (`hkdfguard-libs`). A library that passes
+  anything older (`native.ErrUntrusted`): its signed version on Windows and macOS, and on
+  Linux the version the library states itself, which it does from 0.9.5 on. For 0.9.4 it is the
+  installed package's version, as dpkg records it (`libhkdfguard1`) or, on an RPM distribution, as rpm
+  reports the package that owns the file (`hkdfguard-libs`). So a 0.9.4 library copied from the
+  container overlay image or the tarball is still refused; 0.9.5's loads. A library that passes
   the version check but lacks a function group fails the call that needs it with
   `hkdfguard.ErrUnsupported`.
 - **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file

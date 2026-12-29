@@ -9,7 +9,8 @@ import (
 
 // Reads the DT_NEEDED entries - the shared libraries an ELF object asks the dynamic linker to load
 // - its DT_RPATH and DT_RUNPATH search paths, and the PT_INTERP path - the dynamic linker an
-// executable names - from a 64-bit little-endian ELF file (amd64 and arm64 Linux). Only the ELF header, the program headers, the interpreter path,
+// executable names - and the native library's own version note, from a 64-bit little-endian ELF file
+// (amd64 and arm64 Linux). Only the ELF header, the program headers, the interpreter path, the notes,
 // the dynamic segment and its string table are read, each bounded. Anything malformed is
 // refused: the caller is deciding whether to trust what the file pulled into the process. (Go's
 // debug/elf is not hardened against adversarial input, so it isn't used here.)
@@ -32,9 +33,15 @@ const (
 	elfPTLoad    = 1
 	elfPTDynamic = 2
 	elfPTInterp  = 3
+	elfPTNote    = 4
 
 	// elfMaxInterpreterBytes bounds PT_INTERP, a path: PATH_MAX.
 	elfMaxInterpreterBytes = 4096
+
+	elfNoteHeaderSize = 12
+	// elfVersionNoteName and elfVersionNoteType identify the note holding the native library's version.
+	elfVersionNoteName = "HKDFGuard\x00"
+	elfVersionNoteType = 1
 
 	elfDTNull    = 0
 	elfDTNeeded  = 1
@@ -127,6 +134,73 @@ func elfReadInterpreter(path string, read func(offset int64, count int) ([]byte,
 		return string(raw[:end]), nil
 	}
 	return "", nil
+}
+
+// elfReadVersionNoteFile returns the version the native library at path states in its own note
+// (elfReadVersionNote).
+func elfReadVersionNoteFile(path string) (version string, found bool, err error) {
+	file, read, err := elfOpenReader(path)
+	if err != nil {
+		return "", false, err
+	}
+	defer file.Close()
+	return elfReadVersionNote(path, read)
+}
+
+// elfReadVersionNote finds the native library's version note among the PT_NOTE segments, through read
+// (see elfOpenReader): owner "HKDFGuard", type 1, the version as text (hkdfguard-native-linux,
+// src/version_note.rs). found is false for a file without one, as every release before 0.9.5 is.
+// Malformed notes, or two version notes, are refused. path names the file in errors.
+func elfReadVersionNote(path string, read func(offset int64, count int) ([]byte, bool)) (version string, found bool, err error) {
+	programHeaders, programHeaderSize, programHeaderCount, err := elfReadProgramHeaders(path, read)
+	if err != nil {
+		return "", false, err
+	}
+	le := binary.LittleEndian
+	for i := range programHeaderCount {
+		entry := programHeaders[i*programHeaderSize : (i+1)*programHeaderSize]
+		if le.Uint32(entry) != elfPTNote {
+			continue
+		}
+		offset, err := elfOffset(path, le.Uint64(entry[8:]))
+		if err != nil {
+			return "", false, err
+		}
+		size, err := elfSize(path, le.Uint64(entry[32:]), "note segment")
+		if err != nil {
+			return "", false, err
+		}
+		notes, err := elfRead(path, read, offset, size, "note segment")
+		if err != nil {
+			return "", false, err
+		}
+		// A note's name and contents are each padded to the segment's alignment, 4 or 8.
+		alignment := uint64(4)
+		if le.Uint64(entry[48:]) == 8 {
+			alignment = 8
+		}
+		for at := uint64(0); at < uint64(len(notes)); {
+			remaining := notes[at:]
+			if len(remaining) < elfNoteHeaderSize {
+				return "", false, elfMalformed(path, "a note is cut short")
+			}
+			// Sums of 32-bit sizes: they can't overflow 64 bits.
+			nameSize, contentSize := uint64(le.Uint32(remaining)), uint64(le.Uint32(remaining[4:]))
+			contentAt := (elfNoteHeaderSize + nameSize + alignment - 1) &^ (alignment - 1)
+			end := contentAt + contentSize
+			if end > uint64(len(remaining)) {
+				return "", false, elfMalformed(path, "a note runs past its segment")
+			}
+			if le.Uint32(remaining[8:]) == elfVersionNoteType && string(remaining[elfNoteHeaderSize:elfNoteHeaderSize+nameSize]) == elfVersionNoteName {
+				if found {
+					return "", false, elfMalformed(path, "it states its version twice")
+				}
+				version, found = string(remaining[contentAt:end]), true
+			}
+			at += (end + alignment - 1) &^ (alignment - 1)
+		}
+	}
+	return version, found, nil
 }
 
 // elfReadProgramHeaders validates the ELF header and returns the program header table, the size
