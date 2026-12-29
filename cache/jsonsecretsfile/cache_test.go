@@ -389,6 +389,7 @@ func TestAFileThatIsntTheSecretsObject_IsRefused_AndNotKept(t *testing.T) {
 		{`{"item":true}`, "no value for 'item'"},
 		{`{"item":"  "}`, "no value for 'item'"},
 		{`{"../item":"x"}`, "isn't a secret's name"},
+		{`{"a\nlevel=INFO \u001b[2J":"x"}`, `'a\nlevel=INFO \x1b[2J', which isn't a secret's name`},
 		{`{"item":"{0}","ITEM":"{0}"}`, "'ITEM' more than once"},
 		{`{"item":"{0}"} {}`, "isn't valid JSON"},
 		{`{"item":"{0}"} x`, "isn't valid JSON"},
@@ -756,4 +757,21 @@ func TestAFailedLoad_IsLoggedWithoutTheMembersName_WithSensitiveLoggingOff(t *te
 		}
 		return true
 	})
+}
+
+// The message quotes the name escaped, which is what a log leaves out then.
+func TestAFailedLoad_IsLoggedWithoutAnEscapedName_WithSensitiveLoggingOff(t *testing.T) {
+	original := diagnostics.Cache.SensitiveLoggingEnabled()
+	diagnostics.Cache.SetSensitiveLogging(false)
+	t.Cleanup(func() { diagnostics.Cache.SetSensitiveLogging(original) })
+	f := newFixture(t)
+	f.writeRaw(`{}`)
+	c := f.newCache()
+	err := c.invalidMember("tenant-42\n\"db\"", "names '%s' more than once", "tenant-42\n\"db\"")
+	if !strings.Contains(err.Error(), `'tenant-42\n"db"'`) {
+		t.Errorf("got %q", err)
+	}
+	if text := loggedError(err).Error(); strings.Contains(text, "tenant-42") || !strings.Contains(text, "more than once") {
+		t.Errorf("logged %q", text)
+	}
 }

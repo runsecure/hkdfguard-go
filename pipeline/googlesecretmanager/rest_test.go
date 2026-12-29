@@ -19,6 +19,7 @@ import (
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
+	"github.com/googleapis/gax-go/v2/apierror"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -29,10 +30,10 @@ import (
 
 // The REST client New makes: the SDK's own, but for the limit on each answer.
 
-// readOverREST is what reading a secret through New fails with.
-func readOverREST(t *testing.T, options []option.ClientOption) error {
+// readItem is what reading a secret through New fails with.
+func readItem(t *testing.T, options Options) error {
 	t.Helper()
-	w, err := New(t.Context(), testProjectID, pipelinetest.NewProtector(t), []string{"item"}, Options{ClientOptions: options, REST: true})
+	w, err := New(t.Context(), testProjectID, pipelinetest.NewProtector(t), []string{"item"}, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +45,7 @@ func readOverREST(t *testing.T, options []option.ClientOption) error {
 func TestOverREST_AnOversizedAnswer_IsRefused(t *testing.T) {
 	for code, check := range map[int]func(error) bool{
 		http.StatusOK:        func(err error) bool { return errors.Is(err, gsmcheck.ErrResponseTooLarge) },
-		http.StatusForbidden: func(err error) bool { return status.Code(errors.Unwrap(err)) == codes.PermissionDenied },
+		http.StatusForbidden: func(err error) bool { return status.Code(err) == codes.PermissionDenied },
 	} {
 		var sent atomic.Int64
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -62,7 +63,7 @@ func TestOverREST_AnOversizedAnswer_IsRefused(t *testing.T) {
 			"the application's HTTP client": {option.WithHTTPClient(own)},
 		} {
 			sent.Store(0)
-			err := readOverREST(t, append(options, option.WithEndpoint(server.URL)))
+			err := readItem(t, Options{ClientOptions: append(options, option.WithEndpoint(server.URL)), REST: true})
 			if err == nil || !check(err) || len(err.Error()) > 2*gsmcheck.MaxErrorBytes {
 				t.Errorf("%d, %s: got %.300v", code, name, err)
 			}
@@ -208,4 +209,29 @@ func tokenClaims(t *testing.T, authorization string) string {
 	delete(claims, "exp")
 	kept, _ := json.Marshal(claims)
 	return string(kept)
+}
+
+// The SDK's error quotes Google's message, and a body that isn't Google's whole.
+func TestTheServicesErrorText_IsEscaped_AndCut(t *testing.T) {
+	const forged = "denied\nlevel=ERROR forged \x1b[2J"
+	fake := newFakeSecretManager().serve(t)
+	fake.fail(status.Error(codes.PermissionDenied, forged+strings.Repeat("x", 10_000)))
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(forged + strings.Repeat("x", 10_000)))
+	}))
+	t.Cleanup(page.Close)
+	for name, options := range map[string]Options{
+		"gRPC":           {ClientOptions: fake.grpcOptions()},
+		"REST":           {ClientOptions: fake.restOptions(), REST: true},
+		"REST, not JSON": {ClientOptions: []option.ClientOption{option.WithEndpoint(page.URL), option.WithoutAuthentication()}, REST: true},
+	} {
+		err := readItem(t, options)
+		if err == nil || strings.ContainsAny(err.Error(), "\n\x1b") || !strings.Contains(err.Error(), "denied") || len(err.Error()) > 3000 {
+			t.Errorf("%s: got %.300q", name, err)
+		}
+		if refused := (*apierror.APIError)(nil); !errors.As(err, &refused) || status.Code(err) != codes.PermissionDenied {
+			t.Errorf("%s: got %T; want it to wrap the client's error", name, err)
+		}
+	}
 }

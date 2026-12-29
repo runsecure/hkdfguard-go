@@ -1,6 +1,7 @@
 package printable
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -28,6 +29,29 @@ func TestLimited_CutsLongText(t *testing.T) {
 	for _, in := range []string{strings.Repeat("é", 11), strings.Repeat("\n", 6), strings.Repeat("x", 1<<20)} {
 		if got := Limited(in, 10); !strings.HasSuffix(got, "...") || len([]rune(got)) != 13 {
 			t.Errorf("%.20q: got %q", in, got)
+		}
+	}
+}
+
+type serverError struct{ message string }
+
+func (e *serverError) Error() string { return e.message }
+
+func TestError_EscapesAndCutsTheMessage_AndStillWraps(t *testing.T) {
+	if Error(nil) != nil {
+		t.Error("nil isn't nil")
+	}
+	if clean := (&serverError{"denied"}); Error(clean) != error(clean) {
+		t.Error("an error that needs nothing was wrapped")
+	}
+	for _, message := range []string{"denied\nlevel=ERROR forged \x1b[2J", strings.Repeat("x", 1<<20)} {
+		cause := &serverError{message}
+		err := Error(cause)
+		if text := err.Error(); strings.ContainsAny(text, "\n\x1b") || len(text) > maxErrorText+3 {
+			t.Errorf("got %.100q, %d bytes", text, len(text))
+		}
+		if found := (*serverError)(nil); !errors.As(err, &found) || found != cause {
+			t.Errorf("%.20q: doesn't wrap its cause", message)
 		}
 	}
 }

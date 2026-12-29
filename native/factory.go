@@ -12,6 +12,7 @@ import (
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cryptoprovider/managed"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // Factory is the hkdfguard.CryptoProviderFactory for a host with the native HkdfGuard library
@@ -84,9 +85,9 @@ func (f *Factory) OpenKeyFile(ctx context.Context, serviceName, keyFilePath stri
 	case keyFilePath == "":
 		return nil, fmt.Errorf("native: the key file path is empty: %w", fs.ErrInvalid)
 	case strings.IndexByte(keyFilePath, 0) >= 0:
-		return nil, fmt.Errorf("native: the key file path '%s' contains a NUL byte: %w", keyFilePath, fs.ErrInvalid)
+		return nil, fmt.Errorf("native: the key file path '%s' contains a NUL byte: %w", printable.Text(keyFilePath), fs.ErrInvalid)
 	case !filepath.IsAbs(keyFilePath):
-		return nil, fmt.Errorf("native: the key file path '%s' is not absolute: %w", keyFilePath, fs.ErrInvalid)
+		return nil, fmt.Errorf("native: the key file path '%s' is not absolute: %w", printable.Text(keyFilePath), fs.ErrInvalid)
 	}
 
 	library, err := f.library(CapabilityAead, "encrypt and decrypt")

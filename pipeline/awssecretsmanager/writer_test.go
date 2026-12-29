@@ -366,3 +366,20 @@ func TestAClientThatDoesntVerifyTLS_IsRefused(t *testing.T) {
 		t.Errorf("a read: %v; want ErrInvalidArgument", err)
 	}
 }
+
+// refusingClient answers with an error of the service's own.
+type refusingClient struct{ message string }
+
+func (c refusingClient) GetSecretValue(context.Context, *secretsmanager.GetSecretValueInput, ...func(*secretsmanager.Options)) (*secretsmanager.GetSecretValueOutput, error) {
+	return nil, &smithy.GenericAPIError{Code: "AccessDeniedException", Message: c.message}
+}
+
+func TestTheServicesErrorText_IsEscaped_AndCut(t *testing.T) {
+	err := readItem(t, refusingClient{"denied\nlevel=ERROR forged \x1b[2J" + strings.Repeat("x", 100_000)})
+	if err == nil || strings.ContainsAny(err.Error(), "\n\x1b") || !strings.Contains(err.Error(), "denied") || len(err.Error()) > 3000 {
+		t.Errorf("got %.300q", err)
+	}
+	if refused := (*smithy.GenericAPIError)(nil); !errors.As(err, &refused) || refused.Code != "AccessDeniedException" {
+		t.Errorf("got %T; want it to wrap the SDK's error", err)
+	}
+}

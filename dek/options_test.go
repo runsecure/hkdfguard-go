@@ -286,3 +286,13 @@ func TestOptionsFromJSON_RefusesSectionsDifferingOnlyInCase(t *testing.T) {
 		t.Errorf("%+v, %v", options, err)
 	}
 }
+
+func TestOptionsFromJSON_NamesWhatItRefusesEscaped(t *testing.T) {
+	for document, section := range map[string]string{
+		`{"a\nb":1,"a\nb":2}`: "", `{}`: "a\nb", `[]`: "a\nb", `{"a\nb":1}`: "a\nb", `{"a\nb":{},"A\nb":{}}`: "a\nb",
+	} {
+		if _, err := OptionsFromJSON([]byte(document), section); err == nil || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), `a\nb`) {
+			t.Errorf("%s: got %q", document, err)
+		}
+	}
+}

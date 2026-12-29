@@ -327,3 +327,14 @@ func TestFlattenJSON_RefusesInvalidDocuments(t *testing.T) {
 		}
 	}
 }
+
+func TestDuplicateKeys_AreNamedEscaped(t *testing.T) {
+	_, mapped := encryptedconfig.NewMapLookup(map[string]string{"a\nlevel=INFO": "1", "A\nlevel=INFO": "2"})
+	_, folded := encryptedconfig.FlattenJSON([]byte(`{"a\nlevel=INFO":"1","A\nlevel=INFO":"2"}`))
+	_, twice := encryptedconfig.FlattenJSON([]byte(`{"a\nlevel=INFO":"1","a\nlevel=INFO":"2"}`))
+	for name, err := range map[string]error{"NewMapLookup": mapped, "only in case": folded, "twice": twice} {
+		if !errors.Is(err, encryptedconfig.ErrDuplicateKey) || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), `\nlevel=INFO`) {
+			t.Errorf("%s: got %q", name, err)
+		}
+	}
+}

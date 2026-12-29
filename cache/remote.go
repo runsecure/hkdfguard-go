@@ -14,6 +14,7 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
 	"github.com/runsecure/hkdfguard-go/internal/cachevalue"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // KeySeparator separates a secret's name from a key it holds: "app-config#api-key".
@@ -205,7 +206,7 @@ func NewRemote(ring hkdfguard.KeyRing, secrets SecretStore, options RemoteOption
 	}
 	if options.DefaultKey != "" && !IsValidKey(options.DefaultKey) {
 		return nil, fmt.Errorf("%w: the default key '%s' isn't one: 1-%d printable ASCII characters other than space, '!' and '#'",
-			ErrInvalidKey, options.DefaultKey, MaxKeyLength)
+			ErrInvalidKey, printable.Text(options.DefaultKey), MaxKeyLength)
 	}
 	if options.MissLifetime > MaxMissLifetime {
 		return nil, fmt.Errorf("%w: %v is over %v", ErrInvalidMissLifetime, options.MissLifetime, MaxMissLifetime)

@@ -28,7 +28,7 @@ It never calls `ListSecrets` or `BatchGetSecretValue`, so the application needs 
 | `SecretString` | Cached as its UTF-8 bytes; a JSON object's members also as `name#key` (see [Secrets holding several keys](#secrets-holding-several-keys)) |
 | `SecretBinary` | Cached as its bytes, never split |
 | A secret that doesn't exist, or is empty | Reported missing (`Decrypt` returns 0, `MaxDecryptedLength` returns `ok == false`) and looked up again next time |
-| Any other failure | Returned as the AWS SDK's error, and nothing is cached |
+| Any other failure | Returned as the AWS SDK's error, its message escaped and cut to 2,048 characters if need be, and nothing is cached |
 | A new secret version | Not picked up: a cached value is kept for the life of the cache. Create a new cache to read it |
 
 ## 1. Grant the application read access

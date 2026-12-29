@@ -27,14 +27,17 @@ func invalidArgument(format string, args ...any) error {
 
 // invalidResponse returns an error wrapping ErrInvalidResponse with a formatted reason.
 func invalidResponse(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalidResponse, fmt.Sprintf(format, args...))
+	return fmt.Errorf("%w: %s", ErrInvalidResponse, printable.Text(fmt.Sprintf(format, args...)))
 }
 
 // failed is a failed AccessSecretVersion call, the client's error wrapped so that errors.As still
 // reaches its *apierror.APIError and status.Code its gRPC status (over REST too, mapped from the
 // HTTP status). When ctx itself has ended it also matches ctx's error (context.Canceled or
 // context.DeadlineExceeded), which gRPC reports only as a CANCELLED or DEADLINE_EXCEEDED status.
+//
+// The message quotes the server's, made printable and cut short (see printable.Error).
 func failed(ctx context.Context, name string, err error) error {
+	err = printable.Error(err)
 	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 		return fmt.Errorf("googlesecretmanager: AccessSecretVersion of secret '%s' failed: %w (%w)", name, err, ctxErr)
 	}

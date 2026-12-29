@@ -8,6 +8,7 @@ import (
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // ErrSinkRefused reports a value a SecretSink won't take: one already set for the same secret or
@@ -46,7 +47,7 @@ func (s *SecretSink) SetKeyBytes(key string, plaintext []byte) error {
 		hkdfguard.Wipe(plaintext)
 		named := diagnostics.RedactedName
 		if diagnostics.Cache.SensitiveLoggingEnabled() {
-			named = "'" + key + "'"
+			named = "'" + printable.Text(key) + "'"
 		}
 		return fmt.Errorf("%w: %s isn't a key: 1-%d printable ASCII characters other than space, '!' and '#'", ErrInvalidKey, named, MaxKeyLength)
 	}

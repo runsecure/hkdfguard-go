@@ -373,6 +373,12 @@ ring, err := dek.Build(ctx, dek.Config{
   read an error response of any size into memory. `New` in both Vault modules now installs the same
   limit, through the client's `CheckRetry`, which still decides as it did. It applies to every request
   that client makes. An error longer than that is reported by its status alone.
+- **Names and server messages in errors can't forge log lines.** Some errors quoted text from outside the
+  process as it came, line breaks and terminal escape sequences included. It is now escaped (`\n`, `\x1b`):
+  the messages of Google Secret Manager and AWS Secrets Manager, also cut to 2,048 characters, and the
+  names, keys and settings that `jsonsecretsfile`, `encryptedconfig`, `dek`, `cache`, `native` and the
+  algorithm and key storage parsers refuse. An AWS error whose message needed it is now wrapped, so reach
+  the SDK's error with `errors.As`, which always worked, not a type assertion.
 - **Google Secret Manager responses are limited over REST too.** With `Options.REST`, the client read a
   response of any size into memory. One over 1 MiB now fails with an error, as it does over gRPC, and
   at most 64 KiB of an error response is read. An `option.WithHTTPClient` client is copied, not changed.

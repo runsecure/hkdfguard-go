@@ -54,3 +54,28 @@ func Limited(s string, limit int) string {
 	}
 	return string(text[:min(len(text), limit)]) + "..."
 }
+
+// maxErrorText is the most characters of a server's own error put in a message.
+const maxErrorText = 2048
+
+// Error is err, which may quote what a server answered, with its message printable and cut to a sensible
+// length. It wraps err, so errors.Is and errors.As see all of it; an err whose message needs neither is
+// returned as it is, and so is nil.
+func Error(err error) error {
+	if err == nil {
+		return nil
+	}
+	message := err.Error()
+	if text := Limited(message, maxErrorText); text != message {
+		return &printableError{text: text, err: err}
+	}
+	return err
+}
+
+type printableError struct {
+	text string
+	err  error
+}
+
+func (e *printableError) Error() string { return e.text }
+func (e *printableError) Unwrap() error { return e.err }

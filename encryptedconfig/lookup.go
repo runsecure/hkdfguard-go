@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 	"github.com/runsecure/hkdfguard-go/internal/secretjson"
 )
 
@@ -38,7 +39,7 @@ func NewMapLookup(values map[string]string) (Lookup, error) {
 	for key, value := range values {
 		upper := asciiUpper(key)
 		if _, exists := byKey[upper]; exists {
-			return nil, fmt.Errorf("%w: '%s' differs from another key only in case", ErrDuplicateKey, key)
+			return nil, fmt.Errorf("%w: '%s' differs from another key only in case", ErrDuplicateKey, printable.Text(key))
 		}
 		byKey[upper] = value
 	}
@@ -80,7 +81,7 @@ func FlattenJSON(document []byte) (map[string]string, error) {
 	// encoding/json keeps the last of two members of one name: refused, as .NET's configuration
 	// refuses it. Configuration keys aren't secret, so it is named.
 	if name, dup := secretjson.DuplicateMember(document); dup {
-		return nil, fmt.Errorf("%w: '%s' appears more than once in one object", ErrDuplicateKey, name)
+		return nil, fmt.Errorf("%w: '%s' appears more than once in one object", ErrDuplicateKey, printable.Text(name))
 	}
 
 	values := map[string]string{}
@@ -109,7 +110,7 @@ func FlattenJSON(document []byte) (map[string]string, error) {
 		}
 
 		if other, exists := seen[asciiUpper(prefix)]; exists {
-			return fmt.Errorf("%w: '%s' and '%s' differ only in case", ErrDuplicateKey, prefix, other)
+			return fmt.Errorf("%w: '%s' and '%s' differ only in case", ErrDuplicateKey, printable.Text(prefix), printable.Text(other))
 		}
 		seen[asciiUpper(prefix)] = prefix
 		switch v := node.(type) {

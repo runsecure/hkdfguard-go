@@ -18,6 +18,7 @@ import (
 	"github.com/runsecure/hkdfguard-go/cache/filepersecret"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
 	"github.com/runsecure/hkdfguard-go/internal/cachevalue"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
@@ -318,7 +319,7 @@ func (c *Cache) parse(ctx context.Context, contents []byte) ([]member, error) {
 }
 
 func (c *Cache) invalid(format string, args ...any) error {
-	return fmt.Errorf("%w: the secrets file '%s' %s", ErrInvalidData, c.filePath, fmt.Sprintf(format, args...))
+	return fmt.Errorf("%w: the secrets file '%s' %s", ErrInvalidData, printable.Text(c.filePath), printable.Text(fmt.Sprintf(format, args...)))
 }
 
 // invalidMember is c.invalid for a failure about the member named name, which its message quotes:
@@ -341,7 +342,7 @@ func (e *memberError) Unwrap() error { return e.err }
 func loggedError(err error, names ...string) error {
 	var member *memberError
 	if errors.As(err, &member) {
-		names = append(names, member.name)
+		names = append(names, member.name, printable.Text(member.name)) // as the message quotes it
 	}
 	return diagnostics.Cache.LoggedError(err, names...)
 }

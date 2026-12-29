@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 const (
@@ -220,7 +221,7 @@ func (c *Config) validate() ([]resolvedKeyFile, error) {
 			samePath = strings.ToLower(path)
 		}
 		if other, ok := versionByPath[samePath]; ok {
-			return nil, invalid("key file '%s' is registered at versions %d and %d; each key file holds one DEK and belongs at one version", path, other, keyFile.Version)
+			return nil, invalid("key file '%s' is registered at versions %d and %d; each key file holds one DEK and belongs at one version", printable.Text(path), other, keyFile.Version)
 		}
 		versionByPath[samePath] = keyFile.Version
 		algorithm := c.algorithmOf(keyFile.Algorithm)

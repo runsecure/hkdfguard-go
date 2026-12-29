@@ -12,6 +12,7 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/answercheck"
 	"github.com/runsecure/hkdfguard-go/internal/awscheck"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -153,7 +154,7 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 		if notFound := (*types.ResourceNotFoundException)(nil); errors.As(err, &notFound) {
 			return nil // missing: nothing handed over
 		}
-		return err
+		return printable.Error(err) // it quotes the server's message
 	}
 	if !capture.ran {
 		secret.Reset()
