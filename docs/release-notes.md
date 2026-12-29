@@ -244,6 +244,8 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Fixes
 
+- **Formatting or logging a `native.Provider` no longer prints its fields**, a native ephemeral key's
+  wrapped payload among them. Every `fmt` verb and `log/slog` now shows `native.Provider(redacted)`.
 - **Azure: `DisableChallengeResourceVerification` and a vault URL with more than a host are refused.**
   The option sent the bearer token to whatever a server's challenge named. The Azure Key Vault cache
   and pipeline writer now fail with `ErrInvalidArgument` when it is set, and unless the vault URL is
