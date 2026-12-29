@@ -68,6 +68,24 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
   `InsecureSkipVerify`.
 - **A key version must fit 32 bits**, in `managed.NewPipelineDataProtector` and when a value is formatted,
   as it always had to when one was read.
+- **A private key others can read is refused.** `securefile.KeyFileTrustOptions.RequirePrivateSecrets`
+  and `KeyFileTrust.RequirePrivateSecrets()`, off by default in 0.9.4, are gone, so code that sets the
+  option no longer compiles: delete it. The check is now always made, unless you turn it off. It covers
+  every file read through `securefile.ParseTrustedFile`, as a certificate's PEM private key or PKCS#12
+  file and a Vault client key are, and fails with `securefile.ErrUntrusted` when anyone may read the
+  file but the administrators, the trusted principals and the process's own account: by the mode's
+  other or group bits, an ACL entry, or a Windows DACL entry. For a key the service reads through a
+  group, as in `root:app 0640`, name the group in the new `SecretReaderUnixGroupIDs` or
+  `SecretReaderWindowsPrincipals`. `AllowSharedSecrets` turns the check off, except for a private key no
+  password protects and a Vault client key (`KeyFileTrust.WithoutSharedSecrets`).
+- **Trusted files are refused on more filesystems**: BeeGFS, OCFS2, GFS2, OrangeFS, PanFS, StorNext,
+  ACFS, Ibrix and Parallels shared folders on Linux, whose owners and modes another machine can set.
+  They fail with `securefile.ErrUntrusted`, as NFS and SMB already did. Move the file to a local disk.
+- **A Google Cloud project ID is checked in full.** The Google Secret Manager cache and pipeline writer
+  took any ASCII letters, digits, hyphens, dots and colons. They now take a project number, or an ID that
+  starts with a lowercase letter, holds only lowercase letters, digits and hyphens, and doesn't end in a
+  hyphen; it may follow a domain and a colon, as in `example.com:my-project`. Anything else fails with
+  `ErrInvalidArgument`.
 - **The file caches log "completed" (event 1) only once the operation has succeeded**, as the other
   caches do.
 
@@ -202,12 +220,6 @@ ring, err := dek.Build(ctx, dek.Config{
   nothing. `native.SessionMemoryBytes` gives the size. The Go port of the Python and Ruby ports'
   `SessionMemory.reserve`. Without it, a process holding more than about six keys fails with
   status -118 - possibly weeks in, when a rotation adds a key.
-- **A check of who may read a private key.** `securefile` now refuses a secret file - one read through `securefile.ParseTrustedFile`, as a certificate's PEM
-  private key or PKCS#12 file and a Vault client key are - that anyone but the administrators, the
-  trusted principals, the process's own account and the new `SecretReaderUnixGroupIDs` and
-  `SecretReaderWindowsPrincipals` may read: by the mode's other or group bits, an ACL entry, or a
-  Windows DACL entry. `KeyFileTrustOptions.AllowSharedSecrets` turns it off, except for a private key
-  no password protects and a Vault client key (`KeyFileTrust.WithoutSharedSecrets`).
 - **`Options.RequireHTTPS`** in the Vault modules refuses plain http on loopback too. Without it, each
   connection is now checked to be to loopback before anything is sent on it.
 - **ChaCha20-Poly1305** (`hkdfguard.ChaCha20Poly1305`) alongside AES-256-GCM

@@ -131,9 +131,10 @@ func newRESTClient(ctx context.Context, options []option.ClientOption) (*secretm
 // (pipeline.Writer.Close) to close the client. The protector is the caller's: the writer never
 // closes it. New makes no call to Secret Manager.
 //
-// It fails with ErrInvalidArgument when projectID is empty or holds anything but ASCII letters,
-// digits, hyphens, dots and colons - it is spliced into every resource name, so nothing that could
-// change the path is allowed; matching pipeline.ErrInvalidArgument too, when pipeline.New refuses
+// It fails with ErrInvalidArgument when projectID isn't a project number, a project ID
+// (lowercase ASCII letters, digits and hyphens, starting with a letter and not ending with a
+// hyphen) or a legacy domain-scoped ID such as "example.com:my-project" - it is spliced into every
+// resource name, so nothing that could change the path is allowed; matching pipeline.ErrInvalidArgument too, when pipeline.New refuses
 // the protector or secretNames: no protector, no names, an ID Secret Manager can't hold (see
 // IsValidSecretName) with a key after '#' if any, one whose file name cache/filepersecret can't
 // read, or two with the same file name in any case; and with the SDK's error when it can't make the

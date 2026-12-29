@@ -143,10 +143,10 @@ func newRESTClient(ctx context.Context, options []option.ClientOption) (*secretm
 // to close the client. The ring is the caller's: the cache never closes keys. New makes no call
 // to Secret Manager.
 //
-// It fails with ErrInvalidArgument when ring is nil, or projectID is empty or holds anything but
-// ASCII letters, digits, hyphens, dots and colons (a project ID, a project number, or a legacy
-// domain-scoped ID such as "example.com:my-project") - it is spliced into every resource name, so
-// nothing that could change the path is allowed; and with the SDK's error when it can't make the
+// It fails with ErrInvalidArgument when ring is nil, or projectID isn't a project number, a
+// project ID (lowercase ASCII letters, digits and hyphens, starting with a letter and not ending
+// with a hyphen) or a legacy domain-scoped ID such as "example.com:my-project" - it is spliced into
+// every resource name, so nothing that could change the path is allowed; and with the SDK's error when it can't make the
 // client (no Application Default Credentials, say).
 func New(ctx context.Context, projectID string, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
 	if ring == nil {

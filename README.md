@@ -567,9 +567,9 @@ what `ldd` uses) where it would find every library `libhkdfguard.so.1` pulls in;
 same ownership checks, so a dependency found somewhere writable is refused before any of its code
 runs. So must every folder on the executable's own `DT_RPATH`, if it has one and no `DT_RUNPATH`. The
 Linux library is not content-pinned; verify a release before installing it, naming the workflow and
-tag that must have built it: `gh attestation verify <file> --repo runsecure/hkdfguard-native-linux
+branch that must have built it: `gh attestation verify <file> --repo runsecure/hkdfguard-native-linux
 --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml --source-ref
-refs/tags/<tag>`. Its 0.9.4 floor is checked
+refs/heads/main` (0.9.4 was released from its tag: use `--source-ref refs/tags/v0.9.4` for it). Its 0.9.4 floor is checked
 against the version the library states in an ELF note, which it has from 0.9.5 on, however it was
 installed: by a package, from the container overlay image or from the tarball. 0.9.4 has no note, so its
 installed package's version is used: `libhkdfguard1` in dpkg's database (`/var/lib/dpkg/status`), or on

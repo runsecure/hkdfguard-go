@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sync"
+
+	"github.com/runsecure/hkdfguard-go/internal/ctxend"
 )
 
 // errFetchPanicked is what the lookups waiting on a fetch that panicked are told: not that the name
@@ -69,7 +71,7 @@ func (s *sharedFetches) run(ctx context.Context, key string, f *fetch, run func(
 	defer func() {
 		if returned {
 			f.populated, f.err = populated, err
-			f.cancelled = err != nil && ctx.Err() != nil
+			f.cancelled = err != nil && ctxend.Err(ctx) != nil
 		} else {
 			f.err = errFetchPanicked
 		}
