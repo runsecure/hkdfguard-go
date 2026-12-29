@@ -3,6 +3,7 @@ package googlesecretmanager
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,5 +31,12 @@ func TestFailed_TheServersOwnDeadline_IsntTheContexts(t *testing.T) {
 
 	if errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("got %v; want no match with context.DeadlineExceeded", err)
+	}
+}
+
+func TestAnUnprintableProjectID_IsEscapedInTheError(t *testing.T) {
+	_, err := New(t.Context(), "p\nlevel=ERROR", newRing(t), Options{})
+	if !errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), `p\nlevel=ERROR`) {
+		t.Fatalf("got %q; want ErrInvalidArgument naming the project escaped", err)
 	}
 }

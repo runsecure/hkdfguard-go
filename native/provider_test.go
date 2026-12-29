@@ -476,10 +476,13 @@ func TestFactory_OpenKeyFile_RefusesBadArguments_WithoutLoadingTheLibrary(t *tes
 		{"test.service", "", hkdfguard.AES256GCM, fs.ErrInvalid},
 		{"test.service", "relative/k", hkdfguard.AES256GCM, fs.ErrInvalid},
 		{"test.service", "/k\x00x", hkdfguard.AES256GCM, fs.ErrInvalid},
+		{"test.service", "relative\nk", hkdfguard.AES256GCM, fs.ErrInvalid},
 	}
 	for _, c := range checks {
 		if _, err := f.OpenKeyFile(ctx, c.service, c.path, c.algorithm); !errors.Is(err, c.want) {
 			t.Errorf("OpenKeyFile(%q, %q, %d) = %v, want %v", c.service, c.path, c.algorithm, err, c.want)
+		} else if strings.ContainsAny(err.Error(), "\x00\n") {
+			t.Errorf("OpenKeyFile(%q, %q): %q isn't escaped", c.service, c.path, err)
 		}
 	}
 	if loads != 0 {

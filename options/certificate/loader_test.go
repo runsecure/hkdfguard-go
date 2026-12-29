@@ -791,3 +791,20 @@ func mustReadFile(t *testing.T, path string) []byte {
 	}
 	return data
 }
+
+// What the options name can hold a line break, which must not reach a log as it is.
+func TestUnprintableOptions_AreEscapedInErrors(t *testing.T) {
+	const forged = "api\nlevel=ERROR"
+	_, noPassword := loaderFor(newFakePasswords(), platformLinux, nil).Load(pfxOptions(absolutePath, forged, false, true), "")
+	_, noCertificate := loaderFor(nil, platformWindows, nil).Load(storeOptions("CN="+forged, false), "")
+	invalid := newValidatorFor(platformWindows).Validate("", windowsStore(forged))
+	for name, test := range map[string]struct{ err, want error }{
+		"password":    {noPassword, ErrPasswordNotFound},
+		"certificate": {noCertificate, ErrNotFound},
+		"validation":  {invalid, ErrInvalidOptions},
+	} {
+		if !errors.Is(test.err, test.want) || !strings.Contains(test.err.Error(), `api\nlevel=ERROR`) || strings.Contains(test.err.Error(), forged) {
+			t.Errorf("%s: got %q; want %v, escaped", name, test.err, test.want)
+		}
+	}
+}

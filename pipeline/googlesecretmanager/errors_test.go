@@ -3,9 +3,11 @@ package googlesecretmanager
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/runsecure/hkdfguard-go/pipeline/internal/pipelinetest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -30,5 +32,12 @@ func TestFailed_TheServersOwnDeadline_IsntTheContexts(t *testing.T) {
 
 	if errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("got %v; want no match with context.DeadlineExceeded", err)
+	}
+}
+
+func TestAnUnprintableProjectID_IsEscapedInTheError(t *testing.T) {
+	_, err := New(t.Context(), "p\nlevel=ERROR", pipelinetest.NewProtector(t), []string{"item"}, Options{})
+	if !errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), `p\nlevel=ERROR`) {
+		t.Fatalf("got %q; want ErrInvalidArgument naming the project escaped", err)
 	}
 }

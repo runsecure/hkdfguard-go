@@ -241,3 +241,12 @@ func TestBuild_AFactoryErrorOpeningAKeyFile_FailsTheBuild_WithThatError(t *testi
 		t.Errorf("error = %v", err)
 	}
 }
+
+func TestBuild_AnUnprintableKeyFilePath_IsEscapedInTheError(t *testing.T) {
+	config := baseConfig(&recordingFactory{t: t})
+	config.KeyFiles = []KeyFile{{Version: 1, Path: "/k\nlevel=ERROR"}, {Version: 2, Path: "/k\nlevel=ERROR"}}
+	_, err := Build(bg, config)
+	if !errors.Is(err, ErrInvalidConfig) || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), `k\nlevel=ERROR`) {
+		t.Fatalf("got %q; want ErrInvalidConfig naming the path escaped", err)
+	}
+}

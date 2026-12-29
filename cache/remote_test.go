@@ -188,8 +188,8 @@ func TestRemoteCache_DefaultKey_IsReadForANameWithoutOne(t *testing.T) {
 	if got, _ := get(t, c, "myapp/db#password"); got != "p" {
 		t.Errorf("myapp/db#password: got %q", got)
 	}
-	if _, err := NewRemote(newRingOnly(t), secrets, RemoteOptions{DefaultKey: "a b"}); !errors.Is(err, ErrInvalidKey) {
-		t.Errorf("an invalid default key: %v", err)
+	if _, err := NewRemote(newRingOnly(t), secrets, RemoteOptions{DefaultKey: "a\nb"}); !errors.Is(err, ErrInvalidKey) || strings.Contains(err.Error(), "\n") {
+		t.Errorf("an invalid default key: %q", err)
 	}
 }
 
@@ -555,7 +555,7 @@ func TestSecretSink_AnInvalidKeysError_NamesItOnlyWithSensitiveLogging(t *testin
 		diagnostics.Cache.SetSensitiveLogging(sensitive)
 		var keyErr error
 		c, _ := NewRemote(newRingOnly(t), storeFunc(func(_ context.Context, _ string, sink *SecretSink) error {
-			keyErr = sink.SetKeyBytes("p@ss word", []byte("x"))
+			keyErr = sink.SetKeyBytes("p@ss\nword", []byte("x"))
 			return nil
 		}), RemoteOptions{})
 		get(t, c, "s")
@@ -563,8 +563,11 @@ func TestSecretSink_AnInvalidKeysError_NamesItOnlyWithSensitiveLogging(t *testin
 		if !errors.Is(keyErr, ErrInvalidKey) {
 			t.Fatalf("got %v", keyErr)
 		}
-		if named := strings.Contains(keyErr.Error(), "p@ss word"); named != sensitive {
+		if named := strings.Contains(keyErr.Error(), `p@ss\nword`); named != sensitive {
 			t.Fatalf("sensitive logging %v: %q names the key: %v", sensitive, keyErr, named)
+		}
+		if strings.Contains(keyErr.Error(), "\n") {
+			t.Fatalf("not escaped: %q", keyErr)
 		}
 	}
 }

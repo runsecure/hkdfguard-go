@@ -196,3 +196,17 @@ func TestByDefault_WritingTwice_ReplacesEachFile(t *testing.T) {
 		t.Errorf("a__b holds %q", got)
 	}
 }
+
+// A name can hold a line break or a terminal's control characters, which must not reach a log as they are.
+func TestAnUnprintableName_IsEscapedInErrors(t *testing.T) {
+	const name = "a\nlevel=ERROR \x1b[2J"
+	_, refused := namesWriter(pipelinetest.NewProtector(t), name)
+	if !errors.Is(refused, pipeline.ErrInvalidArgument) {
+		t.Fatalf("got %v; want ErrInvalidArgument", refused)
+	}
+	for _, err := range []error{refused, &pipeline.MissingSecretsError{SecretNames: []string{"db", name}}} {
+		if strings.ContainsAny(err.Error(), "\n\x1b") || !strings.Contains(err.Error(), `a\nlevel=ERROR`) {
+			t.Errorf("not escaped: %q", err.Error())
+		}
+	}
+}

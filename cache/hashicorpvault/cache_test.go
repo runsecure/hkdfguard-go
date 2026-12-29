@@ -904,3 +904,10 @@ func TestVaultsErrorText_IsEscaped_AndCut(t *testing.T) {
 		t.Errorf("got %.300q", err)
 	}
 }
+
+func TestAnUnprintableMountPath_IsEscapedInTheError(t *testing.T) {
+	_, err := New(newClient(t, newFakeVault(t).server.URL), newTestRing(t), Options{MountPath: "a\nlevel=ERROR"})
+	if !errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), `a\nlevel=ERROR`) {
+		t.Fatalf("got %q; want ErrInvalidArgument naming the path escaped", err)
+	}
+}
