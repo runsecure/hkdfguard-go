@@ -695,7 +695,8 @@ On Linux, with `hkdfguard-pipeline` and a test build of `hkdfguard`
 - no agent, socket or folder is left behind.
 
 These run where `HKDFGUARD_TEST_PIPELINE_TOOL` and `HKDFGUARD_TEST_PIPELINE_HOST_TOOL` name the two
-tools, and are reported as skipped elsewhere. CI does not build them yet (§18, step 2).
+tools, and are reported as skipped elsewhere. `scripts/check-pipeline-agent.sh` builds
+both and runs the tests; CI runs it against a pinned commit of `hkdfguard-native-linux`.
 
 ### 15.3 For the tool, with the native tools
 
@@ -753,6 +754,7 @@ skip silently where there is no enclave.
 1. **The library** (§5): `hkdfguard.PipelineValueEncryptor`, `cryptoprovider/pipelineagent`, and the
    tests of §15.1 and §15.2. **Done.**
 2. **The native tools in this repository's CI**, so that §15.2 runs there and isn't skipped.
+   **Done**, against a pinned commit; to move to the release's commit once one has the tool.
 3. **Files and validation** (§7, §10.1 `validate`): the run and target files with every check.
 4. **Sources** (§6): the four stores through the existing writers, `stdin-json`, and identity
    tokens.

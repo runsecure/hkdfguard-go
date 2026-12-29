@@ -23,4 +23,5 @@
 // The pipeline agent's tests, on Linux only, need no provisioned service: they run hkdfguard-pipeline and
 // a test build of hkdfguard, named by HKDFGUARD_TEST_PIPELINE_TOOL and HKDFGUARD_TEST_PIPELINE_HOST_TOOL
 // (see pipelineagent_linux_test.go), and are reported as skipped where those aren't set.
+// scripts/check-pipeline-agent.sh builds both and runs them, as CI does.
 package integration

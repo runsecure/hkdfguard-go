@@ -1188,6 +1188,18 @@ keychain dialog in a logged-in session - click "Always Allow" - and with status 
 no UI. The tests fail with a message saying so after 60 seconds rather than hang; this is a
 property of the native library, shared with the .NET port.
 
+### Pipeline agent tests
+
+`cryptoprovider/pipelineagent` is tested end to end against the real `hkdfguard-pipeline`, on Linux.
+The tests need no installed library or provisioned service, only a checkout of
+`hkdfguard-native-linux` and Rust to build it with:
+
+```sh
+scripts/check-pipeline-agent.sh ../hkdfguard-native-linux
+```
+
+### Secret-store tests
+
 The secret-store caches have integration tests of their own against real stores
 (`HKDFGUARD_TEST_AWS_*`, `HKDFGUARD_TEST_AZURE_*`, `HKDFGUARD_TEST_GOOGLE_*`,
 `HKDFGUARD_TEST_VAULT_*`), skipped unless their variables are set.
@@ -1203,6 +1215,10 @@ names no test secrets and holds no AWS, Azure, Google or Vault credentials. So a
 `options/certificate`'s real-store and real-keychain round trips, which would change the runner's
 certificate store or keychain: each runs only when its `HKDFGUARD_TEST_*` variable asks. No
 secrets, no write permissions.
+
+A second job runs `scripts/check-pipeline-agent.sh` against a commit of `hkdfguard-native-linux`
+pinned in `build.yml`. Nothing moves that commit automatically: when `hkdfguard-pipeline` changes,
+update it there, so that CI tests the agent against the new tool.
 
 A Go module is released by its tag alone: the Go module proxy serves the tagged source, so there
 is nothing to pack, sign or push to a feed. The eighteen published modules - the root,

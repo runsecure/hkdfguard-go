@@ -28,7 +28,7 @@
 #                          keychain.
 #   HKDFGUARD_TEST_PIPELINE_TOOL, HKDFGUARD_TEST_PIPELINE_HOST_TOOL  on Linux, hkdfguard-pipeline and
 #                          a test build of hkdfguard: integration's pipeline agent tests then run too;
-#                          see integration/pipelineagent_linux_test.go.
+#                          scripts/check-pipeline-agent.sh builds both and runs them.
 #
 # The native round trips (native, integration) are reported as skipped unless this host has a
 # provisioned test service; see native/scripts. The pipeline agent tests are reported as skipped
