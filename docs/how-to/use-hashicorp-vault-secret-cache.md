@@ -141,7 +141,10 @@ when a value may be long.
   follows them too; `api.DefaultConfig`'s returns `http.ErrUseLastResponse`, so keep it if you
   replace the `HttpClient`. Vault's standbys forward requests to the active node themselves, so
   with redirects disabled a redirect is answered as an error. Set `Options.AllowRedirects` only if
-  every address a redirect could lead to may see the token.
+  every address a redirect could lead to may see the token. From a plain-http loopback address (a
+  local listener), a redirect may then lead to an https address on any host, but to a plain-http one
+  only on loopback. A client that follows redirects is also refused while `SSL_CERT_FILE` or
+  `SSL_CERT_DIR` is set, whatever its address, as an https client is (see [TLS files](#tls-files)).
 - **A client that lets DNS choose the host.** With `VAULT_SRV_LOOKUP` set (`Config.SRVLookup`) and
   no port in the address, HashiCorp's client sends each request to whatever host a DNS SRV record
   names, and verifies the server's certificate against that name. Give the address its port, or
@@ -159,7 +162,9 @@ when a value may be long.
 - **A mount path that could be Vault's own API.** One whose first segment is `sys`, `auth` or `identity`
   always is; one with such a segment later on (`admin/sys`) is if what comes before is a namespace.
   For an engine that really is mounted at such a path, set `Options.AllowReservedMountSegments`. With a
-  version 1 engine a secret's path is held to the same rule, and one that breaks it reads as missing.
+  version 1 engine a secret's path is held to the same rule, and a lookup of one that breaks it
+  fails with an error matching `ErrInvalidArgument`, without a call to Vault. It isn't reported as
+  missing, since a `cache.Collection` would then answer with a later source's value.
 - A mount path that isn't a Vault path, a default key that isn't a key, or a KV version that
   isn't `V1` or `V2`.
 

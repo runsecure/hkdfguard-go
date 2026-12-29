@@ -33,7 +33,8 @@ type Allowed struct {
 // Check returns why a module's New refuses the *api.Client client - whose address is address, and
 // whose configuration's HttpClient httpClient returns - and the KV engine's mountPath: the first of
 // Address, HTTPSOnly (when allowed asks), Proxy, SRVLookup, TLSVerification, TLSFiles,
-// vaulttls.CheckEnvironmentRoots (for https), Redirects (unless allowed) and MountPath to refuse; "" when none does.
+// vaulttls.CheckEnvironmentRoots (for https, which a client that follows redirects may be sent to from
+// any address), Redirects (unless allowed) and MountPath to refuse; "" when none does.
 func Check(address string, client any, httpClient func() *http.Client, allowed Allowed, mountPath string) string {
 	reason := Address(address)
 	if reason == "" && allowed.HTTPSOnly {
@@ -51,7 +52,7 @@ func Check(address string, client any, httpClient func() *http.Client, allowed A
 	if reason == "" {
 		reason = TLSFiles(httpClient())
 	}
-	if reason == "" && !strings.HasPrefix(address, "http://") {
+	if reason == "" && (!strings.HasPrefix(address, "http://") || allowed.Redirects && Redirects(client, httpClient) != "") {
 		reason = vaulttls.CheckEnvironmentRoots(httpClient(), "hashicorpvault.ConfigureTLS", os.Getenv)
 	}
 	if reason == "" && !allowed.Redirects {
@@ -108,11 +109,15 @@ func isUnixSocket(client any) bool {
 // GuardLoopback is ctx for one request to address, a Vault client's. When address is plain http - which
 // Address allows only on loopback, resolving localhost before the client resolves it again for each
 // connection - the request is ended, with nothing sent, if its connection isn't to loopback or a Unix
-// socket after all: why then returns the reason, and nil otherwise (see loopback.Guard). Call end once
-// the response has been read.
-func GuardLoopback(ctx context.Context, address string) (guarded context.Context, why func() error, end func()) {
+// socket after all: why then returns the reason, and nil otherwise (see loopback.Guard). With redirects,
+// which is Options.AllowRedirects, an https address one leads to may be on any host (see
+// loopback.GuardRedirected). Call end once the response has been read.
+func GuardLoopback(ctx context.Context, address string, redirects bool) (guarded context.Context, why func() error, end func()) {
 	if u, err := url.Parse(address); err == nil && u.Scheme == "https" {
 		return ctx, func() error { return nil }, func() {}
+	}
+	if redirects {
+		return loopback.GuardRedirected(ctx)
 	}
 	return loopback.Guard(ctx)
 }

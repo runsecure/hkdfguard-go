@@ -4,6 +4,7 @@ package loopback
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http/httptrace"
@@ -52,9 +53,25 @@ func IsHost(host string) bool {
 // has been read. It relies on the transport reporting its connections (net/http/httptrace), as
 // *http.Transport does.
 func Guard(ctx context.Context) (guarded context.Context, why func() error, end func()) {
+	return guard(ctx, isConnection)
+}
+
+// GuardRedirected is Guard for a client that follows redirects: a connection over TLS is left alone
+// wherever it leads, since it is for an https address a redirect named, where Guard would end the
+// request. One without TLS is still held to loopback, a redirect to a plain-http address included. The
+// exception is a plain-http redirect the transport sends through an https proxy, whose connection, to
+// the proxy, can't be told from one to an https address.
+func GuardRedirected(ctx context.Context) (guarded context.Context, why func() error, end func()) {
+	return guard(ctx, func(connection net.Conn) bool {
+		_, overTLS := connection.(*tls.Conn)
+		return overTLS || isConnection(connection)
+	})
+}
+
+func guard(ctx context.Context, allows func(net.Conn) bool) (guarded context.Context, why func() error, end func()) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	guarded = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		if !isConnection(info.Conn) {
+		if !allows(info.Conn) {
 			// Closed here, before the request is written: ending the context alone would race the write.
 			_ = info.Conn.Close()
 			cancel(ErrNotLoopback)

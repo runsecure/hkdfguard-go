@@ -57,7 +57,9 @@ type Options struct {
 
 	// AllowRedirects accepts a client that follows redirects, sending the Vault token along to every
 	// redirect target. Set it only when every address a redirect could lead to may see the token.
-	// Default false: New refuses a client that would follow one (see New).
+	// Default false: New refuses a client that would follow one (see New). From a plain-http loopback
+	// address, a redirect may lead to an https address on any host, but to a plain-http one only on
+	// loopback.
 	AllowRedirects bool
 
 	// RequireHTTPS refuses a client whose address is plain http even on loopback, where any local
@@ -95,6 +97,9 @@ type secretStore struct {
 	// refuseReserved is set where a secret's path directly follows the mount path (KV version 1), so one
 	// holding sys, auth or identity could reach Vault's own API.
 	refuseReserved bool
+
+	// redirects is Options.AllowRedirects.
+	redirects bool
 }
 
 // New returns a cache.RemoteCache over the secrets in one HashiCorp Vault KV secrets engine - the Go
@@ -109,7 +114,10 @@ type secretStore struct {
 // once and the rest are already cached. A string is cached as its UTF-8 bytes; a number, true or
 // false as its JSON text; a null, object or array value isn't cached. Paths are matched exactly, as
 // Vault matches them, and so are keys (cache.Exact). A path that isn't one - see IsValidSecretName;
-// the configuration path "ConnectionStrings:Admin", say - is reported missing without a call.
+// the configuration path "ConnectionStrings:Admin", say - is reported missing without a call. A KV
+// version 1 path with the segment sys, auth or identity fails with an *Error matching
+// ErrInvalidArgument, also without a call, unless Options.AllowReservedMountSegments is set: the engine
+// may well hold it, and a Collection told it is missing would answer with a later source's value.
 //
 // A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
 // deleted or destroyed, or that has no such key, or whose value there is empty or isn't cached, is
@@ -171,7 +179,7 @@ func New(client *api.Client, ring hkdfguard.KeyRing, options Options) (*cache.Re
 		return nil, invalidArgument("the default key '%s' isn't a key: 1-%d printable ASCII characters other than space, '!' and '#'.", key, cache.MaxKeyLength)
 	}
 
-	store := &secretStore{client: client}
+	store := &secretStore{client: client, redirects: options.AllowRedirects}
 	switch options.KVVersion {
 	case 0, V2:
 		store.readPrefix, store.dataPath, store.envelopePath = mountPath+"/data/", []string{"data", "data"}, []string{"data", "metadata"}
@@ -199,14 +207,18 @@ func IsValidSecretName(name string) bool {
 
 // IsValidName implements cache.SecretStore.
 func (s *secretStore) IsValidName(name string) bool {
-	return IsValidSecretName(name) && !(s.refuseReserved && vaultcheck.HasReservedSegment(name))
+	return IsValidSecretName(name)
 }
 
 // Fetch implements cache.SecretStore: one read of the secret at name, through the client.
 func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.SecretSink) error {
+	if s.refuseReserved && vaultcheck.HasReservedSegment(name) {
+		// A failure, not a missing secret (see New).
+		return &Error{Path: name, Message: fmt.Sprintf("the path '%s' has a segment that is Vault's own API (sys, auth or identity), which it calls if the mount path before it is a namespace; set Options.AllowReservedMountSegments if the mount path really is a secrets engine.", name), Err: ErrInvalidArgument}
+	}
 	// ReadRawWithContext, never Read: Read decodes the body into strings, which can't be zeroed.
 	// The raw response's body for a 2xx answer is the network body itself.
-	guarded, notLoopback, cancel := vaultcheck.GuardLoopback(ctx, s.client.Address())
+	guarded, notLoopback, cancel := vaultcheck.GuardLoopback(ctx, s.client.Address(), s.redirects)
 	defer cancel()
 	response, err := s.client.Logical().ReadRawWithContext(guarded, s.readPrefix+name)
 	if response != nil && response.Body != nil {

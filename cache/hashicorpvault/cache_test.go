@@ -774,8 +774,26 @@ func TestAMountPathOrVersion1Path_ThatCouldBeVaultsOwnAPI_IsRefused_UnlessAllowe
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := decryptString(t, c, "admin/sys/raw"); got != "" || len(vault.paths()) != 0 {
-		t.Errorf("read %q from %q", got, vault.paths())
+	// An error, not a missing secret: a collection doesn't go on to answer from a later source.
+	local := cache.New(newTestRing(t))
+	if err := local.Add(t.Context(), "admin/sys/raw", []byte("another value")); err != nil {
+		t.Fatal(err)
+	}
+	collection := cache.NewCollection(c, local)
+	for _, name := range []string{"admin/sys/raw", "SYS/raw", "team/auth/x#key", "identity"} {
+		_, err := tryDecrypt(c, name)
+		if !errors.Is(err, ErrInvalidArgument) || !errors.Is(err, ErrVault) || !strings.Contains(err.Error(), "AllowReservedMountSegments") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if n, err := collection.Decrypt(t.Context(), "admin/sys/raw", make([]byte, 64)); n != 0 || !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("collection: read %d bytes, %v", n, err)
+	}
+	if got := vault.paths(); len(got) != 0 {
+		t.Errorf("Vault was sent %q", got)
+	}
+	if got := decryptString(t, c, "system/raw"); got != "" {
+		t.Errorf("only a whole segment is refused: read %q", got)
 	}
 	if c, err = New(client, newTestRing(t), Options{KVVersion: V1, AllowReservedMountSegments: true}); err != nil {
 		t.Fatal(err)
@@ -815,6 +833,66 @@ func TestAPlainHTTPAddress_ThatConnectsElsewhere_IsSentNothing(t *testing.T) {
 	}
 	if got := vault.paths(); len(got) != 0 {
 		t.Errorf("Vault was sent %q", got)
+	}
+}
+
+// redirectingClient is a client for vault, a plain-http loopback listener, that follows redirects, and
+// whose connections to any other address say they reach another host.
+func redirectingClient(t *testing.T, vault *fakeVault, caPEM []byte) *api.Client {
+	t.Helper()
+	return newClient(t, vault.server.URL, func(config *api.Config) {
+		config.DisableRedirects = false
+		if err := ConfigureTLS(t.Context(), config, TLSOptions{CACertPEM: caPEM}); err != nil {
+			t.Fatal(err)
+		}
+		config.HttpClient.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+			if address != vault.server.Listener.Addr().String() {
+				conn = remoteConn{conn}
+			}
+			return conn, err
+		}
+	})
+}
+
+func TestARedirect_FromPlainHTTPOnLoopback_MayLeadToAnotherHost_OverHTTPSOnly(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	other := newFakeVault(t)
+	other.setKV2(t, "secret", "item", map[string]any{"value": "followed"})
+	secure, caPEM := tlsVault(t, other)
+
+	vault := newFakeVault(t)
+	vault.answer("/v1/secret/data/item", answer{http.StatusTemporaryRedirect, secure + "/v1/secret/data/item"})
+	if err := readItem(t, redirectingClient(t, vault, caPEM), Options{AllowRedirects: true}); err != nil {
+		t.Errorf("https: %v", err)
+	}
+	if got := other.allRequests(); len(got) != 1 || got[0].token != testToken {
+		t.Errorf("https: requests %+v", got)
+	}
+
+	vault = newFakeVault(t)
+	vault.answer("/v1/secret/data/item", answer{http.StatusTemporaryRedirect, other.server.URL + "/v1/secret/data/item"})
+	err := readItem(t, redirectingClient(t, vault, caPEM), Options{AllowRedirects: true})
+	if !errors.Is(err, ErrVault) || !strings.Contains(err.Error(), "isn't to a loopback address") {
+		t.Errorf("plain http: %v", err)
+	}
+	if got := other.allRequests(); len(got) != 1 {
+		t.Errorf("plain http: requests %+v", got)
+	}
+}
+
+// A redirect may lead a plain-http client to an https address, whose certificate it then verifies.
+func TestAPlainHTTPClientThatFollowsRedirects_IsHeldToTheEnvironmentRootsRule(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	following := func(config *api.Config) { config.DisableRedirects = false }
+	vault := newFakeVault(t)
+	vault.setKV2(t, "secret", "item", map[string]any{"value": "v"})
+	t.Setenv("SSL_CERT_FILE", "/ca.pem")
+	if _, err := New(newClient(t, vault.server.URL, following), newTestRing(t), Options{AllowRedirects: true}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "SSL_CERT_FILE") {
+		t.Errorf("got %v; want ErrInvalidArgument naming the variable", err)
+	}
+	if err := readItem(t, newClient(t, vault.server.URL), Options{AllowRedirects: true}); err != nil {
+		t.Errorf("a client that follows none: %v", err)
 	}
 }
 

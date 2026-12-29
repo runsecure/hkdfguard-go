@@ -58,9 +58,12 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
   password (`certificate.ErrInvalidFile`), and every way a file fails to decrypt gives one error.
 - **The environment no longer chooses Vault's CA.** `ConfigureTLS` fails while `VAULT_CACERT`,
   `VAULT_CACERT_BYTES`, `VAULT_CAPATH`, `SSL_CERT_FILE` or `SSL_CERT_DIR` is set and `TLSOptions` names
-  no CA, unless `TLSOptions.AllowEnvironmentCA` is set; `New` refuses an https client under the last two.
+  no CA, unless `TLSOptions.AllowEnvironmentCA` is set; `New` refuses an https client, or one that
+  follows redirects, under the last two.
 - **A Vault mount path holding `sys`, `auth` or `identity` is refused**, as is a KV version 1 secret
-  path, unless `Options.AllowReservedMountSegments` is set; never as the first segment.
+  path, unless `Options.AllowReservedMountSegments` is set; never as the first segment. The cache
+  fails a lookup of such a path with an error matching `ErrInvalidArgument`; it doesn't report it missing,
+  so a `cache.Collection` doesn't go on to a later source.
 - **The AWS modules refuse a plain-http endpoint** anywhere but loopback, and an HTTP client with
   `InsecureSkipVerify`.
 - **A key version must fit 32 bits**, in `managed.NewPipelineDataProtector` and when a value is formatted,

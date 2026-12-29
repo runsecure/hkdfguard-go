@@ -57,7 +57,9 @@ type Options struct {
 
 	// AllowRedirects accepts a client that follows redirects, sending the Vault token along to every
 	// redirect target. Set it only when every address a redirect could lead to may see the token.
-	// Default false: New refuses a client that would follow one (see New).
+	// Default false: New refuses a client that would follow one (see New). From a plain-http loopback
+	// address, a redirect may lead to an https address on any host, but to a plain-http one only on
+	// loopback.
 	AllowRedirects bool
 
 	// RequireHTTPS refuses a client whose address is plain http even on loopback, where any local
@@ -91,6 +93,9 @@ type secretStore struct {
 	// refuseReserved is set where a secret's path directly follows the mount path (KV version 1), so one
 	// holding sys, auth or identity could reach Vault's own API.
 	refuseReserved bool
+
+	// redirects is Options.AllowRedirects.
+	redirects bool
 }
 
 // New returns a *pipeline.Writer pulling secretNames from one HashiCorp Vault KV secrets engine
@@ -160,7 +165,7 @@ func New(client *api.Client, protector hkdfguard.PipelineDataProtector, secretNa
 		key = defaultKey
 	}
 
-	store := &secretStore{client: client}
+	store := &secretStore{client: client, redirects: options.AllowRedirects}
 	switch options.KVVersion {
 	case 0, V2:
 		store.readPrefix, store.dataPath, store.envelopePath = mountPath+"/data/", []string{"data", "data"}, []string{"data", "metadata"}
@@ -195,7 +200,7 @@ func (s *secretStore) IsValidName(name string) bool {
 func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipeline.Secret) error {
 	// ReadRawWithContext, never Read: Read decodes the body into strings, which can't be zeroed.
 	// The raw response's body for a 2xx answer is the network body itself.
-	guarded, notLoopback, cancel := vaultcheck.GuardLoopback(ctx, s.client.Address())
+	guarded, notLoopback, cancel := vaultcheck.GuardLoopback(ctx, s.client.Address(), s.redirects)
 	defer cancel()
 	response, err := s.client.Logical().ReadRawWithContext(guarded, s.readPrefix+name)
 	if response != nil && response.Body != nil {

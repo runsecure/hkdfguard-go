@@ -89,6 +89,44 @@ func TestGuard_LeavesALoopbackConnectionAlone(t *testing.T) {
 	}
 }
 
+// Where redirects are followed, an https address one leads to may be anywhere; a plain-http one may not.
+func TestGuardRedirected_AllowsAnotherHostOverTLSOnly(t *testing.T) {
+	reached := 0
+	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached++ })
+	plain, secure := httptest.NewServer(handler), httptest.NewTLSServer(handler)
+	defer plain.Close()
+	defer secure.Close()
+	transport := secure.Client().Transport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		return &elsewhereConn{Conn: conn}, err
+	}
+	for name, tc := range map[string]struct {
+		guard func(context.Context) (context.Context, func() error, func())
+		url   string
+		want  error
+	}{
+		"https":                    {GuardRedirected, secure.URL, nil},
+		"plain http":               {GuardRedirected, plain.URL, ErrNotLoopback},
+		"https, without redirects": {Guard, secure.URL, ErrNotLoopback},
+	} {
+		reached = 0
+		ctx, why, end := tc.guard(t.Context())
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, tc.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := (&http.Client{Transport: transport}).Do(request)
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		if !errors.Is(why(), tc.want) || (err == nil) != (tc.want == nil) || (reached == 1) != (tc.want == nil) {
+			t.Errorf("%s: why = %v, err = %v, reached %d times; want %v", name, why(), err, reached, tc.want)
+		}
+		end()
+	}
+}
+
 func TestIsConnection(t *testing.T) {
 	for name, tc := range map[string]struct {
 		address net.Addr
