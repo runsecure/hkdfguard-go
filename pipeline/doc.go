@@ -1,7 +1,7 @@
 // Package pipeline is the shared plumbing of the secret stores' hkdfguard.SecretPipelineWriter
 // implementations - the Go port of the .NET HkdfGuard.Pipeline library. A provisioning pipeline
 // pulls a fixed list of secrets from a secret store, encrypts each at once with a
-// hkdfguard.PipelineDataProtector bound to its file name, keeps only the ciphertext, and writes one
+// hkdfguard.PipelineValueEncryptor bound to its file name, keeps only the ciphertext, and writes one
 // file per secret - the folder layout cache/filepersecret reads at runtime - or one JSON file of them
 // all, the file cache/jsonsecretsfile reads. Either can instead be written to an io.Writer, such as a
 // remote command's stdin over ssh: a tar archive of the files, or the JSON. No key ring is involved:
@@ -25,6 +25,9 @@
 //	if err := writer.WriteProtectedSecretFiles(`C:\HkdfGuardSecrets\myapp`); err != nil { ... }
 //	// Then write the key to the wrap tool's stdin - protector.WriteDEK(ctx, stdin) - and register
 //	// it at version 3.
+//
+// On Linux, cryptoprovider/pipelineagent's Agent takes the protector's place: its key stays in the
+// hkdfguard-pipeline tool's agent process, which seals it to each host, and never enters this one.
 //
 // # Names and files
 //

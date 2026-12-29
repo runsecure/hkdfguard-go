@@ -205,6 +205,12 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Features
 
+- **A pipeline's DEK can stay out of Go.** The new module `cryptoprovider/pipelineagent` drives the
+  native library's `hkdfguard-pipeline` (0.9.5 or later, Linux only): its agent process generates the
+  DEK, encrypts each value, and seals the DEK to each host. The pipeline writers' `New` functions now
+  take a `hkdfguard.PipelineValueEncryptor`, which its `Agent` and every `PipelineDataProtector` are,
+  so calls to them don't change. See
+  [Keep the DEK out of the pipeline's process](how-to/deliver-a-dek.md#keep-the-dek-out-of-the-pipelines-process-linux).
 - **Values-only value providers for the resolver.** At `WithMaxResolutionDepth` 2 or more, the
   resolver resolves the items inside every provider's values, so a lower-trust provider whose
   value is `${db-password}` copies that secret into its own field. `configurationresolver.ValuesOnly`,

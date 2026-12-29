@@ -146,7 +146,7 @@ type secretStore struct {
 // the client are the caller's: the writer never closes them, and changes nothing of the client but its
 // CheckRetry, which still decides as it did. The client is checked once, here: don't change it - its
 // address, transport, TLS configuration or CheckRetry - once New has returned.
-func New(client *api.Client, protector hkdfguard.PipelineDataProtector, secretNames []string, options Options) (*pipeline.Writer, error) {
+func New(client *api.Client, protector hkdfguard.PipelineValueEncryptor, secretNames []string, options Options) (*pipeline.Writer, error) {
 	if client == nil {
 		return nil, invalidArgument("a Vault client is required (an *api.Client).")
 	}

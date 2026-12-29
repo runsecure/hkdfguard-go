@@ -3,14 +3,15 @@
 # Turns a release tag into the module it releases, and checks that module can be released. Prints
 # key=value lines (what the release workflow writes to $GITHUB_OUTPUT):
 #
-#   module_dir    the module's directory: ".", securefile, cryptoprovider/managed, native,
+#   module_dir    the module's directory: ".", securefile, cryptoprovider/managed,
+#                 cryptoprovider/pipelineagent, native,
 #                 cache/awssecretsmanager, cache/azurekeyvault, cache/googlesecretmanager,
 #                 cache/hashicorpvault, cache/filepersecret, cache/jsonsecretsfile, pipeline,
 #                 pipeline/awssecretsmanager, pipeline/azurekeyvault, pipeline/googlesecretmanager,
 #                 pipeline/hashicorpvault, integration/configurationresolver or options/certificate
 #   module_path   its module path
 #   artifact      the name of its source archive: hkdfguard-go, hkdfguard-go-managed,
-#                 hkdfguard-go-native, ...; a cache module's carries "cache-"
+#                 hkdfguard-go-pipelineagent, hkdfguard-go-native, ...; a cache module's carries "cache-"
 #                 (hkdfguard-go-cache-azurekeyvault), a pipeline module's is
 #                 hkdfguard-go-pipeline or carries "pipeline-" (hkdfguard-go-pipeline-azurekeyvault),
 #                 integration/configurationresolver's is hkdfguard-go-integration-configurationresolver,
@@ -22,6 +23,7 @@
 #
 #   vMAJOR.MINOR.PATCH[-suffix]                          the root module
 #   cryptoprovider/managed/vMAJOR.MINOR.PATCH[-suffix]   that nested module
+#   cryptoprovider/pipelineagent/vMAJOR.MINOR.PATCH[-suffix] that nested module
 #   native/vMAJOR.MINOR.PATCH[-suffix]                   that nested module
 #   cache/<store>/vMAJOR.MINOR.PATCH[-suffix]            that nested module: awssecretsmanager,
 #                                                        azurekeyvault, googlesecretmanager,
@@ -55,7 +57,7 @@ readonly SEMVER='v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?'
 if [[ ${tag} =~ ^${SEMVER}$ ]]; then
     module_dir="."
     artifact="hkdfguard-go"
-elif [[ ${tag} =~ ^(securefile|cryptoprovider/managed|native)/${SEMVER}$ ]]; then
+elif [[ ${tag} =~ ^(securefile|cryptoprovider/managed|cryptoprovider/pipelineagent|native)/${SEMVER}$ ]]; then
     module_dir="${BASH_REMATCH[1]}"
     artifact="hkdfguard-go-$(basename "${module_dir}")"
 elif [[ ${tag} =~ ^(cache/(awssecretsmanager|azurekeyvault|googlesecretmanager|hashicorpvault|filepersecret|jsonsecretsfile))/${SEMVER}$ ]]; then
@@ -71,7 +73,7 @@ elif [[ ${tag} =~ ^(options/certificate)/${SEMVER}$ ]]; then
     module_dir="${BASH_REMATCH[1]}"
     artifact="hkdfguard-go-options-certificate"
 else
-    die "tag '${tag}' is not vMAJOR.MINOR.PATCH (optionally -suffix), on its own or under securefile/, cryptoprovider/managed/, native/, cache/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault,filepersecret,jsonsecretsfile}/, pipeline/, pipeline/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault}/, integration/configurationresolver/ or options/certificate/"
+    die "tag '${tag}' is not vMAJOR.MINOR.PATCH (optionally -suffix), on its own or under securefile/, cryptoprovider/managed/, cryptoprovider/pipelineagent/, native/, cache/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault,filepersecret,jsonsecretsfile}/, pipeline/, pipeline/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault}/, integration/configurationresolver/ or options/certificate/"
 fi
 version="${tag##*/}"
 

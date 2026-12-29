@@ -26,9 +26,13 @@
 #   HKDFGUARD_TEST_MACOS_KEYCHAIN  1 on macOS: options/certificate's real-keychain round trips then
 #                          run too, importing and deleting throwaway identities in the login
 #                          keychain.
+#   HKDFGUARD_TEST_PIPELINE_TOOL, HKDFGUARD_TEST_PIPELINE_HOST_TOOL  on Linux, hkdfguard-pipeline and
+#                          a test build of hkdfguard: integration's pipeline agent tests then run too;
+#                          see integration/pipelineagent_linux_test.go.
 #
 # The native round trips (native, integration) are reported as skipped unless this host has a
-# provisioned test service; see native/scripts. Each secret cache's real-store round trips are
+# provisioned test service; see native/scripts. The pipeline agent tests are reported as skipped
+# unless their tools are named. Each secret cache's real-store round trips are
 # reported as skipped unless its secret is named, and options/certificate's real-store and
 # real-keychain round trips unless asked for.
 
@@ -39,7 +43,7 @@ cd "$(dirname "$0")/.."
 # Pinned, so a CI run is reproducible; the Go module proxy and checksum database verify it.
 readonly GOVULNCHECK_VERSION="v1.9.0"
 
-readonly ALL_MODULES=(. securefile cryptoprovider/managed native cache/awssecretsmanager cache/azurekeyvault cache/googlesecretmanager cache/hashicorpvault cache/filepersecret cache/jsonsecretsfile pipeline pipeline/awssecretsmanager pipeline/azurekeyvault pipeline/googlesecretmanager pipeline/hashicorpvault integration/configurationresolver options/certificate integration)
+readonly ALL_MODULES=(. securefile cryptoprovider/managed cryptoprovider/pipelineagent native cache/awssecretsmanager cache/azurekeyvault cache/googlesecretmanager cache/hashicorpvault cache/filepersecret cache/jsonsecretsfile pipeline pipeline/awssecretsmanager pipeline/azurekeyvault pipeline/googlesecretmanager pipeline/hashicorpvault integration/configurationresolver options/certificate integration)
 modules=("$@")
 [[ ${#modules[@]} -gt 0 ]] || modules=("${ALL_MODULES[@]}")
 

@@ -77,7 +77,7 @@ type SecretRequest struct {
 // ReadSecret; naming, grouping, encrypting, keeping and writing are the Writer's. It isn't safe for
 // concurrent use.
 type Writer struct {
-	protector hkdfguard.PipelineDataProtector
+	protector hkdfguard.PipelineValueEncryptor
 	store     SecretStore
 
 	// The secrets to pull, by the store's name, each read once for its whole value and its keys; and
@@ -113,7 +113,7 @@ var _ hkdfguard.SecretPipelineWriter = (*Writer)(nil)
 // (N4). Then a run of one '_' in a file name is the name's own and a run of two is a separator, and
 // only "a/b" and "a#b" still share a file name: refused together in one list, and kept apart across
 // runs by WriteProtectedSecretFiles' ReplaceExisting(false).
-func New(protector hkdfguard.PipelineDataProtector, secretNames []string, store SecretStore, options Options) (*Writer, error) {
+func New(protector hkdfguard.PipelineValueEncryptor, secretNames []string, store SecretStore, options Options) (*Writer, error) {
 	switch {
 	case protector == nil:
 		return nil, invalidArgument("a pipeline data protector is required")

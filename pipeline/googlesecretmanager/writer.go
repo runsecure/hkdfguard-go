@@ -140,7 +140,7 @@ func newRESTClient(ctx context.Context, options []option.ClientOption) (*secretm
 // read, or two with the same file name in any case; and with the SDK's error when it can't make the
 // client (no Application Default Credentials, say). The arguments are checked before the client is
 // made.
-func New(ctx context.Context, projectID string, protector hkdfguard.PipelineDataProtector, secretNames []string, options Options) (*pipeline.Writer, error) {
+func New(ctx context.Context, projectID string, protector hkdfguard.PipelineValueEncryptor, secretNames []string, options Options) (*pipeline.Writer, error) {
 	if !gsmcheck.IsProjectID(projectID) {
 		return nil, invalidArgument("'%s' isn't a Google Cloud project ID or number.", projectID)
 	}
@@ -162,7 +162,7 @@ func New(ctx context.Context, projectID string, protector hkdfguard.PipelineData
 
 // newWriterWithClient is New over client, which the writer closes when it is closed if client is an
 // io.Closer.
-func newWriterWithClient(client secretClient, projectID string, protector hkdfguard.PipelineDataProtector, secretNames []string, allowPartial bool) (*pipeline.Writer, error) {
+func newWriterWithClient(client secretClient, projectID string, protector hkdfguard.PipelineValueEncryptor, secretNames []string, allowPartial bool) (*pipeline.Writer, error) {
 	if client == nil {
 		return nil, invalidArgument("a Secret Manager client is required.")
 	}

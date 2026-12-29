@@ -39,6 +39,7 @@ MODULES=(
     .
     securefile
     cryptoprovider/managed
+    cryptoprovider/pipelineagent
     native
     cache/awssecretsmanager
     cache/azurekeyvault

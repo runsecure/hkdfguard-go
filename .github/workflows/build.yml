@@ -49,6 +49,7 @@ jobs:
             go.sum
             securefile/go.sum
             cryptoprovider/managed/go.sum
+            cryptoprovider/pipelineagent/go.sum
             native/go.sum
             cache/awssecretsmanager/go.sum
             cache/azurekeyvault/go.sum

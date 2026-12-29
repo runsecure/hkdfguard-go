@@ -92,7 +92,7 @@ type Options struct {
 // secretNames: no protector, no names, a name Key Vault can't hold (see IsValidSecretName) with a
 // key after '#' if any, one whose file name cache/filepersecret can't read, or two with the same
 // file name in any case.
-func New(vaultURL string, credential azcore.TokenCredential, protector hkdfguard.PipelineDataProtector, secretNames []string,
+func New(vaultURL string, credential azcore.TokenCredential, protector hkdfguard.PipelineValueEncryptor, secretNames []string,
 	options Options) (*pipeline.Writer, error) {
 	vaultHost, reason := answercheck.KeyVaultHost(vaultURL)
 	if reason != "" {

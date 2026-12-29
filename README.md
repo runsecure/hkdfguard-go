@@ -711,6 +711,29 @@ Hand the DEK to the tool on **standard input** with `--dek-stdin`, never as a co
 or environment variable. Process listings, shell history, CI logs and crash reports capture those;
 a pipe is visible only to the two processes on either end.
 
+### `cryptoprovider/pipelineagent` (separate module)
+
+For a pipeline on Linux, a protector whose DEK never enters the Go process. It drives
+`hkdfguard-pipeline`, the native library's pipeline tool (0.9.5 or later): `Start` has the tool
+generate the DEK in an agent process, in locked memory, `Encrypt` sends it one value at a time, and
+`ExportSealed` has it seal the DEK, signed, to each host pinned in `hosts.toml`, and end. `Agent`
+implements `hkdfguard.PipelineValueEncryptor`, so every [pipeline writer](#pipeline-writers-pipeline-pipelineawssecretsmanager-pipelineazurekeyvault-pipelinegooglesecretmanager-pipelinehashicorpvault-separate-modules)
+takes one in place of a `managed.PipelineDataProtector`, and the values are the same.
+
+```go
+agent, err := pipelineagent.Start(ctx, pipelineagent.Options{
+	ServiceName: "com.company.orders", HostsFile: "deploy/hosts.toml",
+	KeyVersion: 3, Algorithm: hkdfguard.AES256GCM,
+})
+if err != nil { ... }
+defer agent.Close() // ends the agent, unless ExportSealed already has
+```
+
+Secret values still pass through Go, and each secret's name is an argument of the tool's, which other
+accounts on the machine may be able to read. Elsewhere than Linux, `Start` fails with
+`hkdfguard.ErrUnsupported`: use `managed.PipelineDataProtector`. [Deliver a DEK from a pipeline to a
+host](docs/how-to/deliver-a-dek.md#keep-the-dek-out-of-the-pipelines-process-linux) shows a whole run.
+
 ### `cache`
 
 Go port of `HkdfGuard.Cache` and `ProtectedCacheBase`: values encrypted under a `KeyRing` and bound
@@ -857,7 +880,8 @@ root module, `securefile` and `cache/filepersecret` (for its name rule).
 
 Go ports of `HkdfGuard.Pipeline` and its four store writers: the end of a provisioning pipeline,
 before the DEK reaches a host. A writer pulls a fixed list of secrets from a secret store, encrypts
-each at once with a `hkdfguard.PipelineDataProtector` (`managed.NewPipelineDataProtector`) bound
+each at once with a `hkdfguard.PipelineValueEncryptor` (a `managed.PipelineDataProtector`, or on Linux
+a `pipelineagent.Agent`, whose DEK never enters Go) bound
 to its file name, keeps only the ciphertext, and writes one file per secret - the folder layout
 `cache/filepersecret` reads at runtime - or one JSON file of them all (`WriteJSONSecrets`), the file
 `cache/jsonsecretsfile` reads. Each can also be written to an `io.Writer`, for a remote command's
@@ -1087,7 +1111,7 @@ so keep files the service depends on unreadable by untrusted accounts there. It 
 The end-to-end tests that cross module boundaries - a pipeline encrypting configuration and
 delivering its DEK with `hkdfguard wrap`, the application reading it back through the native
 library, native ephemeral keys protecting values and the cache - the port of the .NET native
-integration tests. It is a module of its own so the published modules never depend on each other;
+integration tests - and, on Linux, a `pipelineagent.Agent` against the real `hkdfguard-pipeline`. It is a module of its own so the published modules never depend on each other;
 it is never tagged. `integration/configurationresolver`, inside its folder, is a separate,
 published module.
 
@@ -1181,8 +1205,8 @@ certificate store or keychain: each runs only when its `HKDFGUARD_TEST_*` variab
 secrets, no write permissions.
 
 A Go module is released by its tag alone: the Go module proxy serves the tagged source, so there
-is nothing to pack, sign or push to a feed. The seventeen published modules - the root,
-`securefile`, `cryptoprovider/managed`, `native`, the six `cache/...` modules, `pipeline` and its
+is nothing to pack, sign or push to a feed. The eighteen published modules - the root,
+`securefile`, `cryptoprovider/managed`, `cryptoprovider/pipelineagent`, `native`, the six `cache/...` modules, `pipeline` and its
 four store writers, `integration/configurationresolver` and `options/certificate` - share one
 version and are tagged together, at the same commit. `scripts/tag-release.sh` does it: set
 `VERSION` in it, and run it with no arguments, as often as needed. Each run works out from

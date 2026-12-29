@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && cgo
 
 package native
 
@@ -10,7 +10,8 @@ import (
 	"testing"
 )
 
-// These run the real dynamic linker in list mode, against files every Linux system has.
+// These run the real dynamic linker in list mode, against files every Linux system has. They find it as
+// the loader does, through this executable, which has one only when built with cgo.
 
 func listingFor(t *testing.T, target string, environment []string) []string {
 	t.Helper()

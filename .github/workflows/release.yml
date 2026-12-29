@@ -23,6 +23,7 @@
 #
 #   git tag v0.1.0 && git push origin v0.1.0                              the root module
 #   git tag cryptoprovider/managed/v0.1.0 && git push origin cryptoprovider/managed/v0.1.0
+#   git tag cryptoprovider/pipelineagent/v0.1.0 && git push origin cryptoprovider/pipelineagent/v0.1.0
 #   git tag native/v0.1.0 && git push origin native/v0.1.0
 #   git tag cache/awssecretsmanager/v0.1.0 && git push origin cache/awssecretsmanager/v0.1.0
 #   git tag cache/azurekeyvault/v0.1.0 && git push origin cache/azurekeyvault/v0.1.0
@@ -59,6 +60,7 @@ on:
     tags:
       - "v*.*.*"
       - "cryptoprovider/managed/v*.*.*"
+      - "cryptoprovider/pipelineagent/v*.*.*"
       - "native/v*.*.*"
       - "cache/awssecretsmanager/v*.*.*"
       - "cache/azurekeyvault/v*.*.*"

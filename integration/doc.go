@@ -4,7 +4,8 @@
 // library - the Go port of the .NET native integration tests.
 //
 // It is a module of its own so the published modules never depend on each other: it requires the
-// root module, cryptoprovider/managed and native through replace directives, is never tagged or
+// root module, cryptoprovider/managed, cryptoprovider/pipelineagent, pipeline and native through replace
+// directives, is never tagged or
 // published, and contains only tests. The configurationresolver folder below it is not part of it:
 // integration/configurationresolver is a separate, published module, with its own go.mod.
 //
@@ -18,4 +19,8 @@
 // folder beneath a key file root of the native policy: on Linux /var/lib/hkdfguard/keys/<user>-tests,
 // on Windows %SystemDrive%\HkdfGuardKeys\<user>-tests (both made by the provisioning scripts), and
 // on macOS ~/.hkdfguard/go-tests, made on first use.
+//
+// The pipeline agent's tests, on Linux only, need no provisioned service: they run hkdfguard-pipeline and
+// a test build of hkdfguard, named by HKDFGUARD_TEST_PIPELINE_TOOL and HKDFGUARD_TEST_PIPELINE_HOST_TOOL
+// (see pipelineagent_linux_test.go), and are reported as skipped where those aren't set.
 package integration

@@ -146,7 +146,7 @@ var windowsStatusHints = map[int32]string{
 var linuxStatusHints = map[int32]string{
 	errProviderUnavailable:    "no KEK provider could be reached: no usable TPM, PKCS#11 token or external secret under /etc/hkdfguard/policy.toml",
 	errProviderError:          "a KEK provider was reached but failed (policy file, secret file permissions, TPM or token error); the native library's log names the reason",
-	errPolicyInvalid:          "/etc/hkdfguard/policy.toml can't be used: unparsable, an invalid or contradictory setting, insecure ownership or permissions, or a provider this build lacks",
+	errPolicyInvalid:          "/etc/hkdfguard/policy.toml can't be used: missing (one is required), unparsable, an invalid or contradictory setting, insecure ownership or permissions, or a provider this build lacks",
 	errKEKNotFound:            "no KEK is provisioned for this service; run hkdfguard provision",
 	errKEKFingerprintMismatch: "the payload was wrapped under a different KEK than this service's current one: another service, or the KEK or TPM derivation secret has changed",
 	errProcessHardeningFailed: "process hardening failed: core dumps or ptrace access could not be disabled",

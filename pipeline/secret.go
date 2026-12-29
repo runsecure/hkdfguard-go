@@ -15,7 +15,7 @@ import (
 // buffer they unescape a value into is zeroed once it is encrypted. Use it only from the goroutine
 // ReadSecret runs on.
 type Secret struct {
-	protector hkdfguard.PipelineDataProtector
+	protector hkdfguard.PipelineValueEncryptor
 	requests  []SecretRequest
 	values    map[string]string
 }

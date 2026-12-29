@@ -98,7 +98,7 @@ type Options struct {
 // protector, no names, a name Secrets Manager can't hold (see IsValidSecretName) with a key after
 // '#' if any, one whose file name cache/filepersecret can't read, or two with the same file name
 // in any case.
-func New(client Client, protector hkdfguard.PipelineDataProtector, secretNames []string, options Options) (*pipeline.Writer, error) {
+func New(client Client, protector hkdfguard.PipelineValueEncryptor, secretNames []string, options Options) (*pipeline.Writer, error) {
 	if client == nil {
 		return nil, fmt.Errorf("%w: a Secrets Manager client is required (a *secretsmanager.Client)", ErrInvalidArgument)
 	}

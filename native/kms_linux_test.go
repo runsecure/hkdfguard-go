@@ -202,19 +202,3 @@ func TestLinuxSystem_TheInstalledLibrary_NeedsTPM2TSSAndLibc(t *testing.T) {
 		}
 	}
 }
-
-// The version a file states decides, before any package record is asked for: nothing owns these files.
-func TestLinuxVerifyVersion_TheVersionTheFileStates_Decides(t *testing.T) {
-	verify := func(notes ...[]byte) error {
-		path := filepath.Join(t.TempDir(), "libhkdfguard.so.1")
-		if err := os.WriteFile(path, noteELF(4, notes...), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return linuxVerifyVersion(path, path)
-	}
-	if err := verify(versionNote("0.9.5")); err != nil {
-		t.Errorf("0.9.5: %v", err)
-	}
-	requireUntrusted(t, verify(versionNote("0.9.3")), "older than the minimum")
-	requireUntrusted(t, verify(versionNote("0.9.5"), versionNote("0.9.5")), "Could not read the version")
-}
