@@ -61,6 +61,10 @@ cd "$(dirname "$0")/.."
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# GitHub's main and develop, by their full names: git takes the short origin/main for a tag of that
+# name first, if someone pushed one.
+readonly ORIGIN_MAIN=refs/remotes/origin/main ORIGIN_DEVELOP=refs/remotes/origin/develop
+
 [[ ${VERSION} =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "VERSION '${VERSION}' is not vMAJOR.MINOR.PATCH[-suffix]"
 
 # tag_for prints the release tag of a module directory.
@@ -130,7 +134,7 @@ require_ci_passed() {
 release_signers() {
     local file
     file="$(mktemp)"
-    git show origin/main:.github/release-signers > "${file}" || { rm -f "${file}"; die "origin/main has no .github/release-signers"; }
+    git show "${ORIGIN_MAIN}":.github/release-signers > "${file}" || { rm -f "${file}"; die "origin/main has no .github/release-signers"; }
     echo "${file}"
 }
 
@@ -153,14 +157,14 @@ checkout_main() {
         echo "switching to main"
         git switch -q main || die "could not switch to main"
     fi
-    git merge -q --ff-only origin/main || die "local main has commits origin/main doesn't; reconcile it with origin/main first"
-    [[ $(git rev-parse HEAD) == $(git rev-parse origin/main) ]] || die "main is not at origin/main"
+    git merge -q --ff-only "${ORIGIN_MAIN}" || die "local main has commits origin/main doesn't; reconcile it with origin/main first"
+    [[ $(git rev-parse HEAD) == $(git rev-parse "${ORIGIN_MAIN}") ]] || die "main is not at origin/main"
 }
 
 # prepare_requires is step 1: the requirement change, on its own branch off develop.
 prepare_requires() {
     echo "main's go.mod files don't all require ${VERSION} yet."
-    if [[ -z $(stale_requires origin/develop) ]]; then
+    if [[ -z $(stale_requires "${ORIGIN_DEVELOP}") ]]; then
         echo "develop already has that change: merge develop into main, then run this again."
         exit 0
     fi
@@ -173,7 +177,7 @@ prepare_requires() {
     command -v go >/dev/null || die "go is not on PATH (export PATH=\"\$PATH:/usr/local/go/bin\")"
 
     echo "Creating ${REQUIRES_BRANCH} from origin/develop."
-    git switch -q -c "${REQUIRES_BRANCH}" origin/develop
+    git switch -q -c "${REQUIRES_BRANCH}" "${ORIGIN_DEVELOP}"
     git ls-files '*go.mod' | while read -r gomod; do
         # -i.bak and then removing the backup works with both BSD (macOS) and GNU sed.
         sed -i.bak -E "s#(github\.com/runsecure/hkdfguard-go(/[a-z0-9/]+)?) v[0-9][^ ]*#\1 ${VERSION}#" "${gomod}"
@@ -270,7 +274,7 @@ tag_and_push() {
     [[ $# == 0 ]] || die "takes no arguments: it releases ${VERSION} (edit VERSION at the top of scripts/tag-release.sh to change it)"
     require_clean_tree
     git fetch -q origin main develop
-    if [[ -n $(stale_requires origin/main) ]]; then
+    if [[ -n $(stale_requires "${ORIGIN_MAIN}") ]]; then
         prepare_requires
     else
         tag_and_push
