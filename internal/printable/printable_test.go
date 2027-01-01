@@ -55,3 +55,11 @@ func TestError_EscapesAndCutsTheMessage_AndStillWraps(t *testing.T) {
 		}
 	}
 }
+
+func TestErrorf_WrapsTheSentinel_AndEscapesTheReason(t *testing.T) {
+	sentinel := errors.New("invalid")
+	err := Errorf(sentinel, "'%s' isn't valid", "a\nb")
+	if !errors.Is(err, sentinel) || err.Error() != `invalid: 'a\nb' isn't valid` {
+		t.Errorf("got %q", err)
+	}
+}

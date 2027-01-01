@@ -20,6 +20,7 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/internal/gsmcheck"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // MaxSecretNameLength is the longest ID Secret Manager accepts for a secret.
@@ -219,7 +220,7 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 		if status.Code(err) == codes.NotFound && ctx.Err() == nil {
 			return nil
 		}
-		return failed(ctx, name, err)
+		return gsmcheck.Failed(ctx, name, err)
 	}
 
 	// The bytes the client decoded the payload into, which nothing else holds: zeroed whatever
@@ -242,7 +243,7 @@ func checkResponse(response *secretmanagerpb.AccessSecretVersionResponse, name s
 		checksum = p.DataCrc32C
 	}
 	if reason := gsmcheck.Response(name, response.GetName(), checksum, payload); reason != "" {
-		return invalidResponse("%s", reason)
+		return printable.Errorf(ErrInvalidResponse, "%s", reason)
 	}
 	return nil
 }

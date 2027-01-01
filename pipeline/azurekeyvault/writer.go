@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -120,11 +119,7 @@ func New(vaultURL string, credential azcore.TokenCredential, protector hkdfguard
 	clientOptions.PerRetryPolicies = append(slices.Clip(clientOptions.PerRetryPolicies), capturePolicy{})
 	// Under the transport - the caller's, or one configured as azcore's default - every error
 	// body is cut at errorbody.MaxBytes: azcore reads it whole, below any policy, and quotes it.
-	var transport errorbody.Doer = clientOptions.Transport
-	if clientOptions.Transport == nil {
-		transport = errorbody.AzureDefaultClient()
-	}
-	clientOptions.Transport = errorbody.Transport{Next: transport}
+	clientOptions.Transport = errorbody.Limit(clientOptions.Transport)
 	client, err := azsecrets.NewClient(vaultURL, credential, &clientOptions)
 	if err != nil {
 		return nil, err
@@ -160,12 +155,6 @@ type secretStore struct {
 	vaultHost string
 }
 
-// isSecretNotFound reports whether err is Key Vault saying itself that the secret doesn't exist. Any
-// other 404 - a proxy's page, a gateway's error, a wrong host - says nothing about the secret.
-func isSecretNotFound(err *azcore.ResponseError) bool {
-	return err.StatusCode == http.StatusNotFound && err.ErrorCode == "SecretNotFound"
-}
-
 func (secretStore) IsValidName(name string) bool { return IsValidSecretName(name) }
 
 // ReadSecret reads the secret's current version. The value reaches secret through capturePolicy;
@@ -179,7 +168,7 @@ func (s secretStore) ReadSecret(ctx context.Context, name string, secret *pipeli
 	var responseErr *azcore.ResponseError
 	var captureErr *captureError
 	switch {
-	case errors.As(err, &responseErr) && isSecretNotFound(responseErr):
+	case errors.As(err, &responseErr) && answercheck.IsKeyVaultSecretNotFound(responseErr.StatusCode, responseErr.ErrorCode):
 		return nil // missing: nothing handed over
 	case errors.As(err, &captureErr):
 		return captureErr.err

@@ -145,7 +145,7 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 	// The value reaches the sink through the capture middleware; the output holds it blanked, so it
 	// isn't read here.
 	capture := &captureMiddleware{sink: sink}
-	defer capture.finish()
+	defer capture.guard.End()
 	out, err := s.client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{SecretId: aws.String(name)}, capture.apply)
 	if err != nil {
 		if notFound := (*types.ResourceNotFoundException)(nil); errors.As(err, &notFound) {

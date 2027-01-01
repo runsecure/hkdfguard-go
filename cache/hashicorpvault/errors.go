@@ -2,7 +2,6 @@ package hashicorpvault
 
 import (
 	"errors"
-	"fmt"
 
 	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
@@ -57,5 +56,5 @@ func (e *Error) Is(target error) bool { return target == ErrVault }
 
 // invalidArgument returns an error wrapping ErrInvalidArgument with a formatted reason.
 func invalidArgument(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalidArgument, printable.Text(fmt.Sprintf(format, args...)))
+	return printable.Errorf(ErrInvalidArgument, format, args...)
 }

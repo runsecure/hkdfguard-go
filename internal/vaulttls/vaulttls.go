@@ -8,15 +8,20 @@
 package vaulttls
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
+
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // MaxFileBytes is the most read of any one file: far more than a certificate chain or key holds.
@@ -98,6 +103,50 @@ func (s Settings) EnvironmentCA(getenv func(string) string) string {
 // for the client's private key reads it as a secret (securefile.ParseTrustedFile), so it is held to
 // who may read it.
 type Reader func(path string) ([]byte, error)
+
+// TrustedReader is the Reader that reads each file through read - securefile.ReadTrustedFile - under
+// trust.
+func TrustedReader[Trust any](ctx context.Context, trust Trust,
+	read func(ctx context.Context, path string, trust Trust, maxBytes int) ([]byte, error)) Reader {
+	return func(path string) ([]byte, error) { return read(ctx, path, trust, MaxFileBytes) }
+}
+
+// TrustedKeyReader is the Reader for a client's private key, read as a secret through parse -
+// securefile.ParseTrustedFile - under trust. No password protects the key, so trust must not allow
+// shared secrets.
+func TrustedKeyReader[Trust any](ctx context.Context, trust Trust,
+	parse func(ctx context.Context, path string, trust Trust, maxBytes int, parse func([]byte) ([]byte, error)) ([]byte, error)) Reader {
+	return func(path string) ([]byte, error) {
+		// The copy is the caller's, which zeroes it once parsed.
+		return parse(ctx, path, trust, MaxFileBytes, func(contents []byte) ([]byte, error) {
+			return append([]byte(nil), contents...), nil
+		})
+	}
+}
+
+// Configure is a module's ConfigureTLS: Install of s, with its empty settings taken from the
+// environment (see WithEnvironment), into transport. It fails with an error wrapping invalid - the
+// module's ErrInvalidArgument - when transport isn't an *http.Transport, when the environment would
+// choose the CA without s.AllowEnvironmentRoots, and for Install's ErrInvalid; any other error, a
+// Reader's or the CA folder's listing, is returned as it is. A CA the environment is allowed to choose
+// is logged to logger.
+func Configure(ctx context.Context, invalid error, transport http.RoundTripper, s Settings, logger *slog.Logger, read, readKey Reader) error {
+	t, ok := transport.(*http.Transport)
+	if !ok {
+		return printable.Errorf(invalid, "the Vault client's transport is a %T, not an *http.Transport, so its TLS settings can't be set.", transport)
+	}
+	if variable := s.EnvironmentCA(os.Getenv); variable != "" {
+		if !s.AllowEnvironmentRoots {
+			return printable.Errorf(invalid, "%s is set, which would choose the CA that verifies Vault's certificate: whoever set it could intercept the token. Unset it, name the CA in TLSOptions, or set TLSOptions.AllowEnvironmentCA.", variable)
+		}
+		LogEnvironmentCA(ctx, logger, variable)
+	}
+	err := Install(t, s.WithEnvironment(os.Getenv), read, readKey)
+	if errors.Is(err, ErrInvalid) {
+		return fmt.Errorf("%w: %w", invalid, err)
+	}
+	return err
+}
 
 // installed records each TLS configuration Install made, with the CA pool and client certificate
 // callback it set, so Check can tell them from settings another call left.

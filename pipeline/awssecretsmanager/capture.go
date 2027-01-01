@@ -15,7 +15,6 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/answercheck"
 	"github.com/runsecure/hkdfguard-go/internal/awscheck"
-	"github.com/runsecure/hkdfguard-go/internal/loopback"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -33,8 +32,11 @@ var emptyObject = []byte("{}")
 type captureMiddleware struct {
 	ctx    context.Context
 	secret *pipeline.Secret
-	ran    bool   // a 2xx body was read: the output holds nothing the SDK could have parsed
-	end    func() // releases a plain-http attempt's context; nil until there is one
+	ran    bool // a 2xx body was read: the output holds nothing the SDK could have parsed
+
+	// guard ends a plain-http attempt whose connection leaves this host. The store ends it once
+	// GetSecretValue has returned, not HandleDeserialize: the SDK reads an error answer's body after that.
+	guard awscheck.RequestGuard
 
 	// answered is the body's Name, the secret it answers for, read before the SDK is handed the
 	// empty object; nil when it has none.
@@ -58,13 +60,6 @@ func (m *captureMiddleware) apply(o *secretsmanager.Options) {
 	})
 }
 
-// finish releases what the last attempt held; call it once GetSecretValue has returned.
-func (m *captureMiddleware) finish() {
-	if m.end != nil {
-		m.end()
-	}
-}
-
 func (*captureMiddleware) ID() string { return captureMiddlewareID }
 
 func (m *captureMiddleware) HandleDeserialize(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (
@@ -72,18 +67,14 @@ func (m *captureMiddleware) HandleDeserialize(ctx context.Context, in middleware
 ) {
 	// Checked on the request itself, whatever chose its endpoint: BaseEndpoint, AWS_ENDPOINT_URL, a
 	// profile, or a resolver.
-	notLoopback := func() error { return nil }
-	if request, ok := in.Request.(*smithyhttp.Request); ok && request.URL != nil {
-		if reason := awscheck.Endpoint(request.URL); reason != "" {
+	if request, ok := in.Request.(*smithyhttp.Request); ok {
+		var reason string
+		if ctx, reason = m.guard.Begin(ctx, request.URL); reason != "" {
 			return out, metadata, fmt.Errorf("%w: %s", ErrInvalidArgument, reason)
-		}
-		if request.URL.Scheme == "http" {
-			// Ended by finish, not here: the SDK reads an error answer's body after this returns.
-			ctx, notLoopback, m.end = loopback.Guard(ctx)
 		}
 	}
 	out, metadata, err = next.HandleDeserialize(ctx, in)
-	if reason := notLoopback(); reason != nil {
+	if reason := m.guard.Err(); reason != nil {
 		return out, metadata, fmt.Errorf("%w: %w", ErrInvalidArgument, reason)
 	}
 	if err != nil {

@@ -108,3 +108,11 @@ func AzureDefaultClient() *http.Client {
 		HTTP2: &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second},
 	}}
 }
+
+// Limit is a Transport over next, or over AzureDefaultClient when next is nil.
+func Limit(next Doer) Transport {
+	if next == nil {
+		next = AzureDefaultClient()
+	}
+	return Transport{Next: next}
+}

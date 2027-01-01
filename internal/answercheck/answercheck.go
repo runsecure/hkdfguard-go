@@ -9,6 +9,7 @@ package answercheck
 import (
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -157,4 +158,11 @@ func asciiEqualFold(a, b string) bool {
 		}
 	}
 	return true
+}
+
+// IsKeyVaultSecretNotFound reports whether an error answer's status and error code are Key Vault saying
+// itself that the secret doesn't exist. Any other 404 - a proxy's page, a gateway's error, a wrong host -
+// says nothing about the secret.
+func IsKeyVaultSecretNotFound(status int, code string) bool {
+	return status == http.StatusNotFound && code == "SecretNotFound"
 }

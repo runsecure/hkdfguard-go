@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -221,7 +220,7 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 		// page, a gateway's or another service's JSON), is a failure. The client leaves the body it
 		// read for the error in response.Body.
 		if refused.StatusCode == http.StatusNotFound && !refused.RawError && len(refused.Errors) == 0 &&
-			isMissingSecret(response) {
+			response != nil && vaultcheck.IsMissingSecret(response.Response) {
 			return nil
 		}
 		var listed []string
@@ -253,26 +252,12 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 	return nil
 }
 
-// isMissingSecret reports whether a 404 response's body is Vault's answer for nothing at the path
-// (see vaultcheck.IsMissingSecretBody).
-func isMissingSecret(response *api.Response) bool {
-	if response == nil || response.Body == nil {
-		return false
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, vaultcheck.MaxErrorBody))
-	return err == nil && vaultcheck.IsMissingSecretBody(body)
-}
-
 func vaultError(path string, status int, listed []string, cause error) *Error {
-	detail := ""
-	if len(listed) > 0 {
-		detail = ": " + vaultcheck.ErrorText(listed)
-	}
 	return &Error{
 		Path:       path,
 		StatusCode: status,
 		Errors:     listed,
-		Message:    fmt.Sprintf("Vault refused to read '%s': %d %s%s", path, status, http.StatusText(status), detail),
+		Message:    vaultcheck.RefusedMessage(path, status, listed),
 		Err:        cause,
 	}
 }

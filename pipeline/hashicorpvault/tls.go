@@ -2,11 +2,7 @@ package hashicorpvault
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log/slog"
-	"net/http"
-	"os"
 
 	"github.com/hashicorp/vault/api"
 
@@ -88,36 +84,16 @@ func ConfigureTLS(ctx context.Context, config *api.Config, options TLSOptions) e
 	if config.HttpClient == nil {
 		config.HttpClient = api.DefaultConfig().HttpClient
 	}
-	transport, ok := config.HttpClient.Transport.(*http.Transport)
-	if !ok {
-		return invalidArgument("the Vault client's transport is a %T, not an *http.Transport, so its TLS settings can't be set.", config.HttpClient.Transport)
-	}
-	settings := vaulttls.Settings{
+	err := vaulttls.Configure(ctx, ErrInvalidArgument, config.HttpClient.Transport, vaulttls.Settings{
 		CACert: options.CACert, CACertPEM: options.CACertPEM, CAPath: options.CAPath,
 		ClientCert: options.ClientCert, ClientKey: options.ClientKey,
 		AllowEnvironmentRoots: options.AllowEnvironmentCA,
-	}
-	if variable := settings.EnvironmentCA(os.Getenv); variable != "" {
-		if !options.AllowEnvironmentCA {
-			return invalidArgument("%s is set, which would choose the CA that verifies Vault's certificate: whoever set it could intercept the token. Unset it, name the CA in TLSOptions, or set TLSOptions.AllowEnvironmentCA.", variable)
-		}
-		vaulttls.LogEnvironmentCA(ctx, options.Logger, variable)
-	}
-	settings = settings.WithEnvironment(os.Getenv)
-	read := func(path string) ([]byte, error) {
-		return securefile.ReadTrustedFile(ctx, path, options.FileTrust, vaulttls.MaxFileBytes)
-	}
-	// The private key as a secret, unencrypted, so it is held to who may read it.
-	// The copy is the caller's, which zeroes it once parsed.
-	readKey := func(path string) ([]byte, error) {
-		return securefile.ParseTrustedFile(ctx, path, options.FileTrust.WithoutSharedSecrets(), vaulttls.MaxFileBytes, func(contents []byte) ([]byte, error) {
-			return append([]byte(nil), contents...), nil
-		})
-	}
-	if err := vaulttls.Install(transport, settings, read, readKey); errors.Is(err, vaulttls.ErrInvalid) {
-		return fmt.Errorf("%w: %w", ErrInvalidArgument, err)
-	} else if err != nil {
-		return err // securefile's error for a file it refused, or the CA folder's listing error
+	}, options.Logger,
+		vaulttls.TrustedReader(ctx, options.FileTrust, securefile.ReadTrustedFile),
+		// The private key as a secret, unencrypted, so it is held to who may read it.
+		vaulttls.TrustedKeyReader(ctx, options.FileTrust.WithoutSharedSecrets(), securefile.ParseTrustedFile[[]byte]))
+	if err != nil {
+		return err // also securefile's error for a file it refused, or the CA folder's listing error
 	}
 	config.CheckRetry = vaultcheck.LimitErrorBodies(config.CheckRetry, api.DefaultRetryPolicy)
 	return nil

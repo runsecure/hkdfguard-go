@@ -5,6 +5,7 @@
 package printable
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"unicode"
@@ -53,6 +54,11 @@ func Limited(s string, limit int) string {
 		return string(text)
 	}
 	return string(text[:min(len(text), limit)]) + "..."
+}
+
+// Errorf is an error wrapping sentinel, followed by the formatted reason, made printable.
+func Errorf(sentinel error, format string, args ...any) error {
+	return fmt.Errorf("%w: %s", sentinel, Text(fmt.Sprintf(format, args...)))
 }
 
 // maxErrorText is the most characters of a server's own error put in a message.

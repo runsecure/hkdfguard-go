@@ -450,3 +450,22 @@ func IsMissingSecretBody(body []byte) bool {
 	var metadata map[string]json.RawMessage
 	return json.Unmarshal(data["metadata"], &metadata) == nil && metadata != nil
 }
+
+// IsMissingSecret is IsMissingSecretBody of response, a 404 answer, reading at most MaxErrorBody of it.
+func IsMissingSecret(response *http.Response) bool {
+	if response == nil || response.Body == nil {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, MaxErrorBody))
+	return err == nil && IsMissingSecretBody(body)
+}
+
+// RefusedMessage describes Vault's refusal to read the secret at path: its status, and the errors it
+// listed, if any.
+func RefusedMessage(path string, status int, listed []string) string {
+	detail := ""
+	if len(listed) > 0 {
+		detail = ": " + ErrorText(listed)
+	}
+	return fmt.Sprintf("Vault refused to read '%s': %d %s%s", path, status, http.StatusText(status), detail)
+}

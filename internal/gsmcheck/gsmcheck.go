@@ -6,12 +6,17 @@
 package gsmcheck
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/runsecure/hkdfguard-go/internal/ctxend"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // MaxSecretNameLength is the longest ID Secret Manager accepts for a secret.
@@ -133,6 +138,21 @@ func Response(name, responseName string, checksum *int64, payload []byte) string
 		return fmt.Sprintf("The payload of secret '%s' doesn't match its CRC32C: it was corrupted in transit.", name)
 	}
 	return ""
+}
+
+// Failed is a failed AccessSecretVersion call, the client's error wrapped so that errors.As still
+// reaches its *apierror.APIError and status.Code its gRPC status (over REST too, mapped from the
+// HTTP status). When ctx itself has ended, or its deadline has passed (see ctxend.Err), it also matches
+// ctx's error (context.Canceled or context.DeadlineExceeded), which gRPC reports only as a CANCELLED or
+// DEADLINE_EXCEEDED status.
+//
+// The message quotes the server's, made printable and cut short (see printable.Error).
+func Failed(ctx context.Context, name string, err error) error {
+	err = printable.Error(err)
+	if ctxErr := ctxend.Err(ctx); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("googlesecretmanager: AccessSecretVersion of secret '%s' failed: %w (%w)", name, err, ctxErr)
+	}
+	return fmt.Errorf("googlesecretmanager: AccessSecretVersion of secret '%s' failed: %w", name, err)
 }
 
 // SecretOfVersion is the secret ID in a secret version's resource name,

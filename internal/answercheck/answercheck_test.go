@@ -117,3 +117,12 @@ func TestTopLevelString_ReadsOneStringProperty(t *testing.T) {
 		}
 	}
 }
+
+func TestIsKeyVaultSecretNotFound_TakesOnlyKeyVaultsOwn404(t *testing.T) {
+	if !IsKeyVaultSecretNotFound(404, "SecretNotFound") {
+		t.Error("Key Vault's own 404 wasn't recognised")
+	}
+	if IsKeyVaultSecretNotFound(404, "ResponseWithheld") || IsKeyVaultSecretNotFound(404, "") || IsKeyVaultSecretNotFound(403, "SecretNotFound") {
+		t.Error("another answer was taken for a missing secret")
+	}
+}

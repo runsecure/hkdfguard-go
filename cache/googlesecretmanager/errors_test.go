@@ -9,6 +9,8 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/runsecure/hkdfguard-go/internal/gsmcheck"
 )
 
 // lateContext is a context whose deadline has passed but whose timer hasn't fired: its Err is nil.
@@ -18,7 +20,7 @@ func (lateContext) Deadline() (time.Time, bool) { return time.Now().Add(-time.Mi
 
 // gRPC can report a passed deadline before the context does.
 func TestFailed_MatchesADeadlineGRPCSawFirst(t *testing.T) {
-	err := failed(lateContext{t.Context()}, "item", status.Error(codes.DeadlineExceeded, "late"))
+	err := gsmcheck.Failed(lateContext{t.Context()}, "item", status.Error(codes.DeadlineExceeded, "late"))
 
 	if !errors.Is(err, context.DeadlineExceeded) || status.Code(err) != codes.DeadlineExceeded {
 		t.Fatalf("got %v; want context.DeadlineExceeded and the gRPC status", err)
@@ -27,7 +29,7 @@ func TestFailed_MatchesADeadlineGRPCSawFirst(t *testing.T) {
 
 // A DEADLINE_EXCEEDED that isn't the context's own is the server's, and doesn't match.
 func TestFailed_TheServersOwnDeadline_IsntTheContexts(t *testing.T) {
-	err := failed(t.Context(), "item", status.Error(codes.DeadlineExceeded, "the server's"))
+	err := gsmcheck.Failed(t.Context(), "item", status.Error(codes.DeadlineExceeded, "the server's"))
 
 	if errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("got %v; want no match with context.DeadlineExceeded", err)

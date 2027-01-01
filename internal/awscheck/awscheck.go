@@ -5,6 +5,7 @@
 package awscheck
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -23,6 +24,42 @@ func Endpoint(endpoint *url.URL) string {
 	}
 	shown := url.URL{Scheme: endpoint.Scheme, Host: endpoint.Host}
 	return fmt.Sprintf("the Secrets Manager endpoint '%s' isn't https, so every secret would cross the network in the clear. Use https; plain http is accepted only for a loopback address.", shown.String())
+}
+
+// RequestGuard holds one request at a time to Endpoint's rule; the zero value is ready.
+type RequestGuard struct {
+	why func() error
+	end func()
+}
+
+// Begin returns why a request to endpoint is refused (see Endpoint), or the context to make it with. A
+// plain-http request is ended if its connection isn't to loopback: Err then says so (see
+// loopback.Guard).
+func (g *RequestGuard) Begin(ctx context.Context, endpoint *url.URL) (guarded context.Context, reason string) {
+	g.why = nil
+	if reason := Endpoint(endpoint); reason != "" {
+		return ctx, reason
+	}
+	if endpoint != nil && endpoint.Scheme == "http" {
+		g.End() // an earlier attempt's
+		ctx, g.why, g.end = loopback.Guard(ctx)
+	}
+	return ctx, ""
+}
+
+// Err is loopback.ErrNotLoopback when the request was ended for its connection, and nil otherwise.
+func (g *RequestGuard) Err() error {
+	if g.why == nil {
+		return nil
+	}
+	return g.why()
+}
+
+// End releases what the last request held; call it once its response has been read.
+func (g *RequestGuard) End() {
+	if g.end != nil {
+		g.end()
+	}
 }
 
 // BaseEndpoint is Endpoint for a client's BaseEndpoint setting, nil when it has none.

@@ -147,7 +147,7 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 	// The value reaches secret through the capture middleware; the output holds nothing, so it isn't
 	// read here.
 	capture := &captureMiddleware{ctx: ctx, secret: secret}
-	defer capture.finish()
+	defer capture.guard.End()
 	out, err := s.client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{SecretId: aws.String(name)}, capture.apply)
 	if err != nil {
 		secret.Reset()

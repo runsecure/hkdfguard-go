@@ -294,3 +294,23 @@ func TestLimitErrorBodies_LimitsOnce_ThenAsksTheCheckItWasGiven(t *testing.T) {
 		}
 	}
 }
+
+func TestIsMissingSecret_ReadsTheAnswersBody(t *testing.T) {
+	for body, want := range map[string]bool{`{"errors":[]}`: true, `{"errors":["no such mount"]}`: false, `<html>`: false} {
+		if got := IsMissingSecret(&http.Response{Body: io.NopCloser(strings.NewReader(body))}); got != want {
+			t.Errorf("%s: got %v", body, got)
+		}
+	}
+	if IsMissingSecret(nil) || IsMissingSecret(&http.Response{}) {
+		t.Error("no answer was taken for a missing secret")
+	}
+}
+
+func TestRefusedMessage_NamesThePathStatusAndErrors(t *testing.T) {
+	if got, want := RefusedMessage("app/db", 403, []string{"permission denied"}), "Vault refused to read 'app/db': 403 Forbidden: permission denied"; got != want {
+		t.Errorf("got %q", got)
+	}
+	if got, want := RefusedMessage("app/db", 503, nil), "Vault refused to read 'app/db': 503 Service Unavailable"; got != want {
+		t.Errorf("got %q", got)
+	}
+}
