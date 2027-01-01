@@ -11,9 +11,11 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
 ### Host requirements
 
 - **The native library 0.9.4 or later** on every host: Linux, macOS and Windows. The loader refuses
-  anything older (`native.ErrUntrusted`): its signed version on Windows and macOS, and the
-  installed package's version on Linux, as dpkg records it (`libhkdfguard1`) or, on an RPM
-  distribution, as rpm reports the package that owns the file (`hkdfguard-libs`). A library that passes
+  anything older (`native.ErrUntrusted`): its signed version on Windows and macOS, and on
+  Linux the version the library states itself, which it does from 0.9.5 on. For 0.9.4 it is the
+  installed package's version, as dpkg records it (`libhkdfguard1`) or, on an RPM distribution, as rpm
+  reports the package that owns the file (`hkdfguard-libs`). So a 0.9.4 library copied from the
+  container overlay image or the tarball is still refused; 0.9.5's loads. A library that passes
   the version check but lacks a function group fails the call that needs it with
   `hkdfguard.ErrUnsupported`.
 - **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file
@@ -28,6 +30,64 @@ passwords come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-P
 - **cgo on macOS and Linux**, as before: the `native` module loads the library through `dlopen`.
 
 ### Breaking changes
+
+- **`ResolvingProtectedCacheCollection.Add` no longer reads templates.** A source added with `Add` is
+  answered exactly as stored, `${...}` and all, as in the .NET port, so whoever can write a value
+  there can't reveal other secrets through it. Add the source that holds your templates with the new
+  `AddTemplateSource`. `AddValuesOnly` now does what `Add` does, and is deprecated.
+- **A certificate file that also holds a private key is refused.** `File.Path` for a PEM certificate
+  and `Linux.CertificateFile` must hold the certificate alone; a combined file fails with
+  `certificate.ErrInvalidFile`. Put the key in its own file, `File.KeyPath`.
+- **A PKCS#12 file read without a password must be protected too.** With `RequirePrivateKey` false and
+  no `File.PasswordSecretName`, a file with no integrity check (MAC), or with an unencrypted private
+  key in it, used to load. It now fails with `certificate.ErrInvalidFile`, as it already did with a
+  password, unless `File.AllowUnprotectedPrivateKey` is set. As in the .NET port. A key encrypted
+  under the empty password is unprotected too: without that setting, only the certificate is loaded.
+- **A Vault 200 without Vault's data is an error.** The HashiCorp Vault cache and pipeline writer read
+  a success body with no `data` object (KV version 1) or `data.metadata` object (KV version 2) - `{}`,
+  a proxy's own JSON - as a secret with no keys, so a `cache.Collection` answered from a later
+  source. It now fails with `ErrInvalidSecretData`. `cache.CaptureJSONKeysRequiring` does the same
+  for other stores.
+- **A writer refuses to write an incomplete set of secrets.** After a pull that found some values
+  missing, `WriteProtectedSecretFiles`, `WriteJSONSecrets` and their stream forms fail with the new
+  `pipeline.ErrIncomplete`. Set `Options.AllowPartial` on any of the pipeline modules to write what was
+  found. `pipeline/awssecretsmanager.New` takes an `Options` for it.
+- **A folder is created only inside a folder that passes the checks.** The writers used to make the
+  whole path first. `securefile.MakePrivateFolder` does it for any caller.
+- **An iteration count below 2,000 is refused** in a PKCS#12 file or encrypted PEM key read with a
+  password (`certificate.ErrInvalidFile`), and every way a file fails to decrypt gives one error.
+- **The environment no longer chooses Vault's CA.** `ConfigureTLS` fails while `VAULT_CACERT`,
+  `VAULT_CACERT_BYTES`, `VAULT_CAPATH`, `SSL_CERT_FILE` or `SSL_CERT_DIR` is set and `TLSOptions` names
+  no CA, unless `TLSOptions.AllowEnvironmentCA` is set; `New` refuses an https client, or one that
+  follows redirects, under the last two.
+- **A Vault mount path holding `sys`, `auth` or `identity` is refused**, as is a KV version 1 secret
+  path, unless `Options.AllowReservedMountSegments` is set; never as the first segment. The cache
+  fails a lookup of such a path with an error matching `ErrInvalidArgument`; it doesn't report it missing,
+  so a `cache.Collection` doesn't go on to a later source.
+- **The AWS modules refuse a plain-http endpoint** anywhere but loopback, and an HTTP client with
+  `InsecureSkipVerify`.
+- **A key version must fit 32 bits**, in `managed.NewPipelineDataProtector` and when a value is formatted,
+  as it always had to when one was read.
+- **A private key others can read is refused.** `securefile.KeyFileTrustOptions.RequirePrivateSecrets`
+  and `KeyFileTrust.RequirePrivateSecrets()`, off by default in 0.9.4, are gone, so code that sets the
+  option no longer compiles: delete it. The check is now always made, unless you turn it off. It covers
+  every file read through `securefile.ParseTrustedFile`, as a certificate's PEM private key or PKCS#12
+  file and a Vault client key are, and fails with `securefile.ErrUntrusted` when anyone may read the
+  file but the administrators, the trusted principals and the process's own account: by the mode's
+  other or group bits, an ACL entry, or a Windows DACL entry. For a key the service reads through a
+  group, as in `root:app 0640`, name the group in the new `SecretReaderUnixGroupIDs` or
+  `SecretReaderWindowsPrincipals`. `AllowSharedSecrets` turns the check off, except for a private key no
+  password protects and a Vault client key (`KeyFileTrust.WithoutSharedSecrets`).
+- **Trusted files are refused on more filesystems**: BeeGFS, OCFS2, GFS2, OrangeFS, PanFS, StorNext,
+  ACFS, Ibrix and Parallels shared folders on Linux, whose owners and modes another machine can set.
+  They fail with `securefile.ErrUntrusted`, as NFS and SMB already did. Move the file to a local disk.
+- **A Google Cloud project ID is checked in full.** The Google Secret Manager cache and pipeline writer
+  took any ASCII letters, digits, hyphens, dots and colons. They now take a project number, or an ID that
+  starts with a lowercase letter, holds only lowercase letters, digits and hyphens, and doesn't end in a
+  hyphen; it may follow a domain and a colon, as in `example.com:my-project`. Anything else fails with
+  `ErrInvalidArgument`.
+- **The file caches log "completed" (event 1) only once the operation has succeeded**, as the other
+  caches do.
 
 **Removed.** Key wrapping in Go is gone, with everything built on it:
 
@@ -145,12 +205,18 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Features
 
+- **A pipeline's DEK can stay out of Go.** The new module `cryptoprovider/pipelineagent` drives the
+  native library's `hkdfguard-pipeline` (0.9.5 or later, Linux only): its agent process generates the
+  DEK, encrypts each value, and seals the DEK to each host. The pipeline writers' `New` functions now
+  take a `hkdfguard.PipelineValueEncryptor`, which its `Agent` and every `PipelineDataProtector` are,
+  so calls to them don't change. See
+  [Keep the DEK out of the pipeline's process](how-to/deliver-a-dek.md#keep-the-dek-out-of-the-pipelines-process-linux).
 - **Values-only value providers for the resolver.** At `WithMaxResolutionDepth` 2 or more, the
   resolver resolves the items inside every provider's values, so a lower-trust provider whose
   value is `${db-password}` copies that secret into its own field. `configurationresolver.ValuesOnly`,
   and the builder's `AddValuesOnlyValueProvider` and `AddValuesOnlyProtectedCache`, mark a
   provider whose values are inserted as they are at any depth, as
-  `ResolvingProtectedCacheCollection.AddValuesOnly` does for its sources. The mark holds through a
+  `ResolvingProtectedCacheCollection.Add` does for its sources. The mark holds through a
   `CompositeValueProvider`. The resolver's documentation, and the how-to, now state the rule, and
   that an empty value is missing, so it falls through to the next provider.
 - **`native.ReserveSessionMemory`** makes room for what the Windows native library locks: 28 KiB per
@@ -160,13 +226,8 @@ ring, err := dek.Build(ctx, dek.Config{
   nothing. `native.SessionMemoryBytes` gives the size. The Go port of the Python and Ruby ports'
   `SessionMemory.reserve`. Without it, a process holding more than about six keys fails with
   status -118 - possibly weeks in, when a rotation adds a key.
-- **Opt-in check of who may read a private key.** `securefile.KeyFileTrustOptions.RequirePrivateSecrets`
-  refuses a secret file - one read through `securefile.ParseTrustedFile`, as a certificate's PEM
-  private key or PKCS#12 file and a Vault client key are - that anyone but the administrators, the
-  trusted principals, the process's own account and the new `SecretReaderUnixGroupIDs` and
-  `SecretReaderWindowsPrincipals` may read: by the mode's other or group bits, an ACL entry, or a
-  Windows DACL entry. It is off by default. The Vault modules' `ConfigureTLS` now reads
-  `ClientKey` as a secret file, so the option covers it.
+- **`Options.RequireHTTPS`** in the Vault modules refuses plain http on loopback too. Without it, each
+  connection is now checked to be to loopback before anything is sent on it.
 - **ChaCha20-Poly1305** (`hkdfguard.ChaCha20Poly1305`) alongside AES-256-GCM
   (`hkdfguard.AES256GCM`), chosen per key: native keys, managed keys and the pipeline. A
   ChaCha20-Poly1305 value from the pipeline decrypts on the host, and in every port.
@@ -206,6 +267,26 @@ ring, err := dek.Build(ctx, dek.Config{
 
 ### Fixes
 
+- **Formatting or logging a `native.Provider` no longer prints its fields**, a native ephemeral key's
+  wrapped payload among them. Every `fmt` verb and `log/slog` now shows `native.Provider(redacted)`.
+- **Azure: `DisableChallengeResourceVerification` and a vault URL with more than a host are refused.**
+  The option sent the bearer token to whatever a server's challenge named. The Azure Key Vault cache
+  and pipeline writer now fail with `ErrInvalidArgument` when it is set, and unless the vault URL is
+  `https://{vault}...` alone: no path, query, fragment or credentials. As in the .NET port.
+- **Pipeline writers can write a file name of 234 to 255 characters.** The temporary file's name was
+  the final name and 22 characters more, too long for the filesystem, so the write failed partway
+  through and left new and old values side by side. It is now random alone.
+- **macOS: the native loader no longer trusts a folder administrators can rearrange.** `/`, `/Library`,
+  `/Library/Application Support` and `/Users` could be writable by `wheel` or `admin`, so a process
+  of an administrator's could, with no password, rename the install's folder aside between its
+  verification and its loading. **Group write is now accepted there only if the folder is also
+  sticky, and an extended ACL entry for a group is refused on every folder.** The folders macOS
+  27.3 ships pass as they are. If one is refused, run `sudo chmod g-w` on it, or `chmod -a` for an
+  ACL entry.
+- **`securefile.VerifyPrivateFolder` refuses a path holding `..`** on Linux and macOS, with an error. It checked the
+  path with `..` removed as text, but the system resolves `..` after following symbolic links, so a
+  caller that then wrote to the path it had passed could write to a folder that wasn't checked. Pass
+  `filepath.Abs`'s result, and write to that same path. The pipeline writers already did.
 - **Certificate keys refuse MD5 and SHA-1 signatures.** Every key `options/certificate` loads - from
   a file, the Windows store or the macOS keychain - now fails a signature over an MD5 or SHA-1
   digest, or TLS 1.0 and 1.1's MD5+SHA1, with `ErrUnsupported`, so TLS negotiates a SHA-2 signature
@@ -245,6 +326,12 @@ ring, err := dek.Build(ctx, dek.Config{
 - **Vault errors keep the address's secrets out of logs.** A refused Vault address is named by its
   scheme, host and path only, never quoting user information, a query or a fragment it may hold;
   one that can't be parsed isn't quoted at all.
+- **The secret-store caches remember a missing secret for 5 seconds.** Every lookup of a name the
+  store doesn't hold, or of a key its secret lacks, used to call the store again. Now one call
+  answers for `MissLifetime`, in `cache.RemoteOptions` and each store's `Options`: 5 seconds when
+  zero, at most an hour, and off when negative, which is the old behaviour. So a secret created
+  after a lookup missed it can take up to 5 seconds to appear. A failed fetch is never remembered,
+  and at most 1,024 names are. As in every port.
 - **A certificate thumbprint over 256 characters is refused before it is read.**
   `certificate.StoreOptions.Thumbprint` is checked for length first, and the validation message
   gives its length rather than quoting it.
@@ -302,6 +389,20 @@ ring, err := dek.Build(ctx, dek.Config{
   with `ErrInvalidSecretData`.
 - **A lone UTF-16 surrogate in a secret is refused.** A `\u` escape for one has no UTF-8 form and was
   read as U+FFFD, a different value; it now fails with `ErrInvalidSecretData`.
+- **Vault error bodies are read up to 64 KiB, whoever configured the client.** Only `ConfigureTLS`
+  limited them, so a client that never went through it, such as a local Vault Agent's over plain http,
+  read an error response of any size into memory. `New` in both Vault modules now installs the same
+  limit, through the client's `CheckRetry`, which still decides as it did. It applies to every request
+  that client makes. An error longer than that is reported by its status alone.
+- **Names and server messages in errors can't forge log lines.** Some errors quoted text from outside the
+  process as it came, line breaks and terminal escape sequences included. It is now escaped (`\n`, `\x1b`):
+  the messages of Google Secret Manager and AWS Secrets Manager, also cut to 2,048 characters, and the
+  names, keys and settings that `jsonsecretsfile`, `encryptedconfig`, `dek`, `cache`, `native` and the
+  algorithm and key storage parsers refuse. An AWS error whose message needed it is now wrapped, so reach
+  the SDK's error with `errors.As`, which always worked, not a type assertion.
+- **Google Secret Manager responses are limited over REST too.** With `Options.REST`, the client read a
+  response of any size into memory. One over 1 MiB now fails with an error, as it does over gRPC, and
+  at most 64 KiB of an error response is read. An `option.WithHTTPClient` client is copied, not changed.
 - **Azure error bodies are read up to 64 KiB.** azcore reads an error response's body whole and
   quotes it in its error. The Azure Key Vault cache and pipeline writer now wrap the client's
   transport - yours, or one configured as azcore's default - so no more is read.
@@ -339,8 +440,7 @@ ring, err := dek.Build(ctx, dek.Config{
 - **On macOS, the native loader reads extended ACLs.** It checked only owners and mode bits, so
   `chmod +a "everyone allow write"` on the library or a folder above it went unseen. An ACL entry
   that lets anyone but root or the install's owner change a file or folder now refuses it, as the
-  same grant in the mode bits would; an administrative group may write only the shared system
-  folders above an install, as with the mode bits. Deny entries, read-only grants and entries that
+  same grant in the mode bits would; an entry for a group always does. Deny entries, read-only grants and entries that
   only pass to new children are ignored. (`securefile` already read them.)
 - **Pipeline secret names can no longer make the same file name.** A pipeline file name is the
   secret name with each `/` and `#` replaced by `__`, so `a/b`, `a#b` and `a__b` all wrote `a__b`,
@@ -351,6 +451,12 @@ ring, err := dek.Build(ctx, dek.Config{
   `WriteProtectedSecretFiles(folder, hkdfguard.ReplaceExisting(false))` writes nothing if any of its
   files is already in the folder, so runs sharing it can't replace each other's. See
   [Name the secrets](how-to/deliver-a-dek.md#name-the-secrets).
+- **The Linux native loader checks the executable's own library search path.** An executable with a
+  `DT_RPATH` (and no `DT_RUNPATH`) makes the dynamic linker look there first for the native library's
+  dependencies. Each folder on it must now be one only root can change, or the load is refused.
+- **The Windows native loader refuses an explicitly distrusted certificate**: one in the machine's
+  Untrusted Certificates store (`TRUST_E_EXPLICIT_DISTRUST`), and one reported revoked as
+  `CRYPT_E_REVOKED`, as well as `CERT_E_REVOKED`.
 - **The macOS native loader refuses a library whose notarization Apple has revoked**, as well as
   one whose signing certificate is revoked. A host that can't reach Apple's servers still loads it.
 - **The Linux native loader works on arm64.** On arm64, glibc's dependency listing starts with an
@@ -368,6 +474,14 @@ ring, err := dek.Build(ctx, dek.Config{
 - **JSON naming a member twice in one object is refused.** `encryptedconfig.FlattenJSON` fails with
   `ErrDuplicateKey`, and `dek.OptionsFromJSON` with an error naming the member, for an exact
   duplicate at any depth - .NET's configuration refuses one too - instead of taking the last.
+- **`cache/filepersecret` matches names ignoring ASCII case on every platform**, as values are bound
+  and as .NET does: `DB-PASSWORD` finds the file `db-password` on Linux too. Every spelling shares one
+  cached value, where a filesystem that ignores case had one cached for each, without limit.
+- **A resolving collection can't cache one value once per spelling of its name.**
+  `ResolvingProtectedCacheCollection` keeps at most eight spellings (`MaxCachedSpellings`) that differ
+  only in ASCII case, forgetting the oldest; it kept every one.
+- **`Invalidate` on a resolving collection forgets every case spelling.** `Invalidate("conn")` left
+  `Conn` holding the value resolved before a rotation.
 - **The read loops are bounded.** `pipeline.ReadBody` and the configuration resolver's
   `ReadKeysFrom` fail with `io.ErrNoProgress` after 100 reads in a row that return no bytes and no
   error, instead of spinning; `ReadKeysFrom` also refuses a source of 64 MiB or more.
@@ -395,6 +509,13 @@ ring, err := dek.Build(ctx, dek.Config{
   full control there - could swap a subfolder for a junction in between. It now opens each entry
   without following a link, checks the handle resolves to exactly where the entry should be, and
   deletes it through that handle; an entry that resolves anywhere else stops the removal.
+- **Windows: the pipeline writers check who can change the output folder.** `securefile.VerifyPrivateFolder`
+  looked only for a link or junction there. It now also reads the owner and access control list of the
+  folder and of every folder above it, as it already did on Linux and macOS, and refuses one that
+  anyone but the account writing and administrators could change, or swap for another. That includes
+  most folders made directly under a drive's root, and a folder whose permissions let anyone else
+  change only the files created in it. See
+  [Name the secrets](how-to/deliver-a-dek.md#name-the-secrets).
 - **macOS: an ACL entry granting only a generic right is seen.** `securefile` read each extended
   ACL entry's rights through libc, which has no name for the generic rights, so an entry granting
   only `GENERIC_WRITE` or `GENERIC_ALL` - which the kernel honours, and `ls -le` shows as granting
@@ -410,6 +531,7 @@ ring, err := dek.Build(ctx, dek.Config{
 ### Telemetry and logging
 
 - The managed provider's spans are `hkdfguard.crypto_provider_managed.encrypt` and `.decrypt`.
+- Log events 15-19 name the key (its service and file) in the `hkdfguard.key` attribute.
 - Each key's encrypt and decrypt carry an `hkdfguard.algorithm` attribute. Ephemeral rotation
   carries `hkdfguard.trigger` (`schedule` or `limit`).
 - Log event 14 is `EphemeralKeyRotationStarted`. The native provider logs events 15-19: key access

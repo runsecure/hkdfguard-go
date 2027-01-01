@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -123,7 +125,7 @@ func TestKVVersion1_IsReadAtTheMountsOwnPath(t *testing.T) {
 
 func TestANestedMountPath_AndAnAddressPrefix_AreKept(t *testing.T) {
 	vault := newFakeVault(t)
-	vault.answer("/vault/v1/kv/team-a/data/item", answer{http.StatusOK, `{"data":{"data":{"value":"prefixed"}}}`})
+	vault.answer("/vault/v1/kv/team-a/data/item", answer{http.StatusOK, `{"data":{"data":{"value":"prefixed"},"metadata":{"version":1}}}`})
 	c, err := New(newClient(t, vault.server.URL+"/vault"), newTestRing(t), Options{MountPath: "kv/team-a"})
 	if err != nil {
 		t.Fatal(err)
@@ -213,9 +215,24 @@ func TestPathsDifferingOnlyInCase_AreDifferentSecrets(t *testing.T) {
 	}
 }
 
-func TestAMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists(t *testing.T) {
+func TestAMissingSecret_ReturnsZero_AndIsRememberedForAWhile(t *testing.T) {
 	vault := newFakeVault(t)
 	c := newCache(t, vault, Options{})
+
+	for range 2 {
+		if got := decryptString(t, c, "later"); got != "" {
+			t.Fatalf("got %q", got)
+		}
+		vault.setKV2(t, "secret", "later", map[string]any{"value": "now here"})
+	}
+	if got := vault.paths(); len(got) != 1 {
+		t.Fatalf("paths: %v", got)
+	}
+}
+
+func TestAMissingSecret_IsLookedUpAgainUntilItExists_WhenMissesArentRemembered(t *testing.T) {
+	vault := newFakeVault(t)
+	c := newCache(t, vault, Options{MissLifetime: -1})
 
 	if got := decryptString(t, c, "later"); got != "" {
 		t.Fatalf("got %q", got)
@@ -256,6 +273,44 @@ func TestNumbersAndBooleans_AreCachedAsTheirText_AndOtherValuesAreMissing(t *tes
 		if got := decryptString(t, c, "item#"+key); got != "" {
 			t.Errorf("%s: got %q", key, got)
 		}
+	}
+}
+
+func TestASuccessWithoutVaultsEnvelope_IsAnError_NotAMissingSecret(t *testing.T) {
+	for _, tc := range []struct {
+		version KVVersion
+		path    string
+		body    string
+		missing string
+	}{
+		{V2, "/v1/secret/data/item", `{}`, "data.metadata"},
+		{V2, "/v1/secret/data/item", `{"data":null}`, "data.metadata"},
+		{V2, "/v1/secret/data/item", `{"data":{"data":{"value":"value"}}}`, "data.metadata"},
+		{V2, "/v1/secret/data/item", `{"data":{"data":{"value":"value"},"metadata":null}}`, "data.metadata"},
+		{V1, "/v1/secret/item", `{}`, "data"},
+		{V1, "/v1/secret/item", `{"data":null}`, "data"},
+		{V1, "/v1/secret/item", `{"status":"ok"}`, "data"},
+	} {
+		t.Run(fmt.Sprintf("V%d %s", tc.version, tc.body), func(t *testing.T) {
+			vault := newFakeVault(t)
+			vault.answer(tc.path, answer{http.StatusOK, tc.body})
+			c := newCache(t, vault, Options{KVVersion: tc.version})
+
+			// A collection must stop here, not answer from its next source.
+			var collection cache.Collection
+			collection.Add(c)
+			_, err := collection.Decrypt(t.Context(), "item", make([]byte, 16))
+			if !errors.Is(err, cache.ErrInvalidSecretData) || !strings.Contains(err.Error(), "no '"+tc.missing+"' object") {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+
+	// With the envelope, a secret whose data is null is only missing.
+	vault := newFakeVault(t)
+	vault.answer("/v1/secret/data/item", answer{http.StatusOK, `{"data":{"data":null,"metadata":{"version":2}}}`})
+	if got := decryptString(t, newCache(t, vault, Options{}), "item"); got != "" {
+		t.Fatalf("null data: got %q", got)
 	}
 }
 
@@ -302,7 +357,7 @@ func TestAnyOtherAnswer_IsAnError_WithVaultsStatusAndErrors(t *testing.T) {
 	} {
 		t.Run(tc.expected, func(t *testing.T) {
 			vault := newFakeVault(t)
-			vault.answer("/v1/secret/data/item", answer{tc.status, tc.body}, answer{http.StatusOK, `{"data":{"data":{"value":"value"}}}`})
+			vault.answer("/v1/secret/data/item", answer{tc.status, tc.body}, answer{http.StatusOK, `{"data":{"data":{"value":"value"},"metadata":{"version":1}}}`})
 			c := newCache(t, vault, Options{})
 
 			_, err := tryDecrypt(c, "item")
@@ -337,7 +392,7 @@ func TestTheClientsRetries_AreUsed(t *testing.T) {
 	vault.answer("/v1/secret/data/item",
 		answer{http.StatusServiceUnavailable, `{"errors":["Vault is sealed"]}`},
 		answer{http.StatusTooManyRequests, `{"errors":["rate limit quota exceeded"]}`},
-		answer{http.StatusOK, `{"data":{"data":{"value":"value"}}}`})
+		answer{http.StatusOK, `{"data":{"data":{"value":"value"},"metadata":{"version":1}}}`})
 	c := newCache(t, vault, Options{}, func(config *api.Config) {
 		config.MaxRetries, config.MinRetryWait, config.MaxRetryWait = 2, time.Millisecond, time.Millisecond
 	})
@@ -689,5 +744,170 @@ func TestAClientThatDoesntVerifyTLS_IsRefused(t *testing.T) {
 	_, err := New(newClient(t, vault.server.URL), newTestRing(t), Options{AllowRedirects: true})
 	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "TLS certificate") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// readItem makes one read of "item" and returns how it failed.
+func readItem(t *testing.T, client *api.Client, options Options) error {
+	t.Helper()
+	c, err := New(client, newTestRing(t), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tryDecrypt(c, "item")
+	return err
+}
+
+func TestAMountPathOrVersion1Path_ThatCouldBeVaultsOwnAPI_IsRefused_UnlessAllowed(t *testing.T) {
+	vault := newFakeVault(t)
+	vault.setKV1(t, "secret", "admin/sys/raw", map[string]any{"value": "s3cret"})
+	client := newClient(t, vault.server.URL)
+	for path, allowed := range map[string]bool{"sys": false, "admin/sys": true, "admin/Auth": true} {
+		if _, err := New(client, newTestRing(t), Options{MountPath: path}); !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("%s: %v; want ErrInvalidArgument", path, err)
+		}
+		if _, err := New(client, newTestRing(t), Options{MountPath: path, AllowReservedMountSegments: true}); (err == nil) != allowed {
+			t.Errorf("%s, allowed: %v", path, err)
+		}
+	}
+	c, err := New(client, newTestRing(t), Options{KVVersion: V1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An error, not a missing secret: a collection doesn't go on to answer from a later source.
+	local := cache.New(newTestRing(t))
+	if err := local.Add(t.Context(), "admin/sys/raw", []byte("another value")); err != nil {
+		t.Fatal(err)
+	}
+	collection := cache.NewCollection(c, local)
+	for _, name := range []string{"admin/sys/raw", "SYS/raw", "team/auth/x#key", "identity"} {
+		_, err := tryDecrypt(c, name)
+		if !errors.Is(err, ErrInvalidArgument) || !errors.Is(err, ErrVault) || !strings.Contains(err.Error(), "AllowReservedMountSegments") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if n, err := collection.Decrypt(t.Context(), "admin/sys/raw", make([]byte, 64)); n != 0 || !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("collection: read %d bytes, %v", n, err)
+	}
+	if got := vault.paths(); len(got) != 0 {
+		t.Errorf("Vault was sent %q", got)
+	}
+	if got := decryptString(t, c, "system/raw"); got != "" {
+		t.Errorf("only a whole segment is refused: read %q", got)
+	}
+	if c, err = New(client, newTestRing(t), Options{KVVersion: V1, AllowReservedMountSegments: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := decryptString(t, c, "admin/sys/raw"); got != "s3cret" {
+		t.Errorf("allowed: read %q", got)
+	}
+}
+
+func TestRequireHTTPS_RefusesPlainHTTPOnLoopback(t *testing.T) {
+	client := newClient(t, newFakeVault(t).server.URL)
+	if _, err := New(client, newTestRing(t), Options{RequireHTTPS: true}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "RequireHTTPS") {
+		t.Fatalf("got %v; want ErrInvalidArgument naming the option", err)
+	}
+}
+
+// remoteConn says it reaches another host.
+type remoteConn struct{ net.Conn }
+
+func (remoteConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 8200}
+}
+
+// localhost resolved to loopback when New checked it, and elsewhere when the client connected: the token
+// isn't sent.
+func TestAPlainHTTPAddress_ThatConnectsElsewhere_IsSentNothing(t *testing.T) {
+	vault := newFakeVault(t)
+	client := newClient(t, vault.server.URL, func(config *api.Config) {
+		config.HttpClient.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+			return remoteConn{conn}, err
+		}
+	})
+	err := readItem(t, client, Options{})
+	if !errors.Is(err, ErrVault) || !strings.Contains(err.Error(), "isn't to a loopback address") {
+		t.Errorf("got %v", err)
+	}
+	if got := vault.paths(); len(got) != 0 {
+		t.Errorf("Vault was sent %q", got)
+	}
+}
+
+// redirectingClient is a client for vault, a plain-http loopback listener, that follows redirects, and
+// whose connections to any other address say they reach another host.
+func redirectingClient(t *testing.T, vault *fakeVault, caPEM []byte) *api.Client {
+	t.Helper()
+	return newClient(t, vault.server.URL, func(config *api.Config) {
+		config.DisableRedirects = false
+		if err := ConfigureTLS(t.Context(), config, TLSOptions{CACertPEM: caPEM}); err != nil {
+			t.Fatal(err)
+		}
+		config.HttpClient.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+			if address != vault.server.Listener.Addr().String() {
+				conn = remoteConn{conn}
+			}
+			return conn, err
+		}
+	})
+}
+
+func TestARedirect_FromPlainHTTPOnLoopback_MayLeadToAnotherHost_OverHTTPSOnly(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	other := newFakeVault(t)
+	other.setKV2(t, "secret", "item", map[string]any{"value": "followed"})
+	secure, caPEM := tlsVault(t, other)
+
+	vault := newFakeVault(t)
+	vault.answer("/v1/secret/data/item", answer{http.StatusTemporaryRedirect, secure + "/v1/secret/data/item"})
+	if err := readItem(t, redirectingClient(t, vault, caPEM), Options{AllowRedirects: true}); err != nil {
+		t.Errorf("https: %v", err)
+	}
+	if got := other.allRequests(); len(got) != 1 || got[0].token != testToken {
+		t.Errorf("https: requests %+v", got)
+	}
+
+	vault = newFakeVault(t)
+	vault.answer("/v1/secret/data/item", answer{http.StatusTemporaryRedirect, other.server.URL + "/v1/secret/data/item"})
+	err := readItem(t, redirectingClient(t, vault, caPEM), Options{AllowRedirects: true})
+	if !errors.Is(err, ErrVault) || !strings.Contains(err.Error(), "isn't to a loopback address") {
+		t.Errorf("plain http: %v", err)
+	}
+	if got := other.allRequests(); len(got) != 1 {
+		t.Errorf("plain http: requests %+v", got)
+	}
+}
+
+// A redirect may lead a plain-http client to an https address, whose certificate it then verifies.
+func TestAPlainHTTPClientThatFollowsRedirects_IsHeldToTheEnvironmentRootsRule(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	following := func(config *api.Config) { config.DisableRedirects = false }
+	vault := newFakeVault(t)
+	vault.setKV2(t, "secret", "item", map[string]any{"value": "v"})
+	t.Setenv("SSL_CERT_FILE", "/ca.pem")
+	if _, err := New(newClient(t, vault.server.URL, following), newTestRing(t), Options{AllowRedirects: true}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "SSL_CERT_FILE") {
+		t.Errorf("got %v; want ErrInvalidArgument naming the variable", err)
+	}
+	if err := readItem(t, newClient(t, vault.server.URL), Options{AllowRedirects: true}); err != nil {
+		t.Errorf("a client that follows none: %v", err)
+	}
+}
+
+func TestVaultsErrorText_IsEscaped_AndCut(t *testing.T) {
+	vault := newFakeVault(t)
+	vault.answer("/v1/secret/data/item", answer{http.StatusForbidden, `{"errors":["denied\nlevel=ERROR forged \u001b[2J` + strings.Repeat("x", 50_000) + `"]}`})
+	err := readItem(t, newClient(t, vault.server.URL), Options{})
+	if err == nil || strings.ContainsAny(err.Error(), "\n\x1b") || !strings.Contains(err.Error(), "denied") || len(err.Error()) > 2000 {
+		t.Errorf("got %.300q", err)
+	}
+}
+
+func TestAnUnprintableMountPath_IsEscapedInTheError(t *testing.T) {
+	_, err := New(newClient(t, newFakeVault(t).server.URL), newTestRing(t), Options{MountPath: "a\nlevel=ERROR"})
+	if !errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), `a\nlevel=ERROR`) {
+		t.Fatalf("got %q; want ErrInvalidArgument naming the path escaped", err)
 	}
 }

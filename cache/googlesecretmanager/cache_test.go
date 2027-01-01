@@ -135,8 +135,23 @@ func TestNamesDifferingOnlyInCase_AreDifferentSecrets_AndDifferentEntries(t *tes
 	}
 }
 
-func TestAMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists(t *testing.T) {
+func TestAMissingSecret_ReturnsZero_AndIsRememberedForAWhile(t *testing.T) {
 	c, fake, _ := newCache(t)
+
+	for range 2 {
+		if got := decryptString(t, c, "later"); got != "" {
+			t.Fatalf("got %q", got)
+		}
+		fake.setString("later", "now here")
+	}
+	if len(fake.accessed()) != 1 {
+		t.Errorf("accesses %v", fake.accessed())
+	}
+}
+
+func TestAMissingSecret_IsLookedUpAgainUntilItExists_WhenMissesArentRemembered(t *testing.T) {
+	fake := newFakeSecretManager()
+	c := newCacheOver(t, &stubClient{fake: fake}, Options{MissLifetime: -1})
 
 	if got := decryptString(t, c, "later"); got != "" {
 		t.Fatalf("got %q", got)
@@ -460,6 +475,7 @@ func TestNew_RejectsMissingArguments_AndProjectIDsThatCouldChangeTheResourcePath
 		{"empty project", stub, "", ring},
 		{"a path", stub, "p/secrets/other", ring},
 		{"a space", stub, "my project", ring},
+		{"dots", stub, "..", ring},
 		{"not ASCII", stub, "projét", ring},
 	} {
 		if _, err := newCacheWithClient(tc.client, tc.project, tc.ring, Options{}); !errors.Is(err, ErrInvalidArgument) {
@@ -543,4 +559,19 @@ type clientFunc func(context.Context, *secretmanagerpb.AccessSecretVersionReques
 func (f clientFunc) AccessSecretVersion(ctx context.Context, request *secretmanagerpb.AccessSecretVersionRequest,
 	_ ...gax.CallOption) (*secretmanagerpb.AccessSecretVersionResponse, error) {
 	return f(ctx, request)
+}
+
+// An answer far over what a secret can hold is refused before it is read whole into memory. The client
+// retries the refusal, as it would a quota's, until the context ends.
+func TestOverGRPC_AnOversizedAnswer_IsRefused(t *testing.T) {
+	fake := newFakeSecretManager().serve(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	fake.set("item", make([]byte, gsmcheck.MaxResponseBytes))
+	c := newCacheOver(t, fake.client(t), Options{})
+	_, err := c.Decrypt(ctx, "item", make([]byte, 16))
+	// Any other error would mean the answer was received, and refused only then.
+	if !errors.Is(err, context.DeadlineExceeded) || len(fake.accessed()) == 0 {
+		t.Fatalf("got %v after %d calls; want the answer never received", err, len(fake.accessed()))
+	}
 }

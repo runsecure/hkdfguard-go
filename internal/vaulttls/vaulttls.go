@@ -8,15 +8,20 @@
 package vaulttls
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
+
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // MaxFileBytes is the most read of any one file: far more than a certificate chain or key holds.
@@ -34,6 +39,12 @@ const (
 	EnvClientKey   = "VAULT_CLIENT_KEY"
 )
 
+// The environment variables crypto/x509 reads the system's roots from, in place of its own.
+const (
+	EnvSystemCertFile = "SSL_CERT_FILE"
+	EnvSystemCertDir  = "SSL_CERT_DIR"
+)
+
 // ErrInvalid reports settings or a file that can't make TLS settings: a client certificate without
 // its key, or a file holding no certificate.
 var ErrInvalid = errors.New("vaulttls: invalid TLS settings")
@@ -43,14 +54,17 @@ var ErrInvalid = errors.New("vaulttls: invalid TLS settings")
 // system's roots verify the server. ClientCert and ClientKey are both set, or neither.
 //
 // CACertPEM, and VAULT_CACERT_BYTES that fills it, are trusted as given: no file is read, so there
-// is nothing securefile could check, and whoever sets them already controls the process - its
-// environment, or its code.
+// is nothing securefile could check. EnvironmentCA says when the environment would choose.
 type Settings struct {
 	CACert     string // a PEM file of one or more CA certificates
 	CACertPEM  []byte // PEM CA certificates, in memory: no file is read
 	CAPath     string // a folder of PEM CA certificate files, read whole
 	ClientCert string // the client certificate's PEM file
 	ClientKey  string // its PEM private key file
+
+	// AllowEnvironmentRoots lets SSL_CERT_FILE and SSL_CERT_DIR replace the system's roots, when s names
+	// no CA (see CheckEnvironmentRoots).
+	AllowEnvironmentRoots bool
 }
 
 // WithEnvironment is s with each empty setting taken from the variable api.DefaultConfig reads it
@@ -69,11 +83,70 @@ func (s Settings) WithEnvironment(getenv func(string) string) Settings {
 	return s
 }
 
+// EnvironmentCA is the environment variable that would choose which CAs verify the server: "" when s
+// names a CA, or no variable does. Without a VAULT_ one, SSL_CERT_FILE and SSL_CERT_DIR still replace the
+// system's roots.
+func (s Settings) EnvironmentCA(getenv func(string) string) string {
+	if s.CACert != "" || len(s.CACertPEM) != 0 || s.CAPath != "" {
+		return ""
+	}
+	for _, name := range []string{EnvCACert, EnvCACertBytes, EnvCAPath, EnvSystemCertFile, EnvSystemCertDir} {
+		if getenv(name) != "" {
+			return name
+		}
+	}
+	return ""
+}
+
 // Reader reads a file only from where no untrusted account could have written or replaced it, at
 // most MaxFileBytes; the caller zeroes what it returns once it is parsed. The reader Install takes
 // for the client's private key reads it as a secret (securefile.ParseTrustedFile), so it is held to
-// who may read it when the trust asks.
+// who may read it.
 type Reader func(path string) ([]byte, error)
+
+// TrustedReader is the Reader that reads each file through read - securefile.ReadTrustedFile - under
+// trust.
+func TrustedReader[Trust any](ctx context.Context, trust Trust,
+	read func(ctx context.Context, path string, trust Trust, maxBytes int) ([]byte, error)) Reader {
+	return func(path string) ([]byte, error) { return read(ctx, path, trust, MaxFileBytes) }
+}
+
+// TrustedKeyReader is the Reader for a client's private key, read as a secret through parse -
+// securefile.ParseTrustedFile - under trust. No password protects the key, so trust must not allow
+// shared secrets.
+func TrustedKeyReader[Trust any](ctx context.Context, trust Trust,
+	parse func(ctx context.Context, path string, trust Trust, maxBytes int, parse func([]byte) ([]byte, error)) ([]byte, error)) Reader {
+	return func(path string) ([]byte, error) {
+		// The copy is the caller's, which zeroes it once parsed.
+		return parse(ctx, path, trust, MaxFileBytes, func(contents []byte) ([]byte, error) {
+			return append([]byte(nil), contents...), nil
+		})
+	}
+}
+
+// Configure is a module's ConfigureTLS: Install of s, with its empty settings taken from the
+// environment (see WithEnvironment), into transport. It fails with an error wrapping invalid - the
+// module's ErrInvalidArgument - when transport isn't an *http.Transport, when the environment would
+// choose the CA without s.AllowEnvironmentRoots, and for Install's ErrInvalid; any other error, a
+// Reader's or the CA folder's listing, is returned as it is. A CA the environment is allowed to choose
+// is logged to logger.
+func Configure(ctx context.Context, invalid error, transport http.RoundTripper, s Settings, logger *slog.Logger, read, readKey Reader) error {
+	t, ok := transport.(*http.Transport)
+	if !ok {
+		return printable.Errorf(invalid, "the Vault client's transport is a %T, not an *http.Transport, so its TLS settings can't be set.", transport)
+	}
+	if variable := s.EnvironmentCA(os.Getenv); variable != "" {
+		if !s.AllowEnvironmentRoots {
+			return printable.Errorf(invalid, "%s is set, which would choose the CA that verifies Vault's certificate: whoever set it could intercept the token. Unset it, name the CA in TLSOptions, or set TLSOptions.AllowEnvironmentCA.", variable)
+		}
+		LogEnvironmentCA(ctx, logger, variable)
+	}
+	err := Install(t, s.WithEnvironment(os.Getenv), read, readKey)
+	if errors.Is(err, ErrInvalid) {
+		return fmt.Errorf("%w: %w", invalid, err)
+	}
+	return err
+}
 
 // installed records each TLS configuration Install made, with the CA pool and client certificate
 // callback it set, so Check can tell them from settings another call left.
@@ -82,6 +155,8 @@ var installed sync.Map // *tls.Config -> installation
 type installation struct {
 	rootCAs   *x509.CertPool
 	hasClient bool
+
+	environmentRoots bool // Settings.AllowEnvironmentRoots
 }
 
 // clientCertificateCode is the code of the GetClientCertificate callback Install sets, every
@@ -98,12 +173,11 @@ func clientCertificate(certificate *tls.Certificate) func(*tls.CertificateReques
 const MinVersion = tls.VersionTLS12
 
 // Install loads s, reading the client's private key through readKey and every other file through
-// read, and gives transport a copy of its TLS
-// configuration - its server name, protocols and a minimum version of MinVersion or higher kept;
-// a lower one, or none, is raised to MinVersion - with the CA pool and client certificate replaced
-// by what it loaded: the system's roots, and no client certificate, when s has none. Whatever an
-// earlier configuration loaded is dropped. The client's key bytes are
-// zeroed once parsed; the parsed key is a Go value beyond reach.
+// read, and gives transport a copy of its TLS configuration - its server name, protocols and a
+// minimum version of MinVersion or higher kept; a lower one, or none, is raised to MinVersion -
+// with the CA pool and client certificate replaced by what it loaded: the system's roots, and no
+// client certificate, when s has none. Whatever an earlier configuration loaded is dropped. The
+// client's key bytes are zeroed once parsed; the parsed key is a Go value beyond reach.
 func Install(transport *http.Transport, s Settings, read, readKey Reader) error {
 	roots, err := loadRoots(s, read)
 	if err != nil {
@@ -126,7 +200,7 @@ func Install(transport *http.Transport, s Settings, read, readKey Reader) error 
 	if certificate != nil {
 		config.GetClientCertificate = clientCertificate(certificate)
 	}
-	installed.Store(config, installation{rootCAs: roots, hasClient: certificate != nil})
+	installed.Store(config, installation{rootCAs: roots, hasClient: certificate != nil, environmentRoots: s.AllowEnvironmentRoots})
 	transport.TLSClientConfig = config
 	return nil
 }
@@ -159,6 +233,36 @@ func Check(httpClient *http.Client, configureTLS string) string {
 		}
 	}
 	return fmt.Sprintf("the Vault client's TLS settings - a CA or a client certificate - weren't loaded by %s, so the files they came from (VAULT_CACERT, VAULT_CAPATH, VAULT_CLIENT_CERT, VAULT_CLIENT_KEY, or api.Config.ConfigureTLS's) weren't checked: whoever could write a CA certificate there could intercept the token. Call %s on the api.Config before api.NewClient, and after anything else that sets its TLS.", configureTLS, configureTLS)
+}
+
+// CheckEnvironmentRoots returns why a Vault client's HTTP client, for an https address, is refused for
+// verifying the server against roots SSL_CERT_FILE or SSL_CERT_DIR chooses in place of the system's:
+// one is set, the client names no CA of its own, and Install wasn't told to allow it. A RoundTripper
+// other than a *http.Transport can't be seen into, and is accepted.
+func CheckEnvironmentRoots(httpClient *http.Client, configureTLS string, getenv func(string) string) string {
+	variable := Settings{}.EnvironmentCA(func(name string) string {
+		if name != EnvSystemCertFile && name != EnvSystemCertDir {
+			return "" // Check refuses a CA the others loaded
+		}
+		return getenv(name)
+	})
+	var transport http.RoundTripper = http.DefaultTransport
+	if httpClient != nil && httpClient.Transport != nil {
+		transport = httpClient.Transport
+	}
+	t, ok := transport.(*http.Transport)
+	if variable == "" || !ok {
+		return ""
+	}
+	if t.TLSClientConfig != nil {
+		if t.TLSClientConfig.RootCAs != nil {
+			return ""
+		}
+		if value, ok := installed.Load(t.TLSClientConfig); ok && value.(installation).environmentRoots {
+			return ""
+		}
+	}
+	return fmt.Sprintf("%s is set, which replaces the system's CAs the Vault client verifies the server against: whoever set it could intercept the token. Unset it, or call %s on the api.Config with the CA, or with TLSOptions.AllowEnvironmentCA.", variable, configureTLS)
 }
 
 // loadRoots is the CA pool s names, or nil for the system's roots.

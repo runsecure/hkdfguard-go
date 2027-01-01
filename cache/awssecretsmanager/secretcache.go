@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
@@ -13,6 +14,8 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/internal/answercheck"
+	"github.com/runsecure/hkdfguard-go/internal/awscheck"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // MaxSecretNameLength is the longest name Secrets Manager accepts for a secret.
@@ -49,6 +52,10 @@ type Options struct {
 	// Logger receives a debug record per fetched name while sensitive logging is enabled
 	// (diagnostics.Cache), and an error record per failed fetch; see cache.RemoteOptions.
 	Logger *slog.Logger
+
+	// MissLifetime is how long a secret or key the store doesn't have is remembered as missing; see
+	// cache.RemoteOptions. cache.DefaultMissLifetime (5 seconds) when zero, not at all when negative.
+	MissLifetime time.Duration
 }
 
 // New returns a hkdfguard.ProtectedReadOnlyCache over the secrets client can read, encrypting each
@@ -64,7 +71,7 @@ type Options struct {
 // name.
 //
 // A secret that doesn't exist (ResourceNotFoundException) or whose value is empty is reported
-// missing, and looked up again next time. Any other failure (access denied, a secret scheduled for
+// missing, and looked up again once Options.MissLifetime has passed. Any other failure (access denied, a secret scheduled for
 // deletion, AWS unreachable, no credentials) is returned as the SDK's error, so errors.As reaches a
 // *types.InvalidRequestException, a smithy.APIError, and so on; a response body that can't be read
 // as a secret wraps cache.ErrInvalidSecretData, and one whose Name isn't the secret asked for,
@@ -87,15 +94,27 @@ type Options struct {
 // decryption, socket reads, and any the application's HTTPClient adds).
 //
 // The client is the application's: it creates and configures it (credentials, region, retries,
-// timeouts, HTTP client). It fails with ErrInvalidArgument when client or ring is nil.
+// timeouts, HTTP client). It fails with ErrInvalidArgument when client or ring is nil, when it
+// doesn't verify the server's certificate (InsecureSkipVerify), or when its endpoint is plain http
+// anywhere but loopback - checked again on each request, for an endpoint New can't see.
 func New(client Client, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
 	if client == nil {
 		return nil, fmt.Errorf("%w: a Secrets Manager client is required (a *secretsmanager.Client)", ErrInvalidArgument)
 	}
+	if c, ok := client.(interface{ Options() secretsmanager.Options }); ok {
+		options := c.Options()
+		reason := awscheck.BaseEndpoint(options.BaseEndpoint)
+		if reason == "" {
+			reason = awscheck.HTTPClient(options.HTTPClient)
+		}
+		if reason != "" {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidArgument, reason)
+		}
+	}
 	if ring == nil {
 		return nil, fmt.Errorf("%w: a key ring is required", ErrInvalidArgument)
 	}
-	return cache.NewRemote(ring, &secretStore{client: client}, cache.RemoteOptions{Matching: cache.Exact, Logger: options.Logger})
+	return cache.NewRemote(ring, &secretStore{client: client}, cache.RemoteOptions{Matching: cache.Exact, MissLifetime: options.MissLifetime, Logger: options.Logger})
 }
 
 // IsValidSecretName reports whether Secrets Manager accepts name as a secret name: 1-512 ASCII
@@ -126,12 +145,13 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 	// The value reaches the sink through the capture middleware; the output holds it blanked, so it
 	// isn't read here.
 	capture := &captureMiddleware{sink: sink}
+	defer capture.guard.End()
 	out, err := s.client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{SecretId: aws.String(name)}, capture.apply)
 	if err != nil {
 		if notFound := (*types.ResourceNotFoundException)(nil); errors.As(err, &notFound) {
 			return nil // missing: nothing handed over
 		}
-		return err
+		return printable.Error(err) // it quotes the server's message
 	}
 	if !capture.ran {
 		if out != nil {

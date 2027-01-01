@@ -557,19 +557,26 @@ way.
 On Windows the same 0.9.4 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL
 with none is refused. Once the signature and its pins have passed, the loader asks WinVerifyTrust
 once more, now checking revocation across the signing chain and allowed to fetch revocation data
-over the network. It refuses the library only when a certificate is definitely revoked; if
-revocation can't be determined (offline, no data), it loads. A host whose network silently drops
-traffic, rather than refusing it, may stall once, on the first load, until that lookup times out.
+over the network. It refuses the library only when a certificate is definitely revoked, or is in
+the machine's Untrusted Certificates store; if revocation can't be determined (offline, no data),
+it loads. A host whose network silently drops traffic, rather than refusing it, may stall once, on
+the first load, until that lookup times out.
 
 On Linux, before loading, the process's own dynamic linker is asked in list mode (`ld.so --list`,
 what `ldd` uses) where it would find every library `libhkdfguard.so.1` pulls in; each must pass the
 same ownership checks, so a dependency found somewhere writable is refused before any of its code
-runs. The Linux library is not content-pinned; verify a release with Sigstore/cosign
-(`gh attestation verify`) before installing it. It carries no version of its own either, so its
-0.9.4 floor is checked against the installed package's version: `libhkdfguard1` in dpkg's database
-(`/var/lib/dpkg/status`), or on an RPM distribution the `hkdfguard-libs` (SUSE: `libhkdfguard1`)
-package that owns the file, as `/usr/bin/rpm` reports it - run only if it passes the same path
-checks, with an environment of its own. A library neither records as installed is refused.
+runs. So must every folder on the executable's own `DT_RPATH`, if it has one and no `DT_RUNPATH`. The
+Linux library is not content-pinned; verify a release before installing it, naming the workflow and
+branch that must have built it: `gh attestation verify <file> --repo runsecure/hkdfguard-native-linux
+--signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml --source-ref
+refs/heads/main` (0.9.4 was released from its tag: use `--source-ref refs/tags/v0.9.4` for it). Its 0.9.4 floor is checked
+against the version the library states in an ELF note, which it has from 0.9.5 on, however it was
+installed: by a package, from the container overlay image or from the tarball. 0.9.4 has no note, so its
+installed package's version is used: `libhkdfguard1` in dpkg's database (`/var/lib/dpkg/status`), or on
+an RPM distribution the `hkdfguard-libs` (SUSE: `libhkdfguard1`) package that owns the file, as
+`/usr/bin/rpm` reports it - run only if it passes the same path checks, with an environment of its own.
+A library with neither is refused, and so is one without a note whose package is recorded as 0.9.5 or
+later, since it can't be that package's file.
 
 Any failed check returns an error wrapping `native.ErrUntrusted` (`native.ErrNotInstalled` when
 nothing is there, `native.ErrUnsupportedPlatform` without cgo or on an unsupported architecture);
@@ -704,6 +711,29 @@ Hand the DEK to the tool on **standard input** with `--dek-stdin`, never as a co
 or environment variable. Process listings, shell history, CI logs and crash reports capture those;
 a pipe is visible only to the two processes on either end.
 
+### `cryptoprovider/pipelineagent` (separate module)
+
+For a pipeline on Linux, a protector whose DEK never enters the Go process. It drives
+`hkdfguard-pipeline`, the native library's pipeline tool (0.9.5 or later): `Start` has the tool
+generate the DEK in an agent process, in locked memory, `Encrypt` sends it one value at a time, and
+`ExportSealed` has it seal the DEK, signed, to each host pinned in `hosts.toml`, and end. `Agent`
+implements `hkdfguard.PipelineValueEncryptor`, so every [pipeline writer](#pipeline-writers-pipeline-pipelineawssecretsmanager-pipelineazurekeyvault-pipelinegooglesecretmanager-pipelinehashicorpvault-separate-modules)
+takes one in place of a `managed.PipelineDataProtector`, and the values are the same.
+
+```go
+agent, err := pipelineagent.Start(ctx, pipelineagent.Options{
+	ServiceName: "com.company.orders", HostsFile: "deploy/hosts.toml",
+	KeyVersion: 3, Algorithm: hkdfguard.AES256GCM,
+})
+if err != nil { ... }
+defer agent.Close() // ends the agent, unless ExportSealed already has
+```
+
+Secret values still pass through Go, and each secret's name is an argument of the tool's, which other
+accounts on the machine may be able to read. Elsewhere than Linux, `Start` fails with
+`hkdfguard.ErrUnsupported`: use `managed.PipelineDataProtector`. [Deliver a DEK from a pipeline to a
+host](docs/how-to/deliver-a-dek.md#keep-the-dek-out-of-the-pipelines-process-linux) shows a whole run.
+
 ### `cache`
 
 Go port of `HkdfGuard.Cache` and `ProtectedCacheBase`: values encrypted under a `KeyRing` and bound
@@ -757,10 +787,10 @@ secrets, which are sets of keys, read `Options.DefaultKey` (`"value"`) for a nam
 
 | Module | `New` | Names | How the secret is kept out of Go strings |
 |---|---|---|---|
-| `cache/awssecretsmanager` | `New(client, ring, options)` - the application's `*secretsmanager.Client` | exact | a per-call middleware below the SDK's deserializer captures `SecretString`/`SecretBinary` from the raw body and hands the SDK a redacted copy; response-body logging is forced off for the call |
+| `cache/awssecretsmanager` | `New(client, ring, options)` - the application's `*secretsmanager.Client` | exact | a per-call middleware below the SDK's deserializer captures `SecretString`/`SecretBinary` from the raw body and hands the SDK a redacted copy; response-body logging is forced off for the call; a plain-http endpoint anywhere but loopback, or an HTTP client with `InsecureSkipVerify`, is refused |
 | `cache/azurekeyvault` | `New(vaultURL, credential, ring, options)` - builds its own `azsecrets.Client` from a copy of `Options.ClientOptions` | ignoring ASCII case | a per-retry pipeline policy reads the unbuffered body and hands the SDK a redacted copy; options that log bodies are refused |
 | `cache/googlesecretmanager` | `New(ctx, projectID, ring, options)` - a `*secretmanager.Client` of its own, built from `Options.ClientOptions` with its debug log discarded, closed by `Close` | exact | the payload is `[]byte`, zeroed once encrypted; a per-call gRPC codec zeroes gRPC's pooled receive buffers; CRC32C and the secret's name are checked |
-| `cache/hashicorpvault` | `New(client, ring, options)` - the application's `*api.Client` from `github.com/hashicorp/vault/api` | exact | raw reads (`ReadRawWithContext`) parsed straight into zeroed buffers; https only (http and `unix://` only on a loopback address - `localhost` only when it resolves to loopback alone), and the client must set `DisableRedirects` unless `Options.AllowRedirects`; its CA pool and client certificate only as `hashicorpvault.ConfigureTLS` loads them, each file (`VAULT_CACERT`, `VAULT_CAPATH`, `VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY`, or `TLSOptions`) through `securefile.ReadTrustedFile` with `TLSOptions.FileTrust` (`VAULT_CACERT_BYTES` and `TLSOptions.CACertPEM`, read from no file, are trusted as given); TLS 1.2 or later; a refused address is named without its credentials, query or fragment |
+| `cache/hashicorpvault` | `New(client, ring, options)` - the application's `*api.Client` from `github.com/hashicorp/vault/api` | exact | raw reads (`ReadRawWithContext`) parsed straight into zeroed buffers; https only (http and `unix://` only on a loopback address - `localhost` only when it resolves to loopback alone), and the client must set `DisableRedirects` unless `Options.AllowRedirects`; the address is checked again on each connection, so nothing is sent if `localhost` turns out to be elsewhere; its CA pool and client certificate only as `hashicorpvault.ConfigureTLS` loads them, each file (`VAULT_CACERT`, `VAULT_CAPATH`, `VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY`, or `TLSOptions`) through `securefile.ReadTrustedFile` with `TLSOptions.FileTrust` (`VAULT_CACERT_BYTES` and `TLSOptions.CACertPEM`, read from no file, are trusted as given); TLS 1.2 or later; a client whose address is plain http when `Options.RequireHTTPS` is set, a mount path (or version 1 secret path) holding `sys`, `auth` or `identity` unless `Options.AllowReservedMountSegments`, and a CA chosen by an environment variable unless `TLSOptions.AllowEnvironmentCA` are refused; a refused address is named without its credentials, query or fragment |
 
 Each is its own module so that only applications that use it depend on that SDK. What stays beyond
 reach is below the SDK - TLS and socket buffers - plus, for Vault, the token the client holds. See
@@ -807,7 +837,9 @@ with `.`, and not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM
 with or without an extension) (`filepersecret.IsValidName`), so it can't reach outside the folder
 or open something else. Any other name (for example `ConnectionStrings:Admin`), a missing or empty
 file and a missing folder all return 0, so the cache can sit in a `cache.Collection` beside other
-sources; a missing secret isn't remembered, so a file added later is found. A file over 64 KiB
+sources; a missing secret isn't remembered, so a file added later is found. Names match ignoring
+ASCII case on every platform, as values are bound: `DB-PASSWORD` finds the file `db-password`, on
+Linux too, and a folder holding both fails with `filepersecret.ErrAmbiguousName`. A file over 64 KiB
 (`filepersecret.MaxFileLength`) fails with `securefile.ErrTooLarge`, a value under a key version the
 ring doesn't hold with `hkdfguard.ErrKeyNotFound`, one not in the format with
 `dek.ErrInvalidFormat`; any other read failure is returned as `securefile` reports it. A cached
@@ -848,7 +880,8 @@ root module, `securefile` and `cache/filepersecret` (for its name rule).
 
 Go ports of `HkdfGuard.Pipeline` and its four store writers: the end of a provisioning pipeline,
 before the DEK reaches a host. A writer pulls a fixed list of secrets from a secret store, encrypts
-each at once with a `hkdfguard.PipelineDataProtector` (`managed.NewPipelineDataProtector`) bound
+each at once with a `hkdfguard.PipelineValueEncryptor` (a `managed.PipelineDataProtector`, or on Linux
+a `pipelineagent.Agent`, whose DEK never enters Go) bound
 to its file name, keeps only the ciphertext, and writes one file per secret - the folder layout
 `cache/filepersecret` reads at runtime - or one JSON file of them all (`WriteJSONSecrets`), the file
 `cache/jsonsecretsfile` reads. Each can also be written to an `io.Writer`, for a remote command's
@@ -864,7 +897,7 @@ protector, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(
 if err != nil { ... }
 defer protector.Close()
 writer, err := awssecretsmanager.New(secretsmanager.NewFromConfig(cfg), protector,
-	[]string{"prod/app#username", "prod/app#password", "prod/api-key"})
+	[]string{"prod/app#username", "prod/app#password", "prod/api-key"}, awssecretsmanager.Options{})
 if err != nil { ... }
 defer writer.Close()
 if err := writer.PullSecrets(ctx); err != nil { ... }
@@ -895,9 +928,9 @@ files is already there. See [Name the secrets](docs/how-to/deliver-a-dek.md#name
 
 | Module | Purpose |
 |---|---|
-| `pipeline` | `pipeline.New` returns a `*pipeline.Writer` (a `hkdfguard.SecretPipelineWriter`) over a `pipeline.SecretStore`: it takes secret names - `name` or `name#key` - reads each secret once however many of its keys are listed, encrypts every value bound to its file name (the rules above, and a file name `filepersecret.IsValidName` accepts; two differing only in case are refused), reports every missing value in one `*pipeline.MissingSecretsError` (`pipeline.ErrSecretNotFound`) after keeping the rest, keeps nothing when a read fails otherwise, and writes UTF-8 files without a BOM, replacing only its own unless `ReplaceExisting(false)` - or one JSON object of them all (`WriteJSONSecrets`: a member per file name, in ordinal order, laid out byte for byte as .NET's indented `Utf8JsonWriter` with relaxed escaping writes it, `\r\n` line endings on Windows and `\n` elsewhere, as .NET's `Environment.NewLine`), replacing the file. `WriteProtectedSecretFilesTo` and `WriteJSONSecretsTo` write a PAX tar of the files (one regular file per secret, ordinal order, mode 0644, modified now - GNU tar and bsdtar both read it) or the JSON to an `io.Writer`, flushed when it has `Flush() error` and left open; every write checks the context. A key's value is a string's text, or a number's, `true`'s or `false`'s JSON text; a JSON object holding a key twice, or a value that isn't UTF-8 text, is refused (`pipeline.ErrInvalidSecretData`). A store supplies only `IsValidName` and `ReadSecret`; `pipeline.ReadBody` reads a response body into a buffer zeroed by the caller. Depends on the root module and `cache/filepersecret` (for its file-name rule). |
-| `pipeline/hashicorpvault` | `New(client, protector, names, options)` over one KV engine, version 1 or 2, through the application's `*api.Client`: `path` or `path#key`, a name without a key reading `Options.DefaultKey` (`"value"`); raw reads parsed straight into zeroed buffers; https only (http and `unix://` only on a loopback address, `localhost` only when it resolves to loopback alone), and the client must set `DisableRedirects` unless `Options.AllowRedirects`; its CA pool and client certificate only as `hashicorpvault.ConfigureTLS` loads them, through `securefile`, and TLS 1.2 or later, as for the cache. Failures are `*hashicorpvault.Error` (`ErrVault`). |
-| `pipeline/awssecretsmanager` | `New(client, protector, names)` through the application's `*secretsmanager.Client`: `name` for the whole `SecretString`, `name#key` for a member of a key/value secret; a per-call middleware below the deserializer takes the body and hands the SDK `{}`, with response-body logging forced off; a `SecretBinary` is refused. |
+| `pipeline` | `pipeline.New` returns a `*pipeline.Writer` (a `hkdfguard.SecretPipelineWriter`) over a `pipeline.SecretStore`: it takes secret names - `name` or `name#key` - reads each secret once however many of its keys are listed, encrypts every value bound to its file name (the rules above, and a file name `filepersecret.IsValidName` accepts; two differing only in case are refused), reports every missing value in one `*pipeline.MissingSecretsError` (`pipeline.ErrSecretNotFound`) after keeping the rest - which it then refuses to write (`pipeline.ErrIncomplete`) unless `Options.AllowPartial` is set - keeps nothing when a read fails otherwise, and writes UTF-8 files without a BOM, replacing only its own unless `ReplaceExisting(false)` - or one JSON object of them all (`WriteJSONSecrets`: a member per file name, in ordinal order, laid out byte for byte as .NET's indented `Utf8JsonWriter` with relaxed escaping writes it, `\r\n` line endings on Windows and `\n` elsewhere, as .NET's `Environment.NewLine`), replacing the file. `WriteProtectedSecretFilesTo` and `WriteJSONSecretsTo` write a PAX tar of the files (one regular file per secret, ordinal order, mode 0644, modified now - GNU tar and bsdtar both read it) or the JSON to an `io.Writer`, flushed when it has `Flush() error` and left open; every write checks the context. A key's value is a string's text, or a number's, `true`'s or `false`'s JSON text; a JSON object holding a key twice, or a value that isn't UTF-8 text, is refused (`pipeline.ErrInvalidSecretData`). A store supplies only `IsValidName` and `ReadSecret`; `pipeline.ReadBody` reads a response body into a buffer zeroed by the caller. Depends on the root module and `cache/filepersecret` (for its file-name rule). |
+| `pipeline/hashicorpvault` | `New(client, protector, names, options)` over one KV engine, version 1 or 2, through the application's `*api.Client`: `path` or `path#key`, a name without a key reading `Options.DefaultKey` (`"value"`); raw reads parsed straight into zeroed buffers; https only (http and `unix://` only on a loopback address, `localhost` only when it resolves to loopback alone), and the client must set `DisableRedirects` unless `Options.AllowRedirects`; its CA pool and client certificate only as `hashicorpvault.ConfigureTLS` loads them, through `securefile`, TLS 1.2 or later, and `RequireHTTPS`, `AllowReservedMountSegments` and `AllowEnvironmentCA`, all as for the cache. Failures are `*hashicorpvault.Error` (`ErrVault`). |
+| `pipeline/awssecretsmanager` | `New(client, protector, names, options)` through the application's `*secretsmanager.Client`: `name` for the whole `SecretString`, `name#key` for a member of a key/value secret; a per-call middleware below the deserializer takes the body and hands the SDK `{}`, with response-body logging forced off; a `SecretBinary` is refused, as are a plain-http endpoint anywhere but loopback and an HTTP client with `InsecureSkipVerify`. |
 | `pipeline/azurekeyvault` | `New(vaultURL, credential, protector, names, options)` - its own `azsecrets.Client` from a copy of `Options.ClientOptions`: `name` or `name#key`; a per-retry policy reads the unbuffered body and hands the SDK `{}`; options that log bodies are refused. |
 | `pipeline/googlesecretmanager` | `New(ctx, projectID, protector, names, options)` through a `*secretmanager.Client` of its own, built from `Options.ClientOptions` with its debug log discarded and closed by `Close`: each secret's latest version, its CRC32C and name checked (`ErrInvalidResponse`), the payload encrypted straight from the decoded `[]byte` and zeroed, as are gRPC's receive buffers. |
 
@@ -934,7 +967,8 @@ inside any provider's values are resolved too, unless that provider is marked va
 (`AddValuesOnlyValueProvider`, `AddValuesOnlyProtectedCache` or `configurationresolver.ValuesOnly`).
 `configurationresolver.NewResolvingProtectedCacheCollection` is a
 `ProtectedReadOnlyCache` over several sources that resolves a value holding items on its first
-lookup, from those same sources, and keeps the result encrypted under the key ring until
+lookup - when it comes from a source added with `AddTemplateSource`; one added with `Add` is
+answered exactly as stored - from those same sources, and keeps the result encrypted under the key ring until
 `Invalidate` or `Clear`. See
 [Resolve configuration templates from protected caches](docs/how-to/resolve-configuration-templates.md).
 
@@ -1003,7 +1037,8 @@ clock is `LoaderOptions.Now`.
   what OpenSSL 3, .NET and Windows write. Legacy RC2/RC4 files (`openssl -legacy`), public-key
   PKCS#12 contents and the PBMAC1 MAC are refused with `ErrUnsupported`. A PKCS#12 file given a
   password must be protected by it: one with no integrity MAC (`openssl pkcs12 -nomac`), or whose
-  key isn't encrypted (`-keypbe NONE`), is refused with `ErrInvalidFile`. A file key is wiped on
+  key isn't encrypted (`-keypbe NONE`), is refused with `ErrInvalidFile`, and so is an iteration count
+  below 2,000, the lowest any mainstream tool writes: a lower one makes the password quicker to guess. A file key is wiped on
   `Close` as far as Go lets it be reached: `crypto/rsa` and `crypto/ecdsa` keep precomputed copies
   of their own until the garbage collector frees them.
 - **Every file is a trusted file.** The PKCS#12 file, the PEM certificate and key, and the Linux
@@ -1056,11 +1091,13 @@ a disk image a desktop user mounted under `/run/media`, whose files can show as 
 network filesystem missing from the list.
 
 `securefile.KeyFileTrust` names who besides administrators is trusted (Windows SIDs, Unix uids and
-gids); its zero value, `securefile.AdministratorsOnly()`, trusts no one else. Who may *read* a file
-isn't checked unless `KeyFileTrustOptions.RequirePrivateSecrets` is set: then a secret file
-(`ParseTrustedFile` - a PEM private key, a PKCS#12 file, a Vault client key) that anyone but the
-administrators, the trusted principals, the process's own account and
-`SecretReaderUnixGroupIDs` / `SecretReaderWindowsPrincipals` may read is refused. A refusal is a
+gids); its zero value, `securefile.AdministratorsOnly()`, trusts no one else. A secret
+file (`ParseTrustedFile` - a PEM private key, a PKCS#12 file, a Vault client key) is also refused if
+anyone but the administrators, the trusted principals, the process's own account and
+`SecretReaderUnixGroupIDs` / `SecretReaderWindowsPrincipals` may *read* it.
+`KeyFileTrustOptions.AllowSharedSecrets` turns that off, but never for a private key no password
+protects, or a Vault client key. `securefile.MakePrivateFolder` creates a folder to write into,
+checking each folder on the way before making anything in it. A refusal is a
 `*securefile.KeyFileError`, matchable with `errors.Is` against `fs.ErrNotExist`, `fs.ErrPermission`
 (`securefile.ErrUntrusted` for a location that isn't trusted), `securefile.ErrTooLarge` (a file
 over its limit) or `securefile.ErrBusy`. On Windows any account that may read a file can hold it
@@ -1074,7 +1111,7 @@ so keep files the service depends on unreadable by untrusted accounts there. It 
 The end-to-end tests that cross module boundaries - a pipeline encrypting configuration and
 delivering its DEK with `hkdfguard wrap`, the application reading it back through the native
 library, native ephemeral keys protecting values and the cache - the port of the .NET native
-integration tests. It is a module of its own so the published modules never depend on each other;
+integration tests - and, on Linux, a `pipelineagent.Agent` against the real `hkdfguard-pipeline`. It is a module of its own so the published modules never depend on each other;
 it is never tagged. `integration/configurationresolver`, inside its folder, is a separate,
 published module.
 
@@ -1151,6 +1188,18 @@ keychain dialog in a logged-in session - click "Always Allow" - and with status 
 no UI. The tests fail with a message saying so after 60 seconds rather than hang; this is a
 property of the native library, shared with the .NET port.
 
+### Pipeline agent tests
+
+`cryptoprovider/pipelineagent` is tested end to end against the real `hkdfguard-pipeline`, on Linux.
+The tests need no installed library or provisioned service, only a checkout of
+`hkdfguard-native-linux` and Rust to build it with:
+
+```sh
+scripts/check-pipeline-agent.sh ../hkdfguard-native-linux
+```
+
+### Secret-store tests
+
 The secret-store caches have integration tests of their own against real stores
 (`HKDFGUARD_TEST_AWS_*`, `HKDFGUARD_TEST_AZURE_*`, `HKDFGUARD_TEST_GOOGLE_*`,
 `HKDFGUARD_TEST_VAULT_*`), skipped unless their variables are set.
@@ -1167,9 +1216,13 @@ names no test secrets and holds no AWS, Azure, Google or Vault credentials. So a
 certificate store or keychain: each runs only when its `HKDFGUARD_TEST_*` variable asks. No
 secrets, no write permissions.
 
+A second job runs `scripts/check-pipeline-agent.sh` against a commit of `hkdfguard-native-linux`
+pinned in `build.yml`. Nothing moves that commit automatically: when `hkdfguard-pipeline` changes,
+update it there, so that CI tests the agent against the new tool.
+
 A Go module is released by its tag alone: the Go module proxy serves the tagged source, so there
-is nothing to pack, sign or push to a feed. The seventeen published modules - the root,
-`securefile`, `cryptoprovider/managed`, `native`, the six `cache/...` modules, `pipeline` and its
+is nothing to pack, sign or push to a feed. The eighteen published modules - the root,
+`securefile`, `cryptoprovider/managed`, `cryptoprovider/pipelineagent`, `native`, the six `cache/...` modules, `pipeline` and its
 four store writers, `integration/configurationresolver` and `options/certificate` - share one
 version and are tagged together, at the same commit. `scripts/tag-release.sh` does it: set
 `VERSION` in it, and run it with no arguments, as often as needed. Each run works out from
@@ -1202,7 +1255,9 @@ The **Release** workflow (`release.yml`) runs for each tag:
 3. **publish**, in the `release` environment: downloads the module zip from the tagged source as
    the module proxy builds it (`go mod download` from git, so nested modules are left out, as the
    proxy leaves them out), attests its build provenance
-   (`gh attestation verify <file> --repo runsecure/hkdfguard-go`), and creates the GitHub Release
+   (`gh attestation verify <file> --repo runsecure/hkdfguard-go --signer-workflow
+   runsecure/hkdfguard-go/.github/workflows/release.yml --source-ref refs/tags/<tag>`; `--repo`
+   alone would accept what any workflow there attested, on any branch), and creates the GitHub Release
    with the zip, its SHA-256 and its `h1:` hash - the hash `go.sum` records, so you can compare
    what you downloaded with what was attested. Versions `0.x`, and any with a pre-release suffix
    (`v1.2.0-rc.1`), are published as GitHub pre-releases.

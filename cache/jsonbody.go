@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/secretjson"
@@ -60,6 +61,15 @@ func CaptureJSONKeys(body io.Reader, sink *SecretSink, objectPath []string) erro
 	return err
 }
 
+// CaptureJSONKeysRequiring is CaptureJSONKeys, refusing with ErrInvalidSecretData a body that holds
+// no object at requiredObject's member names - the envelope every success response from the real
+// store has, such as ["data", "metadata"] for Vault's KV version 2 - rather than reading it as a
+// secret with no keys.
+func CaptureJSONKeysRequiring(body io.Reader, sink *SecretSink, objectPath, requiredObject []string) error {
+	_, err := capture(body, objectPath, &captureTarget{sink: sink, required: requiredObject})
+	return err
+}
+
 // captureTarget is what one capture looks for - a text (and base64) property, or, with no text
 // property, every member as a key - and what it has found so far.
 type captureTarget struct {
@@ -67,6 +77,7 @@ type captureTarget struct {
 	sink         *SecretSink
 	secrets      [][2]int // the offsets of every secret value's token, its quotes included
 	keys         map[string]struct{}
+	required     []string // the member names of an object the body must hold; nil for none
 	handedOver   bool
 	err          error
 }
@@ -88,6 +99,10 @@ func capture(body io.Reader, objectPath []string, t *captureTarget) ([]byte, err
 	if !secretjson.IsObject(buffer) {
 		// Never quoting where it failed: that byte may be in the secret.
 		return nil, fmt.Errorf("%w: the response body isn't a JSON object", ErrInvalidSecretData)
+	}
+	if !secretjson.HasObject(buffer, t.required) {
+		// Member names of the store's envelope, not of the secret.
+		return nil, fmt.Errorf("%w: the response body has no '%s' object", ErrInvalidSecretData, strings.Join(t.required, "."))
 	}
 	t.keys = map[string]struct{}{}
 	readObject(buffer, secretjson.SkipSpace(buffer, 0), objectPath, t)

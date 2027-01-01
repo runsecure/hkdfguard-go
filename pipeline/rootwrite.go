@@ -8,13 +8,15 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+
+	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
 // openFolderRoot creates folder if it doesn't exist and opens it as an os.Root, so every file
-// written through it stays inside it. The folder path itself is the caller's: a link along it is
-// followed, as it is for any path the deployment names.
+// written through it stays inside it. It refuses a folder anyone but this user and root could change,
+// or swap for another (securefile.MakePrivateFolder): whoever could would replace what is written.
 func openFolderRoot(folder string) (*os.Root, error) {
-	if err := os.MkdirAll(folder, folderMode); err != nil {
+	if err := securefile.MakePrivateFolder(folder, folderMode); err != nil {
 		return nil, err
 	}
 	return os.OpenRoot(folder)
@@ -84,7 +86,7 @@ func writeInRoot(root *os.Root, name string, data []byte, replace bool) (err err
 		return statErr
 	}
 
-	temporary, err := temporaryName(name)
+	temporary, err := temporaryName()
 	if err != nil {
 		return err
 	}
@@ -156,12 +158,13 @@ func placeNew(root *os.Root, temporary, name string, data []byte, mode os.FileMo
 	return err
 }
 
-// temporaryName is a name, beside name, that no other writer and no secret's file has: '.', name,
-// and 16 random hex digits.
-func temporaryName(name string) (string, error) {
-	random := make([]byte, 8)
+// temporaryName is a name that no other writer and no secret's file has: '.' and 32 random hex
+// digits. It isn't built from the final file's name: at up to 255 characters, the longest a file name
+// may be, that would leave no room for the rest, and the write would fail partway through a run.
+func temporaryName() (string, error) {
+	random := make([]byte, 16)
 	if _, err := rand.Read(random); err != nil {
 		return "", err
 	}
-	return "." + name + "." + hex.EncodeToString(random) + ".tmp", nil
+	return "." + hex.EncodeToString(random) + ".tmp", nil
 }

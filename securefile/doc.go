@@ -49,16 +49,16 @@
 // The path itself must be chosen by an administrator - in configuration, or a deployment's
 // environment - never taken from a user. The checks above say whether the file at a path is
 // trusted, not whether the path is the right one, and on Linux the filesystem check is a list of
-// remote types: any type it doesn't name counts as local. A disk image a desktop user has
-// mounted (udisks, under /run/media/<user>), say, keeps the ownership written in it, so its files
-// can show as root's; and a network filesystem missing from the list (BeeGFS, OCFS2) passes as
-// local. Neither matters for a path an administrator chose.
+// remote types: any type it doesn't name counts as local. A disk image a desktop user has mounted
+// (udisks, under /run/media/<user>), say, keeps the ownership written in it, so its files can show
+// as root's; and a network filesystem missing from the list passes as local. Neither matters for a
+// path an administrator chose.
 //
-// Who may read a file is not checked by default: the rules are about who could have written it.
-// KeyFileTrustOptions.RequirePrivateSecrets also refuses a secret file - one ParseTrustedFile reads,
-// such as a private key - that anyone but the administrators, the trusted principals, this
-// process's account and the secret reader groups may read: by the mode, an ACL entry, or on
-// Windows a DACL entry granting read.
+// The rules above are about who could have written a file. A secret file - one ParseTrustedFile
+// reads, such as a private key - is also refused, unless KeyFileTrustOptions.AllowSharedSecrets is
+// set, when it is one that anyone but the administrators, the trusted principals, this process's
+// account and the secret reader groups may read: by the mode, an ACL entry, or on Windows a DACL
+// entry granting read.
 //
 // A refusal is a *KeyFileError, matchable with errors.Is against fs.ErrNotExist, fs.ErrPermission
 // (a location that isn't trusted matches both ErrUntrusted and fs.ErrPermission), ErrTooLarge (a

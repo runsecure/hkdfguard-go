@@ -87,9 +87,9 @@ func readOnlyACL(namedUser uint32) []byte {
 	return value
 }
 
-// Under RequirePrivateSecrets, a named ACL entry letting another user read a secret file refuses
+// A named ACL entry letting another user read a secret file refuses
 // it, though its mode shows only the mask; one naming this process's own account is accepted.
-func TestParseUnix_RequirePrivateSecrets_RefusesAnACLEntryLettingAnotherUserRead(t *testing.T) {
+func TestParseUnix_RefusesAnACLEntryLettingAnotherUserRead(t *testing.T) {
 	path := filepath.Join(keyFileDirectory(t), "key.pem")
 	writeUnixKeyFile(t, path, []byte("secret"), 0o600)
 	var status unix.Stat_t

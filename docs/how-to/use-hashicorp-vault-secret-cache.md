@@ -99,14 +99,16 @@ go get github.com/runsecure/hkdfguard-go github.com/runsecure/hkdfguard-go/cache
 > `cache/hashicorpvault`).
 
 ```go
-config := api.DefaultConfig() // VAULT_ADDR, VAULT_CACERT, VAULT_NAMESPACE, ... from the environment
+config := api.DefaultConfig() // VAULT_ADDR, VAULT_NAMESPACE, ... from the environment
 if config.Error != nil {
 	log.Fatal(config.Error)
 }
 config.DisableRedirects = true // or VAULT_DISABLE_REDIRECTS=true
-// VAULT_CACERT, VAULT_CAPATH, VAULT_CLIENT_CERT and VAULT_CLIENT_KEY, read again through securefile.
-// deployers is a securefile.KeyFileTrust naming the account that deploys them.
-if err := hashicorpvault.ConfigureTLS(ctx, config, hashicorpvault.TLSOptions{FileTrust: deployers}); err != nil {
+// deployers is a securefile.KeyFileTrust naming the account that deploys the file.
+if err := hashicorpvault.ConfigureTLS(ctx, config, hashicorpvault.TLSOptions{
+	CACert:    "/etc/orders/vault-ca.pem", // leave out to use the system's CAs
+	FileTrust: deployers,
+}); err != nil {
 	log.Fatal(err)
 }
 client, err := api.NewClient(config) // VAULT_TOKEN, if set
@@ -139,7 +141,10 @@ when a value may be long.
   follows them too; `api.DefaultConfig`'s returns `http.ErrUseLastResponse`, so keep it if you
   replace the `HttpClient`. Vault's standbys forward requests to the active node themselves, so
   with redirects disabled a redirect is answered as an error. Set `Options.AllowRedirects` only if
-  every address a redirect could lead to may see the token.
+  every address a redirect could lead to may see the token. From a plain-http loopback address (a
+  local listener), a redirect may then lead to an https address on any host, but to a plain-http one
+  only on loopback. A client that follows redirects is also refused while `SSL_CERT_FILE` or
+  `SSL_CERT_DIR` is set, whatever its address, as an https client is (see [TLS files](#tls-files)).
 - **A client that lets DNS choose the host.** With `VAULT_SRV_LOOKUP` set (`Config.SRVLookup`) and
   no port in the address, HashiCorp's client sends each request to whatever host a DNS SRV record
   names, and verifies the server's certificate against that name. Give the address its port, or
@@ -147,11 +152,19 @@ when a value may be long.
 - **An address that would expose the token.** It must be https, except on a loopback address (a
   local Vault Agent or dev server), and must not hold credentials, a query or a fragment. A
   loopback address is a loopback IP address, or `localhost` only when every address it resolves to
-  is loopback; prefer the IP address, since the name is resolved again when the client connects.
+  is loopback. Each connection is checked again, and nothing is sent on one that isn't to loopback.
+  Set `Options.RequireHTTPS` to refuse http there too: any local account can listen on the port while
+  the Vault Agent is down, and be sent the token.
   The refusal names the address by scheme, host and path only, never quoting credentials,
   a query or a fragment it may hold. A Unix
   socket (`unix:///run/vault-agent.sock`, a Vault Agent listener) is accepted: the token never
   leaves the host, and the socket's file permissions decide who can listen on it.
+- **A mount path that could be Vault's own API.** One whose first segment is `sys`, `auth` or `identity`
+  always is; one with such a segment later on (`admin/sys`) is if what comes before is a namespace.
+  For an engine that really is mounted at such a path, set `Options.AllowReservedMountSegments`. With a
+  version 1 engine a secret's path is held to the same rule, and a lookup of one that breaks it
+  fails with an error matching `ErrInvalidArgument`, without a call to Vault. It isn't reported as
+  missing, since a `cache.Collection` would then answer with a later source's value.
 - A mount path that isn't a Vault path, a default key that isn't a key, or a KV version that
   isn't `V1` or `V2`.
 
@@ -166,11 +179,16 @@ the principals `TLSOptions.FileTrust` names could have written or replaced - the
 folder above it.
 
 - It reads `TLSOptions.CACert`, `CACertPEM` (in memory, no file) or `CAPath`, in that order, and
-  `ClientCert` with `ClientKey`; any left empty come from `VAULT_CACERT`, `VAULT_CACERT_BYTES`,
-  `VAULT_CAPATH`, `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`. With no CA, the system's roots verify
-  Vault.
+  `ClientCert` with `ClientKey`; those two, left empty, come from `VAULT_CLIENT_CERT` and
+  `VAULT_CLIENT_KEY`. With no CA, the system's roots verify Vault.
+- **The environment doesn't choose the CA unless you let it.** With no CA in `TLSOptions`,
+  `ConfigureTLS` fails if `VAULT_CACERT`, `VAULT_CACERT_BYTES`, `VAULT_CAPATH`, `SSL_CERT_FILE` or
+  `SSL_CERT_DIR` is set: whoever set it could intercept the token. Set
+  `TLSOptions.AllowEnvironmentCA` to use it, which logs a warning naming the variable to
+  `TLSOptions.Logger` (event 4, `CertificateAuthoritiesFromEnvironment`). `New` refuses an https client under `SSL_CERT_FILE` or `SSL_CERT_DIR` likewise.
+- The client key is always refused if other accounts can read it, whatever `FileTrust` allows.
 - `CACertPEM` and `VAULT_CACERT_BYTES` are trusted as given: no file is read, so there is nothing
-  for `FileTrust` to check, and whoever can set them already controls the process. Prefer
+  for `FileTrust` to check. Prefer
   `CACert` where the CA lives in a file, so its location is checked.
 - It raises the transport's minimum TLS version to 1.2 if it is lower or unset, and keeps a higher
   one. `hashicorpvault.New` refuses a client with an explicit minimum below TLS 1.2.
@@ -221,8 +239,9 @@ What can't be zeroed:
 - **A secret that's missing, or a key it doesn't hold, is read again on every lookup.** Neither is
   remembered, so a secret created later is found.
 - **Only KV.** Dynamic secrets (database credentials, leases) aren't read.
-- **An error response's body is read whole by the Vault client.** The cache can't cap it without
-  changing your client, so reach Vault over a path you trust and bound each lookup with
+- **At most 64 KiB of an error response is read.** `New` sees to it through the client's `CheckRetry`,
+  so it holds for every request that client makes; your own `CheckRetry` still decides. Calling
+  `SetCheckRetry` after `New` removes the limit. Bound how long a lookup takes with
   `api.Config.Timeout` or the lookup's context.
 - **Only Vault's own 404 means "missing".** A 404 whose body isn't Vault's answer for an empty path
   (`{"errors":[]}`, or a deleted KV version 2 secret's metadata) - a gateway's, or another
@@ -252,6 +271,7 @@ policy retries (by default 412, 429, 5xx other than 501, and lost connections).
 | `sends it through a proxy` (`ErrInvalidArgument`) | The address is plain http, and `VAULT_PROXY_ADDR`, `VAULT_HTTP_PROXY` or the client's own `Transport.Proxy` would send its requests, token included, through a proxy | Unset the proxy for this client, or use https or a Unix socket |
 | `looks its host up in DNS SRV records` (`ErrInvalidArgument`) | `VAULT_SRV_LOOKUP` is set and the address has no port | Add the port to the address, or unset `VAULT_SRV_LOOKUP` |
 | `couldn't read ... from Vault` | Vault couldn't be reached, even after the client's retries | Check the network path, and `api.Config.Timeout` |
+| `would choose the CA` (`ErrInvalidArgument`) | `VAULT_CACERT`, `SSL_CERT_FILE` or the like is set | Name the CA in `TLSOptions`, or set `AllowEnvironmentCA` |
 | A value you expected returns 0 | The path or key differs in case, the key holds `null`, an object or an array, or the name isn't a Vault path | Step 1 |
 
 ## Run the integration tests

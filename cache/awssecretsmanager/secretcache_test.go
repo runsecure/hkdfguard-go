@@ -3,10 +3,13 @@ package awssecretsmanager
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/aws/smithy-go"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -152,7 +155,7 @@ func TestAKeyValueSecret_IsCachedWholeAndByKey_FromOneCall_AndTheSdkNeverSeesIt(
 	}
 	missing(t, c, "prod/app#port") // another secret
 
-	wantGets(t, fake, "prod/App", "prod/app", "prod/app")
+	wantGets(t, fake, "prod/App", "prod/app")
 	if out := client.outputs[0]; aws.ToString(out.SecretString) != "" {
 		t.Fatalf("the output holds the secret: %q", aws.ToString(out.SecretString))
 	}
@@ -202,8 +205,21 @@ func TestNamesDifferingOnlyInCase_AreDifferentSecrets_AndDifferentEntries(t *tes
 	wantGets(t, fake, "prod/Db", "prod/db", "PROD/DB")
 }
 
-func TestAMissingSecret_IsReportedMissing_AndIsLookedUpAgainUntilItExists(t *testing.T) {
+func TestAMissingSecret_IsReportedMissing_AndIsRememberedForAWhile(t *testing.T) {
 	c, fake := newCache(t)
+
+	missing(t, c, "later")
+	fake.setString("later", "now here")
+	missing(t, c, "later")
+	wantGets(t, fake, "later")
+}
+
+func TestAMissingSecret_IsLookedUpAgainUntilItExists_WhenMissesArentRemembered(t *testing.T) {
+	fake := newFakeSecretsManager(t)
+	c, err := New(fake.client(), newRing(t), Options{MissLifetime: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if n, err := c.Decrypt(t.Context(), "later", make([]byte, 16)); n != 0 || err != nil {
 		t.Fatalf("%d, %v; want 0, nil", n, err)
@@ -579,5 +595,73 @@ func TestAResponseForAnotherSecret_IsRefused_AndNothingIsCached(t *testing.T) {
 				t.Fatalf("after: %q, %v; want the secret fetched again", result[:n], err)
 			}
 		})
+	}
+}
+
+// wrappedClient hides the client it hands every call on to, so New can't see its options.
+type wrappedClient struct{ Client }
+
+// readItem makes one read of "item" and returns how it failed.
+func readItem(t *testing.T, client Client) error {
+	t.Helper()
+	c, err := New(client, newRing(t), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = c.MaxDecryptedLength(t.Context(), "item")
+	return err
+}
+
+// A secret comes back in an answer TLS alone protects: plain http is taken on loopback only, in New where
+// the client shows its endpoint, and on the request itself where it doesn't.
+func TestAPlainHTTPEndpoint_IsRefused_UnlessItIsLoopback(t *testing.T) {
+	fake := newFakeSecretsManager(t)
+	fake.setString("item", "s3cret")
+	at := func(endpoint string) *secretsmanager.Client {
+		return fake.client(func(o *secretsmanager.Options) { o.BaseEndpoint = &endpoint })
+	}
+	remote := at("http://secretsmanager.example.com")
+	if _, err := New(remote, newRing(t), Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "isn't https") {
+		t.Errorf("New: %v; want ErrInvalidArgument", err)
+	}
+	if err := readItem(t, wrappedClient{remote}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "isn't https") {
+		t.Errorf("a read: %v; want ErrInvalidArgument", err)
+	}
+	if got := fake.getNames(); len(got) != 0 {
+		t.Errorf("sent %q", got)
+	}
+	for _, endpoint := range []string{"http://127.0.0.1:4566", "https://secretsmanager.example.com"} {
+		if err := readItem(t, at(endpoint)); err != nil {
+			t.Errorf("%s: %v", endpoint, err)
+		}
+	}
+}
+
+func TestAClientThatDoesntVerifyTLS_IsRefused(t *testing.T) {
+	client := newFakeSecretsManager(t).client(func(o *secretsmanager.Options) {
+		o.HTTPClient = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	})
+	if _, err := New(client, newRing(t), Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "InsecureSkipVerify") {
+		t.Errorf("New: %v; want ErrInvalidArgument", err)
+	}
+	if err := readItem(t, wrappedClient{client}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "InsecureSkipVerify") {
+		t.Errorf("a read: %v; want ErrInvalidArgument", err)
+	}
+}
+
+// refusingClient answers with an error of the service's own.
+type refusingClient struct{ message string }
+
+func (c refusingClient) GetSecretValue(context.Context, *secretsmanager.GetSecretValueInput, ...func(*secretsmanager.Options)) (*secretsmanager.GetSecretValueOutput, error) {
+	return nil, &smithy.GenericAPIError{Code: "AccessDeniedException", Message: c.message}
+}
+
+func TestTheServicesErrorText_IsEscaped_AndCut(t *testing.T) {
+	err := readItem(t, refusingClient{"denied\nlevel=ERROR forged \x1b[2J" + strings.Repeat("x", 100_000)})
+	if err == nil || strings.ContainsAny(err.Error(), "\n\x1b") || !strings.Contains(err.Error(), "denied") || len(err.Error()) > 3000 {
+		t.Errorf("got %.300q", err)
+	}
+	if refused := (*smithy.GenericAPIError)(nil); !errors.As(err, &refused) || refused.Code != "AccessDeniedException" {
+		t.Errorf("got %T; want it to wrap the SDK's error", err)
 	}
 }

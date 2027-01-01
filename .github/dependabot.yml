@@ -21,6 +21,7 @@ updates:
       - /cache/hashicorpvault
       - /cache/jsonsecretsfile
       - /cryptoprovider/managed
+      - /cryptoprovider/pipelineagent
       - /integration
       - /integration/configurationresolver
       - /native

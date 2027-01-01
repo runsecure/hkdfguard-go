@@ -18,6 +18,7 @@ import (
 	"github.com/runsecure/hkdfguard-go/cache/filepersecret"
 	"github.com/runsecure/hkdfguard-go/diagnostics"
 	"github.com/runsecure/hkdfguard-go/internal/cachevalue"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
@@ -128,14 +129,14 @@ func (c *Cache) Decrypt(ctx context.Context, name string, result []byte) (int, e
 	telemetry := diagnostics.Cache
 	ctx, span := telemetry.Start(ctx, diagnostics.SpanCacheDecrypt)
 	defer span.End()
-	if telemetry.SensitiveLoggingEnabled() {
-		telemetry.LogSensitiveOperation(span, diagnostics.SpanCacheDecrypt, diagnostics.AttrName.String(name))
-		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCacheDecrypt, name)
-	}
+	telemetry.LogSensitiveOperation(span, diagnostics.SpanCacheDecrypt, diagnostics.AttrName.String(name))
 
 	n, err := c.decrypt(ctx, name, result)
 	if err != nil {
 		diagnostics.RecordError(span, loggedError(err, name))
+	} else if telemetry.SensitiveLoggingEnabled() {
+		// Only once it has: a record that says "completed" must not precede the outcome.
+		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCacheDecrypt, name)
 	}
 	return n, err
 }
@@ -201,10 +202,7 @@ func (c *Cache) load(ctx context.Context) (*map[string]*hkdfguard.KeyTrackingVal
 	telemetry := diagnostics.Cache
 	ctx, span := telemetry.Start(ctx, diagnostics.SpanCachePopulate)
 	defer span.End()
-	if telemetry.SensitiveLoggingEnabled() {
-		telemetry.LogSensitiveOperation(span, diagnostics.SpanCachePopulate, diagnostics.AttrName.String(c.filePath))
-		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCachePopulate, c.filePath)
-	}
+	telemetry.LogSensitiveOperation(span, diagnostics.SpanCachePopulate, diagnostics.AttrName.String(c.filePath))
 
 	values, err := c.readValues(ctx)
 	if err != nil {
@@ -213,6 +211,9 @@ func (c *Cache) load(ctx context.Context) (*map[string]*hkdfguard.KeyTrackingVal
 		diagnostics.OperationFailed(ctx, c.logger, diagnostics.SpanCachePopulate, logged)
 		cachevalue.RecordPopulate(ctx, diagnostics.ResultError)
 		return nil, err
+	}
+	if telemetry.SensitiveLoggingEnabled() {
+		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCachePopulate, c.filePath)
 	}
 	if values == nil {
 		cachevalue.RecordPopulate(ctx, diagnostics.ResultNotFound)
@@ -318,7 +319,7 @@ func (c *Cache) parse(ctx context.Context, contents []byte) ([]member, error) {
 }
 
 func (c *Cache) invalid(format string, args ...any) error {
-	return fmt.Errorf("%w: the secrets file '%s' %s", ErrInvalidData, c.filePath, fmt.Sprintf(format, args...))
+	return fmt.Errorf("%w: the secrets file '%s' %s", ErrInvalidData, printable.Text(c.filePath), printable.Text(fmt.Sprintf(format, args...)))
 }
 
 // invalidMember is c.invalid for a failure about the member named name, which its message quotes:
@@ -341,7 +342,7 @@ func (e *memberError) Unwrap() error { return e.err }
 func loggedError(err error, names ...string) error {
 	var member *memberError
 	if errors.As(err, &member) {
-		names = append(names, member.name)
+		names = append(names, member.name, printable.Text(member.name)) // as the message quotes it
 	}
 	return diagnostics.Cache.LoggedError(err, names...)
 }

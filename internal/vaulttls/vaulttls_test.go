@@ -258,8 +258,8 @@ func TestInstall_RaisesTheMinimumVersionToTLS12_AndKeepsAHigherOne(t *testing.T)
 	}
 }
 
-// The client's private key is read through readKey - the secret read, which a trust's
-// RequirePrivateSecrets holds to who may read it - and every other file through read.
+// The client's private key is read through readKey - the secret read, which is held to who may
+// read it - and every other file through read.
 func TestInstall_ReadsTheClientKeyThroughTheKeyReader_AndNothingElse(t *testing.T) {
 	ca, _ := pemPair(t, "ca")
 	certificate, key := pemPair(t, "client")
@@ -277,5 +277,59 @@ func TestInstall_ReadsTheClientKeyThroughTheKeyReader_AndNothingElse(t *testing.
 	keys = &memoryReader{files: keys.files, refuses: map[string]error{"/k.pem": refused}}
 	if err := Install(defaultTransport(), settings, files.Read, keys.Read); !errors.Is(err, refused) {
 		t.Fatalf("got %v; want the key reader's refusal", err)
+	}
+}
+
+func TestEnvironmentCA_NamesTheVariableThatWouldChooseTheCA(t *testing.T) {
+	for _, name := range []string{EnvCACert, EnvCACertBytes, EnvCAPath, EnvSystemCertFile, EnvSystemCertDir} {
+		getenv := func(asked string) string {
+			if asked == name {
+				return "/ca"
+			}
+			return ""
+		}
+		if got := (Settings{}).EnvironmentCA(getenv); got != name {
+			t.Errorf("%s: %q", name, got)
+		}
+		for _, settings := range []Settings{{CACert: "/mine"}, {CACertPEM: []byte("mine")}, {CAPath: "/mine"}} {
+			if got := settings.EnvironmentCA(getenv); got != "" {
+				t.Errorf("%s, with a CA named: %q", name, got)
+			}
+		}
+	}
+	if got := (Settings{}).EnvironmentCA(func(string) string { return "" }); got != "" {
+		t.Errorf("none set: %q", got)
+	}
+}
+
+func TestCheckEnvironmentRoots_RefusesRootsTheEnvironmentChose_UnlessAllowed(t *testing.T) {
+	set := func(name string) string {
+		if name == EnvSystemCertFile {
+			return "/ca.pem"
+		}
+		return ""
+	}
+	client := func(settings Settings) *http.Client {
+		t.Helper()
+		transport := &http.Transport{}
+		if err := Install(transport, settings, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Client{Transport: transport}
+	}
+	own := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool()}}}
+	for name, tc := range map[string]struct {
+		client  *http.Client
+		refused bool
+	}{
+		"the default transport": {nil, true}, "installed": {client(Settings{}), true},
+		"allowed": {client(Settings{AllowEnvironmentRoots: true}), false}, "its own CA": {own, false},
+	} {
+		if reason := CheckEnvironmentRoots(tc.client, "ConfigureTLS", set); (reason != "") != tc.refused || tc.refused && !strings.Contains(reason, EnvSystemCertFile) {
+			t.Errorf("%s: %q", name, reason)
+		}
+	}
+	if reason := CheckEnvironmentRoots(nil, "ConfigureTLS", func(string) string { return "" }); reason != "" {
+		t.Errorf("none set: %q", reason)
 	}
 }

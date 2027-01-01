@@ -28,24 +28,28 @@ type KeyFileTrustOptions struct {
 	// by others is refused whatever is listed.
 	UnixGroupIDs []uint32
 
-	// RequirePrivateSecrets also refuses a secret file - one read through ParseTrustedFile, as a PEM
-	// private key, a PKCS#12 file and a Vault client key are - that anyone but these may read: root
-	// and the Windows administrators, the trusted principals above, the account this process runs
-	// as, and the reader groups below. On Linux and macOS a file readable by others is refused, a
-	// group-readable one unless its group is root's (gid 0), a trusted group or a reader group, and
-	// an ACL entry letting a user or group read it unless they are one of these; on Windows, an
-	// entry granting read to anyone else. Off by default: a deployment that leaves keys readable
-	// by others keeps working until it turns this on. ReadTrustedFile, for contents that aren't
-	// secret, never checks who may read.
-	RequirePrivateSecrets bool
+	// AllowSharedSecrets lets a secret file - one read through ParseTrustedFile, as a PEM private key,
+	// a PKCS#12 file and a Vault client key are - be read whoever else may read it. By default one is
+	// refused that anyone but these may read: root and the Windows administrators, the trusted
+	// principals above, the account this process runs as, and the reader groups below. On Linux and
+	// macOS that is a file readable by others, a group-readable one unless its group is root's (gid 0),
+	// a trusted group or a reader group, and one with an ACL entry letting any other user or group read
+	// it; on Windows, one with an entry granting read to anyone else.
+	//
+	// Prefer naming the group the service reads its key through. Set this only for a file whose secret
+	// is encrypted under a strong password: whoever reads the file can try passwords against it
+	// offline. This module's callers ignore it for a private key no password protects
+	// (KeyFileTrust.WithoutSharedSecrets). ReadTrustedFile, for contents that aren't secret, never
+	// checks who may read.
+	AllowSharedSecrets bool
 
-	// SecretReaderUnixGroupIDs are Linux and macOS group ids that may read a secret file under
-	// RequirePrivateSecrets without being trusted to write it: the group the service reads its key
-	// through, as in root:app 0640.
+	// SecretReaderUnixGroupIDs are Linux and macOS group ids that may read a secret file
+	// without being trusted to write it: the group the service reads its key through, as in root:app
+	// 0640.
 	SecretReaderUnixGroupIDs []uint32
 
 	// SecretReaderWindowsPrincipals are Windows security identifiers that may read a secret file
-	// under RequirePrivateSecrets without being trusted to write it, such as a group the service's
+	// without being trusted to write it, such as a group the service's
 	// account is in. The service's own account needn't be listed. A group every account (or a whole
 	// class of them) is in is refused (ErrInvalidTrust), as for WindowsPrincipals.
 	SecretReaderWindowsPrincipals []string
@@ -69,7 +73,7 @@ type KeyFileTrust struct {
 	windowsPrincipals       []string
 	unixUserIDs             []uint32
 	unixGroupIDs            []uint32
-	requirePrivateSecrets   bool
+	allowSharedSecrets      bool
 	secretReaderUnixGroups  []uint32
 	secretReaderWindowsSIDs []string
 }
@@ -91,7 +95,7 @@ func NewKeyFileTrust(options KeyFileTrustOptions) KeyFileTrust {
 		unixUserIDs:       slices.Clone(options.UnixUserIDs),
 		unixGroupIDs:      slices.Clone(options.UnixGroupIDs),
 
-		requirePrivateSecrets:   options.RequirePrivateSecrets,
+		allowSharedSecrets:      options.AllowSharedSecrets,
 		secretReaderUnixGroups:  slices.Clone(options.SecretReaderUnixGroupIDs),
 		secretReaderWindowsSIDs: slices.Clone(options.SecretReaderWindowsPrincipals),
 	}
@@ -106,9 +110,16 @@ func (t KeyFileTrust) UnixUserIDs() []uint32 { return slices.Clone(t.unixUserIDs
 // UnixGroupIDs returns a copy of the trusted Linux and macOS group ids.
 func (t KeyFileTrust) UnixGroupIDs() []uint32 { return slices.Clone(t.unixGroupIDs) }
 
-// RequirePrivateSecrets reports whether a secret file anyone but the trusted principals, this
-// process's account and the reader groups may read is refused (KeyFileTrustOptions).
-func (t KeyFileTrust) RequirePrivateSecrets() bool { return t.requirePrivateSecrets }
+// AllowSharedSecrets reports whether a secret file is read even if someone other than the trusted
+// principals, this process's account and the reader groups may read it (KeyFileTrustOptions).
+func (t KeyFileTrust) AllowSharedSecrets() bool { return t.allowSharedSecrets }
+
+// WithoutSharedSecrets is t with AllowSharedSecrets off: the trust to read a secret with that nothing
+// else protects, such as an unencrypted private key.
+func (t KeyFileTrust) WithoutSharedSecrets() KeyFileTrust {
+	t.allowSharedSecrets = false
+	return t
+}
 
 // SecretReaderUnixGroupIDs returns a copy of the Linux and macOS groups that may read a secret file.
 func (t KeyFileTrust) SecretReaderUnixGroupIDs() []uint32 {

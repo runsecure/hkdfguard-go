@@ -27,7 +27,13 @@ import (
 // The most iterations one key derivation may ask for, and a whole file all its derivations: a
 // file can't make loading it take minutes. Generous beside what tools write (OpenSSL 2048,
 // Windows 2000-10000, .NET's PBES2 default 100000 and its loader's 600000 cap).
+//
+// minIterations is the fewest a derivation from a password may ask for: what Windows and .NET write
+// by default, the lowest count of any mainstream tool. Whoever can read a file can try passwords
+// against it, and a file weakened to a count of 1 makes that a thousand times faster. It is no
+// count that makes a guessable password safe.
 const (
+	minIterations      = 2_000
 	maxIterations      = 1_000_000
 	maxTotalIterations = 4_000_000
 )
@@ -98,10 +104,15 @@ func prfFor(oid asn1.ObjectIdentifier) (func() hash.Hash, bool) {
 // that runs chains chains - PBKDF2 one per block of the PRF's output it derives, PKCS#12's one per
 // block of the hash's, and once each for a key and its IV - costs iterations × chains, so the
 // budget bounds the work done, not the count the file states.
-type iterationBudget struct{ spent int }
+//
+// passwordless is set for a file read with no password, whose counts protect nothing: any will do.
+type iterationBudget struct {
+	spent        int
+	passwordless bool
+}
 
 func (b *iterationBudget) spend(iterations, chains int) error {
-	if iterations < 1 || iterations > maxIterations || chains < 1 || b.spent+iterations*chains > maxTotalIterations {
+	if iterations < 1 || iterations < minIterations && !b.passwordless || iterations > maxIterations || chains < 1 || b.spent+iterations*chains > maxTotalIterations {
 		return errIterationsOutOfRange
 	}
 	b.spent += iterations * chains
@@ -403,7 +414,7 @@ func decryptPBE(algorithm pkix.AlgorithmIdentifier, password, ciphertext []byte,
 	}
 	plaintext := make([]byte, len(ciphertext))
 	// Decrypt-only: PBES2 and PKCS#12 PBE define CBC with PKCS#7 padding, so reading these files
-	// requires it. The input is a local file, so there is no padding oracle to query.
+	// requires it. A failure here looks like every other failure to decrypt, so it is no padding oracle.
 	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plaintext, ciphertext) // NOSONAR go:S5542 - decrypting an existing file in its standard format
 
 	// PKCS#7 padding, checked whole.

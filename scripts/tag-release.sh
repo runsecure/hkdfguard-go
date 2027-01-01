@@ -39,6 +39,7 @@ MODULES=(
     .
     securefile
     cryptoprovider/managed
+    cryptoprovider/pipelineagent
     native
     cache/awssecretsmanager
     cache/azurekeyvault
@@ -60,6 +61,10 @@ REQUIRES_BRANCH="release/${VERSION}-requires"
 cd "$(dirname "$0")/.."
 
 die() { echo "error: $*" >&2; exit 1; }
+
+# GitHub's main and develop, by their full names: git takes the short origin/main for a tag of that
+# name first, if someone pushed one.
+readonly ORIGIN_MAIN=refs/remotes/origin/main ORIGIN_DEVELOP=refs/remotes/origin/develop
 
 [[ ${VERSION} =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "VERSION '${VERSION}' is not vMAJOR.MINOR.PATCH[-suffix]"
 
@@ -105,10 +110,11 @@ successful_ci_runs() {
         response="$(gh api "${query}")" || die "could not look up CI runs for $1 with gh"
     else
         command -v curl >/dev/null || die "neither gh nor curl is installed, so CI can't be checked"
-        local auth=()
-        [[ -z ${GITHUB_TOKEN:-} ]] || auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-        # HTTPS only, redirects included, so the token is never sent in the clear.
-        response="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/${query}")" ||
+        local auth=""
+        [[ -z ${GITHUB_TOKEN:-} ]] || auth="Authorization: Bearer ${GITHUB_TOKEN}"
+        # HTTPS only, redirects included, so the token is never sent in the clear. It goes to curl on its
+        # standard input: every account on this machine can read a running command's arguments.
+        response="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H @- -H "Accept: application/vnd.github+json" "https://api.github.com/${query}" <<<"${auth}")" ||
             die "could not look up CI runs for $1 (install and sign in to gh, or set GITHUB_TOKEN for a private repository)"
     fi
     local count
@@ -129,16 +135,19 @@ require_ci_passed() {
 release_signers() {
     local file
     file="$(mktemp)"
-    git show origin/main:.github/release-signers > "${file}" || { rm -f "${file}"; die "origin/main has no .github/release-signers"; }
+    git show "${ORIGIN_MAIN}":.github/release-signers > "${file}" || { rm -f "${file}"; die "origin/main has no .github/release-signers"; }
     echo "${file}"
 }
 
 # require_signed_tag refuses a tag that isn't an annotated tag, for itself, signed by a key in the
-# signers file $2 - what release.yml checks.
+# signers file $2 - what release.yml checks. git picks the verifier from the signature itself, not from
+# gpg.format, so an OpenPGP or X.509 signature by any key this machine's keyring trusts would pass too:
+# their programs are replaced with one that always fails, leaving SSH signatures and the signers file.
 require_signed_tag() {
     [[ $(git cat-file -t "refs/tags/$1") == tag ]] || die "local tag $1 is not an annotated, signed tag; delete it (git tag -d $1) and run this again"
     [[ $(git cat-file tag "refs/tags/$1" | sed -n '/^$/q; s/^tag //p') == "$1" ]] || die "local tag $1 is a tag object for another tag; delete it (git tag -d $1)"
-    git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$2" verify-tag "$1" >/dev/null 2>&1 ||
+    git -c gpg.format=ssh -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false \
+        -c gpg.ssh.allowedSignersFile="$2" verify-tag "$1" >/dev/null 2>&1 ||
         die "tag $1 is not signed by a key main's .github/release-signers lists; delete it (git tag -d $1), set git's user.signingkey to a listed key, and run this again"
 }
 
@@ -149,14 +158,14 @@ checkout_main() {
         echo "switching to main"
         git switch -q main || die "could not switch to main"
     fi
-    git merge -q --ff-only origin/main || die "local main has commits origin/main doesn't; reconcile it with origin/main first"
-    [[ $(git rev-parse HEAD) == $(git rev-parse origin/main) ]] || die "main is not at origin/main"
+    git merge -q --ff-only "${ORIGIN_MAIN}" || die "local main has commits origin/main doesn't; reconcile it with origin/main first"
+    [[ $(git rev-parse HEAD) == $(git rev-parse "${ORIGIN_MAIN}") ]] || die "main is not at origin/main"
 }
 
 # prepare_requires is step 1: the requirement change, on its own branch off develop.
 prepare_requires() {
     echo "main's go.mod files don't all require ${VERSION} yet."
-    if [[ -z $(stale_requires origin/develop) ]]; then
+    if [[ -z $(stale_requires "${ORIGIN_DEVELOP}") ]]; then
         echo "develop already has that change: merge develop into main, then run this again."
         exit 0
     fi
@@ -169,7 +178,7 @@ prepare_requires() {
     command -v go >/dev/null || die "go is not on PATH (export PATH=\"\$PATH:/usr/local/go/bin\")"
 
     echo "Creating ${REQUIRES_BRANCH} from origin/develop."
-    git switch -q -c "${REQUIRES_BRANCH}" origin/develop
+    git switch -q -c "${REQUIRES_BRANCH}" "${ORIGIN_DEVELOP}"
     git ls-files '*go.mod' | while read -r gomod; do
         # -i.bak and then removing the backup works with both BSD (macOS) and GNU sed.
         sed -i.bak -E "s#(github\.com/runsecure/hkdfguard-go(/[a-z0-9/]+)?) v[0-9][^ ]*#\1 ${VERSION}#" "${gomod}"
@@ -266,7 +275,7 @@ tag_and_push() {
     [[ $# == 0 ]] || die "takes no arguments: it releases ${VERSION} (edit VERSION at the top of scripts/tag-release.sh to change it)"
     require_clean_tree
     git fetch -q origin main develop
-    if [[ -n $(stale_requires origin/main) ]]; then
+    if [[ -n $(stale_requires "${ORIGIN_MAIN}") ]]; then
         prepare_requires
     else
         tag_and_push

@@ -12,7 +12,7 @@
 //	cfg, err := config.LoadDefaultConfig(ctx) // credentials (IRSA or EKS Pod Identity on EKS), region, retries
 //	if err != nil { ... }
 //	writer, err := awssecretsmanager.New(secretsmanager.NewFromConfig(cfg), protector,
-//		[]string{"prod/app#username", "prod/app#password", "prod/api-key"})
+//		[]string{"prod/app#username", "prod/app#password", "prod/api-key"}, awssecretsmanager.Options{})
 //	if err != nil { ... }
 //	if err := writer.PullSecrets(ctx); err != nil { ... }
 //	if err := writer.WriteProtectedSecretFiles(`C:\HkdfGuardSecrets\myapp`); err != nil { ... }

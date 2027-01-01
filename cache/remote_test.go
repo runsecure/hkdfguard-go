@@ -102,8 +102,7 @@ func TestRemoteCache_OneFetchCachesTheWholeValueAndEveryKey(t *testing.T) {
 			t.Errorf("%s: a null, object or array member was cached", name)
 		}
 	}
-	// One fetch for every key above, plus one each for the three keys the secret doesn't hold:
-	// a missing key isn't remembered.
+	// One fetch for every key above, plus one each for the three keys the secret doesn't hold.
 	if n := secrets.fetched.Load(); n != 4 {
 		t.Errorf("fetched %d times, want 4", n)
 	}
@@ -189,26 +188,124 @@ func TestRemoteCache_DefaultKey_IsReadForANameWithoutOne(t *testing.T) {
 	if got, _ := get(t, c, "myapp/db#password"); got != "p" {
 		t.Errorf("myapp/db#password: got %q", got)
 	}
-	if _, err := NewRemote(newRingOnly(t), secrets, RemoteOptions{DefaultKey: "a b"}); !errors.Is(err, ErrInvalidKey) {
-		t.Errorf("an invalid default key: %v", err)
+	if _, err := NewRemote(newRingOnly(t), secrets, RemoteOptions{DefaultKey: "a\nb"}); !errors.Is(err, ErrInvalidKey) || strings.Contains(err.Error(), "\n") {
+		t.Errorf("an invalid default key: %q", err)
 	}
 }
 
-func TestRemoteCache_AMissingSecret_IsNotRemembered(t *testing.T) {
+// manualClock times c's misses by a clock that only advance moves.
+func manualClock(c *RemoteCache) (advance func(time.Duration)) {
+	now := time.Unix(0, 0)
+	c.misses.now = func() time.Time { return now }
+	return func(d time.Duration) { now = now.Add(d) }
+}
+
+func requireAbsent(t *testing.T, c *RemoteCache, name string) {
+	t.Helper()
+	if n, err := c.Decrypt(bg, name, make([]byte, 64)); n != 0 || err != nil {
+		t.Fatalf("Decrypt(%q): %d, %v; want 0, nil", name, n, err)
+	}
+	if _, ok, err := c.MaxDecryptedLength(bg, name); ok || err != nil {
+		t.Fatalf("MaxDecryptedLength(%q): %v, %v; want false, nil", name, ok, err)
+	}
+}
+
+func requireFetches(t *testing.T, secrets *fakeSecrets, want int32) {
+	t.Helper()
+	if n := secrets.fetched.Load(); n != want {
+		t.Fatalf("fetched %d times; want %d", n, want)
+	}
+}
+
+func TestRemoteCache_AMissingSecret_IsRememberedForItsLifetime_ThenFetchedAgain(t *testing.T) {
 	secrets := &fakeSecrets{values: map[string]string{}}
 	c := newRemote(t, secrets, RemoteOptions{})
+	advance := manualClock(c)
 
-	for range 2 {
-		if _, ok := get(t, c, "later"); ok {
-			t.Fatal("found a missing secret")
-		}
-	}
-	secrets.values["later"] = "now"
-	if got, _ := get(t, c, "later"); got != "now" {
+	requireAbsent(t, c, "later")
+	secrets.values["later"] = "now here"
+
+	// Within the lifetime, a lookup is answered missing without calling the store.
+	advance(DefaultMissLifetime - time.Second)
+	requireAbsent(t, c, "later")
+	requireFetches(t, secrets, 1)
+
+	// Past it, the secret created meanwhile is found, and the miss is forgotten.
+	advance(time.Second)
+	if got, _ := get(t, c, "later"); got != "now here" {
 		t.Errorf("got %q", got)
 	}
-	if n := secrets.fetched.Load(); n != 3 {
-		t.Errorf("fetched %d times", n)
+	requireFetches(t, secrets, 2)
+	if n := len(c.misses.at); n != 0 {
+		t.Errorf("%d misses remembered", n)
+	}
+}
+
+func TestRemoteCache_AMissingKey_IsRemembered_AndAFetchThatFindsItForgetsIt(t *testing.T) {
+	secrets := &fakeSecrets{values: map[string]string{"s": `{"a":"1"}`}}
+	c := newRemote(t, secrets, RemoteOptions{})
+	manualClock(c)
+
+	requireAbsent(t, c, "s#b")
+	requireAbsent(t, c, "s#b")
+	requireFetches(t, secrets, 1)
+
+	// Another missing key fetches the secret again, and finds the remembered one too.
+	secrets.values["s"] = `{"a":"1","b":"2"}`
+	requireAbsent(t, c, "s#c")
+	if got, _ := get(t, c, "s#b"); got != "2" {
+		t.Errorf("s#b: got %q", got)
+	}
+	requireFetches(t, secrets, 2)
+}
+
+func TestRemoteCache_ANegativeMissLifetime_RemembersNothing(t *testing.T) {
+	secrets := &fakeSecrets{}
+	c := newRemote(t, secrets, RemoteOptions{MissLifetime: -1})
+
+	requireAbsent(t, c, "later")
+	requireFetches(t, secrets, 2)
+	if n := len(c.misses.at); n != 0 {
+		t.Errorf("%d misses remembered", n)
+	}
+}
+
+func TestRemoteCache_MissLifetime_DefaultsToFiveSeconds_AndIsAtMostAnHour(t *testing.T) {
+	if got := newRemote(t, &fakeSecrets{}, RemoteOptions{}).misses.lifetime; got != 5*time.Second {
+		t.Errorf("the default is %v", got)
+	}
+	if got := newRemote(t, &fakeSecrets{}, RemoteOptions{MissLifetime: time.Hour}).misses.lifetime; got != time.Hour {
+		t.Errorf("an hour became %v", got)
+	}
+	if _, err := NewRemote(newRingOnly(t), &fakeSecrets{}, RemoteOptions{MissLifetime: time.Hour + 1}); !errors.Is(err, ErrInvalidMissLifetime) {
+		t.Errorf("over an hour: %v", err)
+	}
+}
+
+func TestRemoteCache_RememberedMisses_AreBounded(t *testing.T) {
+	secrets := &fakeSecrets{}
+	c := newRemote(t, secrets, RemoteOptions{})
+	advance := manualClock(c)
+
+	for i := range MaxRememberedMisses + 10 {
+		if _, err := c.Decrypt(bg, fmt.Sprintf("absent-%d", i), make([]byte, 16)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(c.misses.at); n != MaxRememberedMisses {
+		t.Fatalf("%d misses remembered", n)
+	}
+
+	// Past the bound, a miss isn't remembered: it is fetched again.
+	before := secrets.fetched.Load()
+	requireAbsent(t, c, fmt.Sprintf("absent-%d", MaxRememberedMisses+5))
+	requireFetches(t, secrets, before+2)
+
+	// Once the remembered ones expire, room is made again.
+	advance(DefaultMissLifetime)
+	requireAbsent(t, c, "absent-new")
+	if n := len(c.misses.at); n != 1 {
+		t.Errorf("%d misses remembered", n)
 	}
 }
 
@@ -221,6 +318,7 @@ func TestRemoteCache_AFailedFetch_ReturnsItsErrorAndCachesNothing(t *testing.T) 
 		t.Fatalf("got %v", err)
 	}
 	secrets.err = nil
+	// A failure isn't remembered as a miss: the next lookup fetches.
 	if got, _ := get(t, c, "s"); got != "v" {
 		t.Errorf("got %q", got)
 	}
@@ -457,7 +555,7 @@ func TestSecretSink_AnInvalidKeysError_NamesItOnlyWithSensitiveLogging(t *testin
 		diagnostics.Cache.SetSensitiveLogging(sensitive)
 		var keyErr error
 		c, _ := NewRemote(newRingOnly(t), storeFunc(func(_ context.Context, _ string, sink *SecretSink) error {
-			keyErr = sink.SetKeyBytes("p@ss word", []byte("x"))
+			keyErr = sink.SetKeyBytes("p@ss\nword", []byte("x"))
 			return nil
 		}), RemoteOptions{})
 		get(t, c, "s")
@@ -465,8 +563,11 @@ func TestSecretSink_AnInvalidKeysError_NamesItOnlyWithSensitiveLogging(t *testin
 		if !errors.Is(keyErr, ErrInvalidKey) {
 			t.Fatalf("got %v", keyErr)
 		}
-		if named := strings.Contains(keyErr.Error(), "p@ss word"); named != sensitive {
+		if named := strings.Contains(keyErr.Error(), `p@ss\nword`); named != sensitive {
 			t.Fatalf("sensitive logging %v: %q names the key: %v", sensitive, keyErr, named)
+		}
+		if strings.Contains(keyErr.Error(), "\n") {
+			t.Fatalf("not escaped: %q", keyErr)
 		}
 	}
 }

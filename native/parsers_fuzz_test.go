@@ -73,6 +73,18 @@ func FuzzDpkgStatus(f *testing.F) {
 	})
 }
 
+func FuzzVersionNote(f *testing.F) {
+	f.Add(noteELF(4, versionNote("0.9.5")))
+	f.Add(noteELF(8, elfNote(8, "GNU\x00", 5, make([]byte, 16))))
+	f.Fuzz(func(t *testing.T, image []byte) {
+		if version, found, err := parseVersionNote(image); err == nil && found {
+			_ = linuxRequireStatedVersion(linuxTestLibrary, version)
+		} else if found || version != "" {
+			t.Fatalf("a refused or missing note gave %q", version)
+		}
+	})
+}
+
 func FuzzPackageVersionText(f *testing.F) {
 	for _, seed := range []string{"0.9.4", "1:0.9.4-1", "0.9.4~rc1", "65535.65535.65535+b1", "0.9", "", "hkdfguard-libs 0.9.4\n"} {
 		f.Add(seed)

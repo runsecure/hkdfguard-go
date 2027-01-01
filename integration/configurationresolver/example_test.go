@@ -121,7 +121,7 @@ func ExampleResolvingProtectedCacheCollection() {
 	if err != nil {
 		panic(err)
 	}
-	secrets.Add(local).
+	secrets.AddTemplateSource(local).
 		AddValueProvider(configurationresolver.ValueProviderBase{ByteValueProvider: settings{"db-host": "db.internal"}})
 
 	maxLength, _, err := secrets.MaxDecryptedLength(ctx, "orders.connection-string")

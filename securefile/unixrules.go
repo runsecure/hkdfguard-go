@@ -91,8 +91,8 @@ type unixFilesystem struct {
 const linuxFuseMagic = 0x65735546
 
 // linuxRemoteFilesystems are the statfs f_type values (linux/magic.h, and the out-of-tree drivers'
-// own) of filesystems whose files another machine holds: network filesystems, and the folders a
-// virtual machine shares with its host.
+// own) of filesystems whose files another machine holds or can write: network filesystems, disks
+// several machines share (OCFS2, GFS2), and the folders a virtual machine shares with its host.
 var linuxRemoteFilesystems = map[uint32]string{
 	0x6969:     "nfs",
 	0x517b:     "smb",
@@ -108,6 +108,15 @@ var linuxRemoteFilesystems = map[uint32]string{
 	0x47504653: "gpfs",
 	0x786f4256: "vboxsf",
 	0xbacbacbc: "vmhgfs",
+	0x19830326: "beegfs",
+	0x7461636f: "ocfs2",
+	0x01161970: "gfs2",
+	0x20030528: "orangefs",
+	0xaad7aaea: "panfs",
+	0xbeefdead: "snfs", // Quantum StorNext
+	0x61636673: "acfs",
+	0x013111a8: "ibrix",
+	0x7c7c6673: "prl_fs",    // Parallels Desktop's shared folders
 	0x6a656a63: "fakeowner", // Docker Desktop's share of a host folder (statfs on its bind mounts)
 	// virtiofs has no magic of its own: it reports FUSE_SUPER_MAGIC, and is refused as FUSE whose
 	// mount names no serving user.
@@ -229,6 +238,9 @@ const (
 	groupWrite = 0o020
 	// otherWrite is S_IWOTH: writable by every other user.
 	otherWrite = 0o002
+	// stickyBit is S_ISVTX: in a directory, only an entry's owner (or the directory's) may rename or
+	// remove it.
+	stickyBit = 0o1000
 	// groupRead is S_IRGRP: readable by the file's group (with a Linux ACL, its mask).
 	groupRead = 0o040
 	// otherRead is S_IROTH: readable by every other user.
@@ -268,6 +280,62 @@ type unixReadLinkFunc func(path string) (target string, ok bool, err error)
 // directory on it is missing, and to ErrUntrusted when a component is not trusted or the path isn't
 // a regular file; an error wrapping fs.ErrInvalid when path is not absolute.
 func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, readLink unixReadLinkFunc) (string, unixFileStatus, error) {
+	return resolveTrustedAs(path, unixRegularFile, trust, getStatus, readLink)
+}
+
+// verifyPrivateFolder fails, with an error wrapping ErrUntrusted, unless the folder at path - absolute
+// and clean - is one only effectiveUser and root can change. It must be owned by one of them,
+// writable by neither its group nor others, with no ACL entry letting anyone else write it, and not a
+// symbolic link: the files would go wherever it points. Every folder above it is held to the same
+// rule, but for a root-owned sticky one (/tmp), where nobody else can rename or remove what the user
+// owns; and a symbolic link on the way is followed only if one of them owns it. Nobody else can then
+// swap the folder, or one above it, between this check and the writes that follow it.
+//
+// The filesystem's kind isn't checked, as resolveTrusted checks it: what is written is ciphertext,
+// which a reader checks again where it is deployed.
+func verifyPrivateFolder(path string, effectiveUser uint32, getStatus unixStatusFunc, readLink unixReadLinkFunc) error {
+	status, found, err := getStatus(path)
+	if err != nil {
+		return err
+	}
+	if found && status.fileType == unixSymbolicLink {
+		return untrustedUnix(path, "it is a symbolic link; write to the folder itself")
+	}
+	resolved, err := resolvePrivateParent(path, effectiveUser, getStatus, readLink)
+	if err != nil {
+		return err
+	}
+	// The folder itself has no sticky allowance: it is where the files go.
+	status, found, err = getStatus(resolved)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return keyFileError(fs.ErrNotExist, path, "'%s' was not found.", path)
+	}
+	status.filesystem = unixFilesystem{}
+	return requireTrusted(resolved, status, NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{effectiveUser}}), path)
+}
+
+// resolvePrivateParent resolves the folder at path - absolute and clean - failing as
+// verifyPrivateFolder does unless it and every folder above it meet the rule for a folder above the one
+// written into: a root-owned sticky one passes, and a link is followed if root or effectiveUser owns it.
+func resolvePrivateParent(path string, effectiveUser uint32, getStatus unixStatusFunc, readLink unixReadLinkFunc) (string, error) {
+	trust := NewKeyFileTrust(KeyFileTrustOptions{UnixUserIDs: []uint32{effectiveUser}})
+	resolved, _, err := resolveTrustedAs(path, unixDirectory, trust, func(p string) (unixFileStatus, bool, error) {
+		status, found, err := getStatus(p)
+		status.filesystem = unixFilesystem{}
+		if status.fileType == unixDirectory && status.ownerID == 0 && status.mode&stickyBit != 0 {
+			status.mode &^= groupWrite | otherWrite
+			status.aclWriters = nil
+		}
+		return status, found, err
+	}, readLink)
+	return resolved, err
+}
+
+// resolveTrustedAs is resolveTrusted for a path that must resolve to a wanted: a file or a directory.
+func resolveTrustedAs(path string, wanted unixFileType, trust KeyFileTrust, getStatus unixStatusFunc, readLink unixReadLinkFunc) (string, unixFileStatus, error) {
 	var none unixFileStatus
 	if !strings.HasPrefix(path, "/") {
 		return "", none, fmt.Errorf("securefile: '%s' is not an absolute path: %w", path, fs.ErrInvalid)
@@ -355,8 +423,8 @@ func resolveTrusted(path string, trust KeyFileTrust, getStatus unixStatusFunc, r
 		resolvedStatus = status
 	}
 
-	if resolvedType != unixRegularFile {
-		return "", none, untrustedUnix(path, "it resolves to '%s', which is not a regular file", resolved)
+	if resolvedType != wanted {
+		return "", none, untrustedUnix(path, "it resolves to '%s', which is not a %s", resolved, wanted)
 	}
 	return resolved, resolvedStatus, nil
 }
@@ -421,7 +489,7 @@ func requireSameFile(checked, opened unixFileStatus, resolved, path string) erro
 	return nil
 }
 
-// requirePrivate refuses a secret file, under KeyFileTrust.RequirePrivateSecrets, that anyone but
+// requirePrivate refuses a secret file that anyone but
 // root, a trusted user, the account this process runs as (processUID), or a group
 // mayReadSecretAsGroup accepts may read: by the mode's other or group read bits, or an ACL entry in
 // readers. status is the opened file's (fstat). On Linux the group bits of a file with an ACL are
@@ -445,12 +513,11 @@ func requirePrivate(status unixFileStatus, readers []aclWriter, trust KeyFileTru
 	return nil
 }
 
-// unreadableRequired is the refusal of a secret file others may read, under
-// KeyFileTrust.RequirePrivateSecrets.
+// unreadableRequired is the refusal of a secret file others may read.
 func unreadableRequired(path, format string, args ...any) *KeyFileError {
 	return keyFileError(ErrUntrusted, path,
 		"'%s' is not private: %s. Make it readable only by its owner, root, and the group the service reads it through "+
-			"(KeyFileTrustOptions.SecretReaderUnixGroupIDs), or turn off RequirePrivateSecrets.", path, fmt.Sprintf(format, args...))
+			"(KeyFileTrustOptions.SecretReaderUnixGroupIDs), or, if a strong password protects it, set AllowSharedSecrets.", path, fmt.Sprintf(format, args...))
 }
 
 // untrustedUnix is the refusal of a file - a key file, or one ReadTrustedFile reads - whose location

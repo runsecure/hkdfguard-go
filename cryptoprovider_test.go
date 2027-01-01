@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/runsecure/hkdfguard-go"
@@ -112,5 +113,15 @@ func TestEncodeDecodeValue_RoundTrip_AndRefusesNonCanonical(t *testing.T) {
 	}
 	if _, ok := hkdfguard.DecodeValue([]byte("AAAA"), make([]byte, 2)); ok {
 		t.Error("DecodeValue accepted a destination too small")
+	}
+}
+
+func TestUnknownConfigurationNames_AreQuotedEscaped(t *testing.T) {
+	_, algorithm := hkdfguard.ParseAeadAlgorithm("a\nb")
+	_, storage := hkdfguard.ParseEphemeralKeyStorage("a\nb")
+	for _, err := range []error{algorithm, storage} {
+		if err == nil || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), `'a\nb'`) {
+			t.Errorf("got %q", err)
+		}
 	}
 }

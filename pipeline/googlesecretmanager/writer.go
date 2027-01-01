@@ -10,12 +10,15 @@ import (
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"github.com/googleapis/gax-go/v2"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
+	httptransport "google.golang.org/api/transport/http"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/gsmcheck"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -45,6 +48,10 @@ type Options struct {
 	// a REST response is a JSON body the client decodes out of the writer's reach, while over gRPC
 	// the buffer the response arrived in is zeroed.
 	REST bool
+
+	// AllowPartial lets the secrets a pull found be written when it found no value for some of the
+	// others; see pipeline.Options.
+	AllowPartial bool
 }
 
 // newClient makes the Secret Manager client New uses: gRPC unless rest, with options, and a logger
@@ -53,9 +60,31 @@ type Options struct {
 func newClient(ctx context.Context, rest bool, options []option.ClientOption) (*secretmanager.Client, error) {
 	options = append(slices.Clone(options), option.WithLogger(slog.New(slog.DiscardHandler)))
 	if rest {
-		return secretmanager.NewRESTClient(ctx, options...)
+		return newRESTClient(ctx, options)
 	}
 	return secretmanager.NewClient(ctx, options...)
+}
+
+// newRESTClient is secretmanager.NewRESTClient with every answer limited in size (see
+// gsmcheck.LimitResponses), which no option of the SDK's does. So the HTTP client is made here, as
+// NewRESTClient makes it - its default options first, which it doesn't export - and given to
+// NewRESTClient with the endpoint alone: the other options are already in it, and some are refused
+// beside option.WithHTTPClient. An HTTP client among options is copied, not changed.
+func newRESTClient(ctx context.Context, options []option.ClientOption) (*secretmanager.Client, error) {
+	httpClient, endpoint, err := httptransport.NewClient(ctx, append([]option.ClientOption{
+		internaloption.WithDefaultEndpoint("https://secretmanager.googleapis.com"),
+		internaloption.WithDefaultEndpointTemplate("https://secretmanager.UNIVERSE_DOMAIN"),
+		internaloption.WithDefaultMTLSEndpoint("https://secretmanager.mtls.googleapis.com"),
+		internaloption.WithDefaultUniverseDomain("googleapis.com"),
+		internaloption.WithDefaultAudience("https://secretmanager.googleapis.com/"),
+		internaloption.WithDefaultScopes(secretmanager.DefaultAuthScopes()...),
+		internaloption.EnableNewAuthLibrary(),
+	}, options...)...)
+	if err != nil {
+		return nil, err
+	}
+	return secretmanager.NewRESTClient(ctx, option.WithEndpoint(endpoint),
+		option.WithHTTPClient(gsmcheck.LimitResponses(httpClient)), option.WithLogger(slog.New(slog.DiscardHandler)))
 }
 
 // New returns a *pipeline.Writer pulling secretNames from one Google Cloud project's Secret Manager
@@ -103,15 +132,16 @@ func newClient(ctx context.Context, rest bool, options []option.ClientOption) (*
 // (pipeline.Writer.Close) to close the client. The protector is the caller's: the writer never
 // closes it. New makes no call to Secret Manager.
 //
-// It fails with ErrInvalidArgument when projectID is empty or holds anything but ASCII letters,
-// digits, hyphens, dots and colons - it is spliced into every resource name, so nothing that could
-// change the path is allowed; matching pipeline.ErrInvalidArgument too, when pipeline.New refuses
+// It fails with ErrInvalidArgument when projectID isn't a project number, a project ID
+// (lowercase ASCII letters, digits and hyphens, starting with a letter and not ending with a
+// hyphen) or a legacy domain-scoped ID such as "example.com:my-project" - it is spliced into every
+// resource name, so nothing that could change the path is allowed; matching pipeline.ErrInvalidArgument too, when pipeline.New refuses
 // the protector or secretNames: no protector, no names, an ID Secret Manager can't hold (see
 // IsValidSecretName) with a key after '#' if any, one whose file name cache/filepersecret can't
 // read, or two with the same file name in any case; and with the SDK's error when it can't make the
 // client (no Application Default Credentials, say). The arguments are checked before the client is
 // made.
-func New(ctx context.Context, projectID string, protector hkdfguard.PipelineDataProtector, secretNames []string, options Options) (*pipeline.Writer, error) {
+func New(ctx context.Context, projectID string, protector hkdfguard.PipelineValueEncryptor, secretNames []string, options Options) (*pipeline.Writer, error) {
 	if !gsmcheck.IsProjectID(projectID) {
 		return nil, invalidArgument("'%s' isn't a Google Cloud project ID or number.", projectID)
 	}
@@ -123,7 +153,7 @@ func New(ctx context.Context, projectID string, protector hkdfguard.PipelineData
 	if err != nil {
 		return nil, err
 	}
-	writer, err := newWriterWithClient(client, projectID, protector, secretNames)
+	writer, err := newWriterWithClient(client, projectID, protector, secretNames, options.AllowPartial)
 	if err != nil {
 		_ = client.Close()
 		return nil, err
@@ -133,7 +163,7 @@ func New(ctx context.Context, projectID string, protector hkdfguard.PipelineData
 
 // newWriterWithClient is New over client, which the writer closes when it is closed if client is an
 // io.Closer.
-func newWriterWithClient(client secretClient, projectID string, protector hkdfguard.PipelineDataProtector, secretNames []string) (*pipeline.Writer, error) {
+func newWriterWithClient(client secretClient, projectID string, protector hkdfguard.PipelineValueEncryptor, secretNames []string, allowPartial bool) (*pipeline.Writer, error) {
 	if client == nil {
 		return nil, invalidArgument("a Secret Manager client is required.")
 	}
@@ -141,10 +171,11 @@ func newWriterWithClient(client secretClient, projectID string, protector hkdfgu
 		return nil, invalidArgument("'%s' isn't a Google Cloud project ID or number.", projectID)
 	}
 	writer, err := pipeline.New(protector, secretNames, &secretStore{
-		client:      client,
-		projectID:   projectID,
-		callOptions: []gax.CallOption{gax.WithGRPCOptions(grpc.ForceCodecV2(receiveBufferScrubber{}))},
-	}, pipeline.Options{})
+		client:    client,
+		projectID: projectID,
+		callOptions: []gax.CallOption{gax.WithGRPCOptions(
+			grpc.ForceCodecV2(receiveBufferScrubber{}), grpc.MaxCallRecvMsgSize(gsmcheck.MaxResponseBytes))},
+	}, pipeline.Options{AllowPartial: allowPartial})
 	if err != nil {
 		return nil, &argumentError{err: err}
 	}
@@ -184,7 +215,7 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 		if status.Code(err) == codes.NotFound && ctx.Err() == nil {
 			return nil
 		}
-		return failed(ctx, name, err)
+		return gsmcheck.Failed(ctx, name, err)
 	}
 
 	// The bytes the client decoded the payload into, which nothing else holds: zeroed whatever
@@ -206,7 +237,7 @@ func checkResponse(response *secretmanagerpb.AccessSecretVersionResponse, name s
 		checksum = p.DataCrc32C
 	}
 	if reason := gsmcheck.Response(name, response.GetName(), checksum, payload); reason != "" {
-		return invalidResponse("%s", reason)
+		return printable.Errorf(ErrInvalidResponse, "%s", reason)
 	}
 	return nil
 }

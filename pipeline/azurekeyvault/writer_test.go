@@ -2,7 +2,6 @@ package azurekeyvault
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -22,8 +21,8 @@ import (
 // fake Key Vault transport.
 type contractStore struct{ vault *fakeVault }
 
-func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string) (hkdfguard.SecretPipelineWriter, error) {
-	return New(vaultURL, fakeCredential{}, protector, secretNames, Options{ClientOptions: c.vault.options()})
+func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string, allowPartial bool) (hkdfguard.SecretPipelineWriter, error) {
+	return New(vaultURL, fakeCredential{}, protector, secretNames, Options{AllowPartial: allowPartial, ClientOptions: c.vault.options()})
 }
 func (c contractStore) SetText(name, text string) { c.vault.set(name, text) }
 func (c contractStore) SetKeys(name, json string) { c.vault.set(name, json) }
@@ -192,6 +191,21 @@ func TestNew_ChecksTheVaultCredentialAndOptions(t *testing.T) {
 			}
 			return err
 		},
+		"an https vault URL with credentials": func() error {
+			_, err := New("https://user:hunter2@x.vault.azure.net/", fakeCredential{}, protector, names, Options{})
+			if err != nil && strings.Contains(err.Error(), "hunter2") {
+				t.Errorf("the error quotes the URL: %v", err)
+			}
+			return err
+		},
+		"a vault URL with a path": func() error {
+			_, err := New("https://x.vault.azure.net/elsewhere", fakeCredential{}, protector, names, Options{})
+			return err
+		},
+		"no challenge verification": func() error {
+			_, err := New(vaultURL, fakeCredential{}, protector, names, Options{ClientOptions: &azsecrets.ClientOptions{DisableChallengeResourceVerification: true}})
+			return err
+		},
 		"logged bodies": func() error {
 			_, err := New(vaultURL, fakeCredential{}, protector, names, Options{ClientOptions: logging})
 			return err
@@ -261,16 +275,39 @@ func TestAResponseForAnotherSecret_IsRefused_AndNothingIsKept(t *testing.T) {
 	}
 }
 
-// azcore reads an error response's body whole and quotes it; under the client's transport it is cut
-// at errorbody.MaxBytes.
-func TestAnErrorResponsesBody_IsReadOnlyUpToItsLimit(t *testing.T) {
-	vault := newFakeVault()
-	vault.rawStatus = http.StatusInternalServerError
-	vault.rawBody = `{"error":{"code":"Huge","message":"` + strings.Repeat("x", 4*errorbody.MaxBytes) + `"}}`
-	w := newWriter(t, vault, pipelinetest.NewProtector(t), "Item")
+// azcore reads an error response's body whole and quotes it; under the client's transport only Key
+// Vault's own error, of at most errorbody.MaxBytes, reaches it.
+func TestAnErrorBodyThatIsntKeyVaults_StaysOutOfTheError(t *testing.T) {
+	for _, body := range []string{
+		`{"value":"S3CRET"}`, `{"error":{"code":"Forbidden"},"value":"S3CRET"}`, "S3CRET",
+		`{"error":{"code":"Huge","message":"S3CRET` + strings.Repeat("x", 4*errorbody.MaxBytes) + `"}}`,
+	} {
+		vault := newFakeVault()
+		vault.rawStatus = http.StatusForbidden
+		vault.rawBody = body
+		w := newWriter(t, vault, pipelinetest.NewProtector(t), "Item")
 
-	err := w.PullSecrets(t.Context())
-	if err == nil || len(err.Error()) > errorbody.MaxBytes+4096 {
-		t.Fatalf("got an error of %d bytes", len(fmt.Sprint(err)))
+		err := w.PullSecrets(t.Context())
+		if err == nil || strings.Contains(err.Error(), "S3CRET") || !strings.Contains(err.Error(), "ResponseWithheld") {
+			t.Errorf("got %.300v", err)
+		}
+	}
+}
+
+// A 404 is a missing secret only when Key Vault says so itself.
+func TestA404ThatIsNotKeyVaults_IsAFailure(t *testing.T) {
+	for _, body := range []string{
+		"<html><body><h1>404 Not Found</h1></body></html>", `{"message":"SecretNotFound"}`, `{"code":"SecretNotFound"}`,
+		`{"error":{"code":"ResourceNotFound","message":"No such host."}}`,
+	} {
+		vault := newFakeVault()
+		vault.rawStatus = http.StatusNotFound
+		vault.rawBody = body
+		w := newWriter(t, vault, pipelinetest.NewProtector(t), "Item")
+
+		var responseErr *azcore.ResponseError
+		if err := w.PullSecrets(t.Context()); !errors.As(err, &responseErr) || errors.Is(err, pipeline.ErrSecretNotFound) {
+			t.Errorf("%s: got %v", body, err)
+		}
 	}
 }

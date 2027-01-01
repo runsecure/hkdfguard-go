@@ -23,7 +23,7 @@ func ExampleNew() {
 	defer protector.Close()
 	config := api.DefaultConfig()  // VAULT_ADDR, VAULT_NAMESPACE, ... from the environment
 	config.DisableRedirects = true // or VAULT_DISABLE_REDIRECTS=true; New refuses a client that follows redirects
-	// VAULT_CACERT, VAULT_CLIENT_CERT, ... read again, each only from where no untrusted account could
+	// The CA in TLSOptions, VAULT_CLIENT_CERT, ... read, each only from where no untrusted account could
 	// write it: administrators, and here the deployers group (gid 1500).
 	deployers := securefile.NewKeyFileTrust(securefile.KeyFileTrustOptions{UnixGroupIDs: []uint32{1500}})
 	if err := hashicorpvault.ConfigureTLS(ctx, config, hashicorpvault.TLSOptions{FileTrust: deployers}); err != nil {

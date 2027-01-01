@@ -114,6 +114,21 @@ type DataProtector interface {
 	MaxDecryptedLength(ctx context.Context, encrypted string) (int, error)
 }
 
+// PipelineValueEncryptor is all a pipeline's secret writers need of whatever holds the run's data
+// encryption key (DEK): each value encrypted, bound to its name. It says nothing about where the DEK
+// is or how it is delivered. Every PipelineDataProtector is one, holding its DEK in this process, and
+// so is cryptoprovider/pipelineagent's Agent, whose DEK stays in the hkdfguard-pipeline tool's agent
+// process and never reaches Go.
+type PipelineValueEncryptor interface {
+	// Encrypt encrypts plaintext bound to secretIdentifier and formats the result, as
+	// PipelineDataProtector's Encrypt does. plaintext is not zeroed: the caller owns it and should
+	// Wipe it once done. Fails with ErrInvalidConfigurationKey if secretIdentifier is empty.
+	Encrypt(ctx context.Context, plaintext []byte, secretIdentifier string) (string, error)
+}
+
+// Every PipelineDataProtector can be given to a pipeline's secret writer.
+var _ PipelineValueEncryptor = PipelineDataProtector(nil)
+
 // PipelineDataProtector is a short-lived, string-level protector for a pipeline runner, which has
 // no native library. Unlike DataProtector, it is not bound to one purpose: every Encrypt/Decrypt
 // names the secret it's protecting, so one instance - and therefore one key - can protect many
@@ -182,7 +197,7 @@ type PipelineDataProtector interface {
 // SecretPipelineWriter is the end of a provisioning pipeline that delivers secrets from a secret
 // store as one encrypted file per secret - the folder layout cache/filepersecret reads at runtime -
 // before a durable KEK exists. An implementation is given the secrets to pull and a
-// PipelineDataProtector when it is created; PullSecrets reads each secret and encrypts it at once,
+// PipelineValueEncryptor when it is created; PullSecrets reads each secret and encrypts it at once,
 // bound to its file name, keeping only the encrypted value; WriteProtectedSecretFiles then writes
 // one file per secret, or WriteJSONSecrets one JSON file of them all (the file
 // cache/jsonsecretsfile reads) - each also to an io.Writer, as a tar archive of the files or as the

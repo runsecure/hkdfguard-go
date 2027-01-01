@@ -28,15 +28,15 @@ const (
 // read function over the open file, the full path to name in its messages, and when the open file
 // was last written (from its handle, so it is this file's and no other's); exercised by the
 // Windows-only real-file tests. noun is what the messages call the file ("key file"). secret marks
-// contents that are themselves secret, which trust's RequirePrivateSecrets holds to who may read
-// them. ctx ends the waits for a file another process holds (whileBusy).
+// contents that are themselves secret, which are held to who may read them
+// unless trust allows sharing. ctx ends the waits for a file another process holds (whileBusy).
 func openOnPlatform(ctx context.Context, path string, trust KeyFileTrust, noun string, secret bool, consume func(read readFunc, name string, modified time.Time) error) error {
 	trusted, err := trustedPrincipals(trust, canonicalSID, accountName)
 	if err != nil {
 		return err
 	}
 	var readers []string
-	private := secret && trust.requirePrivateSecrets
+	private := secret && !trust.allowSharedSecrets
 	if private {
 		if readers, err = secretReaders(trust, trusted, processUserSID(), canonicalSID, accountName); err != nil {
 			return err
@@ -154,7 +154,7 @@ const (
 // Any account that may read the file can also open it without sharing it, or take an opportunistic
 // lock on it. The file's open is tried again a few times while another process holds it either way
 // (whileBusy, until ctx ends), and never waits on such a lock: so such an account can make the read
-// fail with ErrBusy, but can't make it hang. Only RequirePrivateSecrets, or permissions that let no
+// fail with ErrBusy, but can't make it hang. Only permissions that let no
 // one else read the file, keep that from happening at all.
 //
 // This is what keeps the open from reaching elsewhere, not what makes the location trusted: that is

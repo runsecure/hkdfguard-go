@@ -99,12 +99,17 @@ defer protector.Close() // zeroes the DEK
 cfg, err := config.LoadDefaultConfig(ctx)
 if err != nil { ... }
 writer, err := awssecretsmanager.New(secretsmanager.NewFromConfig(cfg), protector,
-	[]string{"prod/orders#db-password", "prod/orders#api-key"})
+	[]string{"prod/orders#db-password", "prod/orders#api-key"}, awssecretsmanager.Options{})
 if err != nil { ... }
 defer writer.Close()
 if err := writer.PullSecrets(ctx); err != nil { ... }
 if err := writer.WriteJSONSecrets("out/secrets.json"); err != nil { ... }
 ```
+
+If the store holds no value for one of the names, `PullSecrets` fails with a
+`*pipeline.MissingSecretsError` naming them all, and the writer then refuses to write
+(`pipeline.ErrIncomplete`): a host would otherwise start without them. Set `Options.AllowPartial` to
+write the rest anyway.
 
 Every pipeline run makes a new DEK. No exported API gives the protector one from outside, so no
 DEK is ever shared by two runs.
@@ -150,6 +155,18 @@ Each file is written atomically, but the set isn't: a run that fails part-way le
 from it beside others from the run before. If the service must see one run's files or the other's,
 never a mix, write `WriteJSONSecrets` (one file, read by `cache/jsonsecretsfile`), or write into a
 new folder and rename it, or switch a link to it, once the write has succeeded.
+
+The folder must be one that only the account writing it, and administrators, can change, all the way
+up; otherwise nothing is written and the call fails with an error matching
+`securefile.ErrUntrusted`. On Windows, a folder made directly
+under a drive's root usually lets every signed-in user modify it. Set one up first, from an elevated
+prompt, naming the account the pipeline runs as (a group is refused, even one it belongs to):
+
+```powershell
+mkdir C:\HkdfGuardSecrets
+icacls C:\HkdfGuardSecrets /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "BUILD01\pipeline:(OI)(CI)M"
+icacls C:\HkdfGuardSecrets /setowner "*S-1-5-32-544" /T
+```
 
 > **Security:** the DEK leaves the protector only through `WriteDEK` (or `KeyBase64`), to the
 > `hkdfguard` tool, as in the next steps. Never write it to a secret store, a pipeline variable, an
@@ -256,6 +273,67 @@ dated ahead of its clock (within the allowed skew), it refuses a correctly dated
 clock passes the earlier envelope's time. The refusal says when that is. A pipeline that retries
 delivery after such a refusal must wait at least that long. Keep the sealing machine's clock
 right, and deliver a service's envelopes in the order they were sealed.
+
+### Keep the DEK out of the pipeline's process (Linux)
+
+In the steps above the DEK is in the Go process's memory, which Go can't lock or reliably wipe. On a
+Linux runner, the native library's `hkdfguard-pipeline` tool (0.9.5 or later) can hold it instead: an
+agent process generates the DEK in locked memory, encrypts each value Go sends it, and seals the DEK
+to your hosts itself. This replaces step 2 and the sealing above. The host's side is the same.
+
+You need:
+
+- `hkdfguard-pipeline` on the runner. The
+  [installation guide](https://github.com/runsecure/hkdfguard-native-linux/blob/main/docs/installation.md)
+  puts it in `/usr/local/bin`; otherwise set `Options.ToolPath`.
+- 4 MiB of lockable memory (`ulimit -l`; `docker run --ulimit memlock=...`).
+- `$XDG_RUNTIME_DIR`, or in `Options.AgentFolder` another folder that only this user can change, all the
+  way up. Nothing beneath `/tmp` will do.
+- A hosts file, committed and changed only through review, since it decides who can read the release:
+
+  ```toml
+  # deploy/hosts.toml
+  [[hosts]]
+  name = "orders-01"
+  encapsulation_key = "orders.ek"   # relative to this file
+  fingerprint = "<64 hex>"          # what delivery-key create printed on the host
+  ```
+
+```go
+import "github.com/runsecure/hkdfguard-go/cryptoprovider/pipelineagent"
+
+agent, err := pipelineagent.Start(ctx, pipelineagent.Options{
+	ServiceName: "com.company.orders",
+	HostsFile:   "deploy/hosts.toml",
+	KeyVersion:  keyVersion,
+	Algorithm:   hkdfguard.AES256GCM, // or hkdfguard.ChaCha20Poly1305
+})
+if err != nil { ... }
+defer agent.Close() // ends the agent and wipes the DEK, if nothing was exported
+
+writer, err := awssecretsmanager.New(secretsmanager.NewFromConfig(cfg), agent, // in the protector's place
+	[]string{"prod/orders#db-password", "prod/orders#api-key"}, awssecretsmanager.Options{})
+if err != nil { ... }
+defer writer.Close()
+if err := writer.PullSecrets(ctx); err != nil { ... }
+if err := writer.WriteJSONSecrets("out/secrets.json"); err != nil { ... }
+
+// Last: the agent ends with its one export. out/release must not exist yet.
+release, err := agent.ExportSealed(ctx, "out/release", pipelineagent.SealOptions{
+	ExpiresIn:      15 * time.Minute,
+	SigningKeyFile: "signer.key", // or SignerPublicKeyFile, to sign with a KMS or HSM
+})
+if err != nil { ... }
+for _, host := range release.Hosts {
+	// Deliver host.EnvelopeFile and out/secrets.json to host.Name, and run hkdfguard wrap there, as above.
+}
+```
+
+In step 4, take the entry's values from `agent.KeyVersion()` and `agent.Algorithm()`.
+
+> **Security:** a secret's name is an argument of the tool's, which other accounts on the runner may be
+> able to read while it runs, and `out/release/manifest.json` lists every name. Its value goes only to the
+> tool's standard input.
 
 ## 3b. Deliver it in plaintext
 
@@ -372,6 +450,8 @@ name it with `securefile.NewKeyFileTrust` instead of `securefile.AdministratorsO
 | ... `ENVELOPE_EXPIRED` | The envelope outlived `--expires-in`, or `--expires-in` is longer than the host allows | Seal again, with `--expires-in` at or below the host's limit |
 | ... `ENVELOPE_REPLAYED` | An envelope as new or newer was already accepted for this service | Wait until the time the message names, then seal and deliver again |
 | `hkdfguard.ErrAuthenticationFailed` naming a key and an algorithm | The configured algorithm isn't the one the pipeline used, or the values and the key file come from different runs | Deploy the pipeline's `KeyFiles` entry with its key file and values |
+| `*pipelineagent.ToolError` from `Start`, naming `--agent-dir` or `RLIMIT_MEMLOCK` | The agent's folder, or one above it, can be changed by others (`/tmp` always can), or too little memory can be locked | Set `AgentFolder` to a private folder; raise the limit |
+| `dek.ErrInvalidFormat` from `PullSecrets`, with an agent | The value is over the 4096-character format limit, so no host could read it | Shorten it, or raise the limit in `Options.FormatProvider` and on every host |
 | `fs.ErrExist` from `WriteProtectedSecretFiles` | With `ReplaceExisting(false)`, a file by one of the names is already in the folder | Empty the folder before the run, or give each run its own |
 
 The native library's [troubleshooting guide](https://github.com/runsecure/hkdfguard-native-linux/blob/main/docs/troubleshooting.md)

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"path/filepath"
@@ -52,6 +53,11 @@ type Options struct {
 	// (HashiCorp Vault's KV); "" - the default - when such a name reads the secret's whole value. It
 	// must not hold KeySeparator.
 	DefaultKey string
+
+	// AllowPartial lets the secrets a pull found be written when it found no value for some of the
+	// others (PullSecrets returned a *MissingSecretsError). By default every write then fails with
+	// ErrIncomplete, since a host given the set would run with some secrets missing.
+	AllowPartial bool
 }
 
 // SecretRequest is one secret name a Writer pulls: what to read, and the file it is written as.
@@ -71,7 +77,7 @@ type SecretRequest struct {
 // ReadSecret; naming, grouping, encrypting, keeping and writing are the Writer's. It isn't safe for
 // concurrent use.
 type Writer struct {
-	protector hkdfguard.PipelineDataProtector
+	protector hkdfguard.PipelineValueEncryptor
 	store     SecretStore
 
 	// The secrets to pull, by the store's name, each read once for its whole value and its keys; and
@@ -83,6 +89,9 @@ type Writer struct {
 	protected map[string]string
 	pulled    bool
 	closed    bool
+
+	allowPartial bool
+	missing      int // how many of the secrets named the last pull found no value for
 }
 
 var _ hkdfguard.SecretPipelineWriter = (*Writer)(nil)
@@ -104,7 +113,7 @@ var _ hkdfguard.SecretPipelineWriter = (*Writer)(nil)
 // (N4). Then a run of one '_' in a file name is the name's own and a run of two is a separator, and
 // only "a/b" and "a#b" still share a file name: refused together in one list, and kept apart across
 // runs by WriteProtectedSecretFiles' ReplaceExisting(false).
-func New(protector hkdfguard.PipelineDataProtector, secretNames []string, store SecretStore, options Options) (*Writer, error) {
+func New(protector hkdfguard.PipelineValueEncryptor, secretNames []string, store SecretStore, options Options) (*Writer, error) {
 	switch {
 	case protector == nil:
 		return nil, invalidArgument("a pipeline data protector is required")
@@ -116,7 +125,7 @@ func New(protector hkdfguard.PipelineDataProtector, secretNames []string, store 
 		return nil, invalidArgument("no secrets are named")
 	}
 
-	w := &Writer{protector: protector, store: store, requests: map[string][]SecretRequest{}, protected: map[string]string{}}
+	w := &Writer{protector: protector, store: store, requests: map[string][]SecretRequest{}, protected: map[string]string{}, allowPartial: options.AllowPartial}
 	fileNames := map[string]struct{}{}
 	for _, secretName := range secretNames {
 		name, key, hasKey := strings.Cut(secretName, string(KeySeparator))
@@ -182,11 +191,13 @@ func (w *Writer) ProtectedSecrets() map[string]string { return maps.Clone(w.prot
 // ProtectedSecrets - replacing whatever an earlier pull kept. All of them are read before any
 // missing one is reported: a secret that doesn't exist, or has no such key, or whose value there is
 // empty or isn't a value, fails the pull with a *MissingSecretsError (ErrSecretNotFound) naming
-// every one, and every other secret is kept. Any other failure the store's ReadSecret returns, or
+// every one, and every other secret is kept, though none is written unless Options.AllowPartial is
+// set. Any other failure the store's ReadSecret returns, or
 // ctx ending, is returned as it is, and nothing is kept.
 func (w *Writer) PullSecrets(ctx context.Context) error {
 	clear(w.protected)
 	w.pulled = false
+	w.missing = 0
 
 	pulled := map[string]string{}
 	for _, name := range w.order {
@@ -215,6 +226,7 @@ func (w *Writer) PullSecrets(ctx context.Context) error {
 			}
 		}
 	}
+	w.missing = len(missing)
 	if len(missing) > 0 {
 		return &MissingSecretsError{SecretNames: missing}
 	}
@@ -236,8 +248,15 @@ func (w *Writer) PullSecrets(ctx context.Context) error {
 // Every file is written inside the folder through an os.Root, so a symbolic link, junction or mount
 // point planted in the folder can't redirect a write outside it, and atomically: to a temporary
 // file beside it, flushed, then renamed over the name, which replaces a planted link rather than
-// writing through it, and leaves the previous file whole if the process stops part-way. The folder
-// path itself is followed as given.
+// writing through it, and leaves the previous file whole if the process stops part-way.
+//
+// The folder must be one only this user and the administrators can change, as
+// securefile.VerifyPrivateFolder checks: on Linux and macOS owned by this user or root and writable by
+// no one else, as every folder above it must be (a root-owned sticky one such as /tmp aside); and
+// nowhere a symbolic link or junction. On Windows its owner and access control list decide, and those
+// of the folders above it: one made directly under a drive's root, which usually lets every signed-in
+// user modify it, is refused. Otherwise nothing is written and the error wraps
+// securefile.ErrUntrusted.
 //
 // Each file is atomic; the set is not. Files are written one at a time, so a failure or a stop
 // part-way leaves the folder holding some files from this write beside others from an earlier one,
@@ -247,12 +266,13 @@ func (w *Writer) PullSecrets(ctx context.Context) error {
 //
 // Only encrypted values are written, but cache/filepersecret refuses a folder or file anyone but
 // administrators and the principals it trusts can modify: write them where the deployment can set
-// that, or set it once they're written. A folder made here is given mode 0755 and a file 0644, less
+// that. A folder made here is given mode 0755 and a file 0644, less
 // the umask. A replaced file is a new file: it keeps the old one's permission bits, but not its
 // owner or any ACL set on it, and inherits the folder's ACL where the platform has them.
 //
-// It fails with ErrInvalidArgument when folderPath is empty, and with ErrNotPulled when no pull has
-// completed; and as the filesystem does.
+// It fails with ErrInvalidArgument when folderPath is empty, and with ErrNotPulled when no pull
+// has completed, ErrIncomplete after one that found secrets missing (see Options.AllowPartial);
+// and as the filesystem does.
 func (w *Writer) WriteProtectedSecretFiles(folderPath string, options ...hkdfguard.WriteFilesOption) error {
 	settings := hkdfguard.NewWriteFilesSettings(options...)
 	if folderPath == "" {
@@ -301,7 +321,9 @@ func (w *Writer) WriteProtectedSecretFiles(folderPath string, options ...hkdfgua
 // given mode 0755 and the file 0644, less the umask. A replaced file is a new file: it keeps the old
 // one's permission bits, but not its owner or any ACL set on it. It fails with ErrInvalidArgument
 // when filePath is empty, and with
-// ErrNotPulled when no pull has completed; and as the filesystem does.
+// ErrNotPulled when no pull has completed, ErrIncomplete after one that found secrets missing (see
+// Options.AllowPartial); with securefile.ErrUntrusted when its folder isn't one only
+// this user and the administrators can change; and as the filesystem does.
 func (w *Writer) WriteJSONSecrets(filePath string) error {
 	if filePath == "" {
 		return invalidArgument("a file path is required")
@@ -328,8 +350,9 @@ func (w *Writer) WriteJSONSecrets(filePath string) error {
 // its input.
 //
 // It fails with ErrInvalidArgument when destination is nil, with ErrNotPulled when no pull has
-// completed, with ctx's error when ctx has ended (nothing is written), and with the error the
-// write or flush returns.
+// completed, ErrIncomplete after one that found secrets missing (see Options.AllowPartial), with
+// ctx's error when ctx has ended (nothing is written), and with the error the write or flush
+// returns.
 func (w *Writer) WriteJSONSecretsTo(ctx context.Context, destination io.Writer) error {
 	if err := w.checkDestination(ctx, destination); err != nil {
 		return err
@@ -354,8 +377,9 @@ func (w *Writer) WriteJSONSecretsTo(ctx context.Context, destination io.Writer) 
 // --keep-old-files.
 //
 // It fails with ErrInvalidArgument when destination is nil, with ErrNotPulled when no pull has
-// completed, with ctx's error when ctx ends before the archive is written (every write checks it,
-// so part of the archive may have been written), and with the error a write or the flush returns.
+// completed, ErrIncomplete after one that found secrets missing (see Options.AllowPartial), with
+// ctx's error when ctx ends before the archive is written (every write checks it, so part of the
+// archive may have been written), and with the error a write or the flush returns.
 func (w *Writer) WriteProtectedSecretFilesTo(ctx context.Context, destination io.Writer) error {
 	if err := w.checkDestination(ctx, destination); err != nil {
 		return err
@@ -440,10 +464,14 @@ func (w *Writer) checkDestination(ctx context.Context, destination io.Writer) er
 	return ctx.Err()
 }
 
-// requirePulled fails with ErrNotPulled until a pull has completed.
+// requirePulled fails with ErrNotPulled until a pull has completed, and with ErrIncomplete after one
+// that found some secrets missing, unless Options.AllowPartial is set.
 func (w *Writer) requirePulled() error {
 	if !w.pulled {
 		return ErrNotPulled
+	}
+	if w.missing > 0 && !w.allowPartial {
+		return fmt.Errorf("%w: %d missing, so nothing was written. Fix the store and pull again, or set Options.AllowPartial to deliver what was found", ErrIncomplete, w.missing)
 	}
 	return nil
 }

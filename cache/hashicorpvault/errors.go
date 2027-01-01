@@ -2,7 +2,8 @@ package hashicorpvault
 
 import (
 	"errors"
-	"fmt"
+
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 var (
@@ -13,7 +14,8 @@ var (
 	// ErrInvalidArgument reports something New refuses before any call is made: no client or ring,
 	// a client whose address would send the token in the clear or that would follow redirects, a
 	// mount path that isn't a Vault path, a default key that isn't a key, or a KV version that isn't
-	// one.
+	// one. A lookup of a KV version 1 path that could be Vault's own API fails with an *Error that
+	// matches it too.
 	ErrInvalidArgument = errors.New("hashicorpvault: invalid argument")
 )
 
@@ -54,5 +56,5 @@ func (e *Error) Is(target error) bool { return target == ErrVault }
 
 // invalidArgument returns an error wrapping ErrInvalidArgument with a formatted reason.
 func invalidArgument(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalidArgument, fmt.Sprintf(format, args...))
+	return printable.Errorf(ErrInvalidArgument, format, args...)
 }

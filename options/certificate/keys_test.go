@@ -45,23 +45,44 @@ func TestAnRSA4096Key_IsWellWithinTheLimit(t *testing.T) {
 	}
 }
 
-// A combined PEM file's bytes - its private key among them - are wiped once its certificates are
-// read; the certificates are parsed from copies of their own, so they survive it. A DER file is
-// parsed in place, so its bytes are kept.
+// A PEM file's bytes are wiped once its certificates are read; the certificates are parsed from
+// copies of their own, so they survive it. A DER file is parsed in place, so its bytes are kept.
 func TestReadCertificates_WipesAPEMFile_AndKeepsEveryCertificateWhole(t *testing.T) {
 	key := testKey()
 	original := selfSigned(t, key, testSubject, -1, 100)
 	loader := NewLoader(nil, testOptions())
 	for name, contents := range map[string][]byte{
-		"combined.pem": append(certificatePEM(original), plainKeyPEM(t, key)...),
-		"cert.der":     append([]byte(nil), original.Raw...),
+		"cert.pem": certificatePEM(original),
+		"cert.der": append([]byte(nil), original.Raw...),
 	} {
-		certificates, err := loader.readCertificates(t.Context(), writeFile(t, name, contents))
+		certificates, err := loader.readCertificates(t.Context(), writeFile(t, name, contents), "File.Path")
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if len(certificates) != 1 || !bytes.Equal(certificates[0].Raw, original.Raw) || !certificates[0].Equal(original) {
 			t.Errorf("%s: the certificate read isn't the one written", name)
+		}
+	}
+}
+
+// A certificate file that holds a private key, wherever in it and however labelled, is refused.
+func TestReadCertificates_RefusesAFileThatHoldsAPrivateKey(t *testing.T) {
+	key := testKey()
+	certificate := certificatePEM(selfSigned(t, key, testSubject, -1, 100))
+	plain := plainKeyPEM(t, key)
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	loader := NewLoader(nil, testOptions())
+	for name, contents := range map[string][]byte{
+		"key last":      join(certificate, plain),
+		"key first":     join(plain, certificate),
+		"encrypted":     join(certificate, []byte("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n")),
+		"EC":            join(certificate, []byte("-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n")),
+		"unterminated":  join(certificate, []byte("-----BEGIN RSA PRIVATE KEY-----\nAAAA\n")),
+		"between certs": join(certificate, plain, certificate),
+	} {
+		_, err := loader.readCertificates(t.Context(), writeFile(t, "tls.crt", contents), "Linux.CertificateFile")
+		if !errors.Is(err, ErrInvalidFile) || !strings.Contains(err.Error(), "Linux.CertificateFile holds a private key") {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

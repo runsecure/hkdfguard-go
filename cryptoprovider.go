@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // AeadAlgorithm is the AEAD a data encryption key is used with. Each DEK has exactly one, for its
@@ -53,7 +55,7 @@ func ParseAeadAlgorithm(name string) (AeadAlgorithm, error) {
 			return a, nil
 		}
 	}
-	return 0, fmt.Errorf("%w: '%s' is not Aes256Gcm or ChaCha20Poly1305", ErrInvalidAlgorithm, name)
+	return 0, fmt.Errorf("%w: '%s' is not Aes256Gcm or ChaCha20Poly1305", ErrInvalidAlgorithm, printable.Text(name))
 }
 
 // CheckAeadAlgorithm returns nil for a defined algorithm and an error wrapping ErrInvalidAlgorithm
@@ -99,7 +101,7 @@ func ParseEphemeralKeyStorage(name string) (EphemeralKeyStorage, error) {
 			return s, nil
 		}
 	}
-	return 0, fmt.Errorf("hkdfguard: '%s' is not an ephemeral key storage: use Managed or Native", name)
+	return 0, fmt.Errorf("hkdfguard: '%s' is not an ephemeral key storage: use Managed or Native", printable.Text(name))
 }
 
 // CryptoProvider performs the AEAD with one data encryption key and one AeadAlgorithm. A key

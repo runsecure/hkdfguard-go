@@ -463,7 +463,7 @@ func TestAPemCertificate_WithAnEncryptedKey_IsOpenedWithItsPassword(t *testing.T
 		t.Fatal("the password wasn't wiped")
 	}
 
-	options.File.KeyPath = writeFile(t, "wrong.key", encryptedPKCS8PEM(t, testKey(), "another password", 1000))
+	options.File.KeyPath = writeFile(t, "wrong.key", encryptedPKCS8PEM(t, testKey(), "another password", minIterations))
 	if _, err := loaderFor(passwords, platformWindows, nil).Load(options, ""); !errors.Is(err, ErrWrongPassword) {
 		t.Fatalf("a key under another password: %v", err)
 	}
@@ -473,7 +473,7 @@ func TestAPemKey_EncryptedOrNot_MustBeWhatThePasswordSays(t *testing.T) {
 	original := selfSigned(t, testKey(), testSubject, -10, 300)
 	certPath := writeFile(t, "tls.crt", certificatePEM(original))
 	plain := writeFile(t, "plain.key", plainKeyPEM(t, testKey()))
-	encrypted := writeFile(t, "encrypted.key", encryptedPKCS8PEM(t, testKey(), testPassword, 1000))
+	encrypted := writeFile(t, "encrypted.key", encryptedPKCS8PEM(t, testKey(), testPassword, minIterations))
 	loader := loaderFor(newFakePasswords(), platformWindows, nil)
 
 	_, err := loader.Load(&Options{File: &FileOptions{Format: FormatPEM, Path: certPath, KeyPath: plain, PasswordSecretName: "tls-password"}}, "")
@@ -790,4 +790,21 @@ func mustReadFile(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// What the options name can hold a line break, which must not reach a log as it is.
+func TestUnprintableOptions_AreEscapedInErrors(t *testing.T) {
+	const forged = "api\nlevel=ERROR"
+	_, noPassword := loaderFor(newFakePasswords(), platformLinux, nil).Load(pfxOptions(absolutePath, forged, false, true), "")
+	_, noCertificate := loaderFor(nil, platformWindows, nil).Load(storeOptions("CN="+forged, false), "")
+	invalid := newValidatorFor(platformWindows).Validate("", windowsStore(forged))
+	for name, test := range map[string]struct{ err, want error }{
+		"password":    {noPassword, ErrPasswordNotFound},
+		"certificate": {noCertificate, ErrNotFound},
+		"validation":  {invalid, ErrInvalidOptions},
+	} {
+		if !errors.Is(test.err, test.want) || !strings.Contains(test.err.Error(), `api\nlevel=ERROR`) || strings.Contains(test.err.Error(), forged) {
+			t.Errorf("%s: got %q; want %v, escaped", name, test.err, test.want)
+		}
+	}
 }

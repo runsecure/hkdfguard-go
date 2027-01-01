@@ -438,6 +438,79 @@ func TestAFileCopiedUnderAnotherName_FailsAuthentication(t *testing.T) {
 	requireFailure(t, f.newCache(), "reader", hkdfguard.ErrAuthenticationFailed)
 }
 
+func TestFilesWhoseNamesDifferOnlyInCase_AreRefused(t *testing.T) {
+	f := newFixture(t)
+	f.write("db-password", "one")
+	if _, err := os.Stat(f.path("DB-Password")); err == nil {
+		t.Skip("this folder's filesystem ignores case")
+	}
+	f.write("DB-Password", "two")
+	f.write("other", "v")
+	c := f.newCache()
+
+	for _, name := range []string{"db-password", "DB-Password", "DB-PASSWORD"} {
+		requireFailure(t, c, name, ErrAmbiguousName)
+	}
+	mustGet(t, c, "other", "v")
+
+	f.remove("DB-Password")
+	mustGet(t, c, "db-password", "one")
+}
+
+func TestEverySpellingOfAName_FindsItsFile_AndSharesOneValue(t *testing.T) {
+	f := newFixture(t)
+	f.write("Db-Password", "one")
+	c := f.newCache()
+
+	// First by a spelling the folder doesn't hold, so it is found whatever the filesystem.
+	mustGet(t, c, "DB-PASSWORD", "one")
+
+	// Another spelling that read the file again would see the change, or nothing.
+	f.write("Db-Password", "two")
+	mustGet(t, c, "db-password", "one")
+	f.remove("Db-Password")
+	mustGet(t, c, "Db-Password", "one")
+
+	entries := 0
+	c.values.Range(func(any, any) bool { entries++; return true })
+	if entries != 1 {
+		t.Errorf("the cache holds %d values for one file; want 1", entries)
+	}
+	requireMissing(t, f.newCache(), "Db-Password")
+}
+
+func TestOnlyASCIICaseIsIgnored(t *testing.T) {
+	f := newFixture(t)
+	f.write("key", "value")
+	c := f.newCache()
+	mustGet(t, c, "KEY", "value")
+
+	// The Kelvin sign lower-cases to 'k', but isn't one to the binding.
+	requireMissing(t, c, "\u212aey")
+}
+
+func TestARefusedFile_IsLoggedWithoutItsOwnSpelling(t *testing.T) {
+	if runningAsRoot() {
+		t.Skip("Running as root, whose files are trusted.")
+	}
+	f := newFixture(t)
+	f.write("Prod-Db-Admin", "value")
+	var log bytes.Buffer
+	c, err := New(f.folder, securefile.AdministratorsOnly(), f.ring, f.format, Options{Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The error quotes the path opened: the file's own spelling, not the one asked for.
+	_, err = c.Decrypt(t.Context(), "PROD-DB-ADMIN", make([]byte, 16))
+	if !errors.Is(err, securefile.ErrUntrusted) || !strings.Contains(err.Error(), "Prod-Db-Admin") {
+		t.Errorf("got %v; want securefile.ErrUntrusted naming the file as the folder spells it", err)
+	}
+	if log.Len() == 0 || strings.Contains(strings.ToLower(log.String()), "prod-db-admin") {
+		t.Errorf("the log is empty or names the secret: %s", log.String())
+	}
+}
+
 func TestAFileThatFailsAuthentication_IsntCached_SoAFixedFileIsReadNextTime(t *testing.T) {
 	f := newFixture(t)
 	f.write("admin", "secret")
@@ -579,6 +652,15 @@ func TestSensitiveLogging_LogsTheNameOnly_AndDoesntChangeTheResult(t *testing.T)
 	messages := handler.messages()
 	if len(messages) != 1 || messages[0] != "hkdfguard.cache.populate completed for item." {
 		t.Errorf("logged %q; want the one load, by name", messages)
+	}
+
+	// A load that fails is never logged as completed.
+	f.writeRaw("broken", []byte("not a value"))
+	if _, err := c.Decrypt(t.Context(), "broken", make([]byte, 16)); err == nil {
+		t.Fatal("a broken file decrypted")
+	}
+	if messages := handler.messages(); len(messages) != 2 || strings.Contains(messages[1], "completed") {
+		t.Errorf("logged %q; want the failure only", messages)
 	}
 }
 

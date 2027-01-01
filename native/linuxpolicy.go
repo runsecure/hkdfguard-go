@@ -22,7 +22,10 @@ import (
 //     LD_PRELOAD and LD_AUDIT objects that can interpose on any symbol. So every location those
 //     name must pass the same path checks, and none may be relative, empty (the working directory)
 //     or use $ORIGIN-style substitutions - in both the environment the process started with
-//     (/proc/self/environ, what the dynamic linker read) and the current one.
+//     (/proc/self/environ, what the dynamic linker read) and the current one. So must every folder
+//     on the executable's own DT_RPATH, which the linker searches before LD_LIBRARY_PATH for a
+//     dlopen'ed library's dependencies when the executable has no DT_RUNPATH ($ORIGIN taken as the
+//     executable's folder).
 //  4. What would be loaded. Before dlopen, the process's own dynamic linker is asked, in list mode
 //     (ld.so --list, the mechanism ldd uses), where it would find every object the library pulls
 //     in, under the LD_LIBRARY_PATH and LD_PRELOAD the process started with. List mode resolves
@@ -33,14 +36,15 @@ import (
 //     and every object in its dependency closure (each file's DT_NEEDED entries) must be bound to a
 //     file that passes the path checks. This catches what list mode can't see: a dependency name
 //     the process had already bound to some other object before the library was loaded.
-//  6. Version. The installed package must be at least linuxMinimumLibraryVersion, as dpkg records
-//     libhkdfguard1, or else as rpm reports the package that owns the file (linuxversion.go) -
-//     checked before dlopen, so an older release's code never runs here. The library file carries
-//     no version of its own, so one that neither records as installed is refused.
+//  6. Version. The library must be at least linuxMinimumLibraryVersion, by the version it states in
+//     its own ELF note, or, for a release before 0.9.5, which has none, by its installed package's:
+//     as dpkg records libhkdfguard1, or else as rpm reports the package that owns the file
+//     (linuxversion.go) - checked before dlopen, so an older release's code never runs here. A
+//     library with neither is refused.
 //
 // The library is not content-pinned: a release's authenticity is verified with Sigstore/cosign when
 // the package is installed, so path integrity is what the loader enforces. The version in rule 6
-// is therefore the package's, on root's word - the same word the file's location rests on.
+// is therefore the file's own or its package's, on root's word - the same word its location rests on.
 //
 // What rule 5 can't do. dlopen runs the library's and its dependencies' initializers (ELF
 // constructors, DT_INIT and DT_INIT_ARRAY) before it returns, so the checks after it find a
@@ -324,6 +328,44 @@ func linuxVerifyVariableLocation(variable, value, entry string, expected fileTyp
 
 func linuxUntrustedVariable(variable, value, what string) error {
 	return untrusted("%s ('%s') contains %s; the dynamic linker could load the HkdfGuard native library's dependencies from there. Refusing to load it.", variable, value, what)
+}
+
+// linuxVerifyExecutableSearchPath requires every folder on the executable's DT_RPATH to pass the
+// path checks. When it has no DT_RUNPATH, the dynamic linker searches its DT_RPATH for the
+// dependencies of every object without a DT_RUNPATH of its own - a library dlopen loads, and what
+// that pulls in, included - before LD_LIBRARY_PATH; list mode, which runs the library as its own
+// program, never sees it. $ORIGIN is the executable's folder; any other token, a relative folder or
+// an empty entry (the working directory) is refused. executable is its real path (/proc/self/exe);
+// resolveTrusted is linuxResolveTrusted with missing paths allowed.
+func linuxVerifyExecutableSearchPath(executable string, paths elfSearchPaths, resolveTrusted func(path string, expected fileType) error) error {
+	// A DT_RUNPATH makes the linker ignore the object's DT_RPATH, for everything it loads.
+	if paths.runpath != nil || paths.rpath == nil || *paths.rpath == "" {
+		return nil
+	}
+	rpath := *paths.rpath
+	origin := "/"
+	if slash := strings.LastIndexByte(executable, '/'); slash > 0 {
+		origin = executable[:slash]
+	}
+	for _, raw := range strings.Split(rpath, ":") {
+		entry := strings.ReplaceAll(strings.ReplaceAll(raw, "${ORIGIN}", origin), "$ORIGIN", origin)
+		problem := ""
+		switch {
+		case entry == "":
+			problem = "an empty entry, which means the working directory"
+		case strings.Contains(entry, "$"):
+			problem = "'" + raw + "', which uses a dynamic string token ($LIB or $PLATFORM) that can't be checked in advance"
+		case !strings.HasPrefix(entry, "/"):
+			problem = "'" + raw + "', which is relative to the working directory"
+		}
+		if problem != "" {
+			return untrusted("The executable '%s' has a library search path (DT_RPATH '%s') with %s; the dynamic linker could load the HkdfGuard native library's dependencies from there. Refusing to load it.", executable, rpath, problem)
+		}
+		if err := resolveTrusted(entry, fileDirectory); err != nil {
+			return untrustedCause(err, "The executable '%s' has a library search path (DT_RPATH '%s') naming '%s', which the dynamic linker could load the HkdfGuard native library's dependencies from. Make it a location only root can modify", executable, rpath, entry)
+		}
+	}
+	return nil
 }
 
 // linuxListingEnvironment is the whole environment the dynamic linker's list mode runs with: the

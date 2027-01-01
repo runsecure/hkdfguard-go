@@ -9,6 +9,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/cache/filepersecret"
+	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
 // outside is a file and a folder outside the folder a test writes to, which no write may change.
@@ -76,6 +80,66 @@ func requireOnlyFiles(t *testing.T, folder string, want ...string) {
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Errorf("the folder holds %v; want %v (no temporary file left behind)", names, want)
 	}
+}
+
+func TestAFolderOthersCanWrite_OrALink_IsRefused_AndNothingIsWritten(t *testing.T) {
+	folder := filepath.Join(t.TempDir(), "secrets")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := folder + "-link"
+	if err := os.Symlink(folder, link); err != nil {
+		t.Skip(err)
+	}
+	refused := []string{link}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(folder, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		refused = append(refused, folder)
+	}
+	w := pulledWriter(map[string]string{"item": "encrypted"})
+	for _, path := range refused {
+		if err := w.WriteProtectedSecretFiles(path); !errors.Is(err, securefile.ErrUntrusted) {
+			t.Errorf("%s: got %v", path, err)
+		}
+		if err := w.WriteJSONSecrets(filepath.Join(path, "secrets.json")); !errors.Is(err, securefile.ErrUntrusted) {
+			t.Errorf("%s: got %v", path, err)
+		}
+	}
+	if entries, err := os.ReadDir(folder); err != nil || len(entries) != 0 {
+		t.Errorf("the folder holds %v, %v", entries, err)
+	}
+}
+
+// The temporary file's name must fit wherever the final one does: a run that failed on a long name
+// would leave the files after it as they were.
+func TestTheLongestFileName_IsWritten_AndReplaced(t *testing.T) {
+	long := strings.Repeat("n", 255)
+	if !filepersecret.IsValidName(long) {
+		t.Fatal("the cache can't read a 255-character name")
+	}
+	folder := t.TempDir()
+	for _, value := range []string{"first", "second"} {
+		w := pulledWriter(map[string]string{"a": value, long: value, "z": value})
+		if err := w.WriteProtectedSecretFiles(folder); err != nil {
+			t.Fatal(err)
+		}
+		requireOnlyFiles(t, folder, "a", long, "z")
+		if got, err := os.ReadFile(filepath.Join(folder, long)); err != nil || string(got) != value {
+			t.Errorf("got %q, %v; want %q", got, err, value)
+		}
+	}
+
+	folder = t.TempDir()
+	if err := pulledWriter(map[string]string{long: "new"}).WriteProtectedSecretFiles(folder, hkdfguard.ReplaceExisting(false)); err != nil {
+		t.Fatal(err)
+	}
+	requireOnlyFiles(t, folder, long)
+	if err := pulledWriter(map[string]string{"x": "json"}).WriteJSONSecrets(filepath.Join(folder, long)); err != nil {
+		t.Fatal(err)
+	}
+	requireOnlyFiles(t, folder, long)
 }
 
 func TestWriteProtectedSecretFiles_ReplacesALinkToAFileOutside_RatherThanWritingThroughIt(t *testing.T) {
@@ -265,4 +329,34 @@ func TestWithoutReplace_APlantedLinkAtTheName_IsNotReplacedNorWrittenThrough(t *
 		t.Errorf("error = %v, want fs.ErrExist", err)
 	}
 	o.requireUnchanged(t)
+}
+
+// The folder's path is checked before anything is made on it: a folder others can write, or a link in
+// it, gets no new folder, here or wherever the link points.
+func TestAFolderUnderOneOthersCanWrite_IsNotMade(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs POSIX modes")
+	}
+	shared, outside := filepath.Join(t.TempDir(), "shared"), t.TempDir()
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(shared, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	w := pulledWriter(map[string]string{"item": "encrypted"})
+	for _, folder := range []string{filepath.Join(shared, "link", "a", "b"), filepath.Join(shared, "a", "b")} {
+		if err := w.WriteProtectedSecretFiles(folder); !errors.Is(err, securefile.ErrUntrusted) {
+			t.Errorf("%s: got %v", folder, err)
+		}
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Errorf("the link's target holds %v, %v", entries, err)
+	}
+	if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 {
+		t.Errorf("the shared folder holds %v, %v", entries, err)
+	}
 }
