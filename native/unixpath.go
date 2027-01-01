@@ -18,6 +18,7 @@ const (
 const (
 	permGroupWrite = 0o020
 	permOtherWrite = 0o002
+	permSticky     = 0o1000
 )
 
 // errno values the policies distinguish; identical on Linux and macOS.

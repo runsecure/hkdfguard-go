@@ -26,7 +26,11 @@ func TestUnixTrustedFile_ReadsARootOwnedSystemFile_ThroughEitherFunction(t *test
 	if err != nil || !bytes.Equal(got, expected) {
 		t.Errorf("ReadTrustedFile: %d bytes, %v; want /etc/hosts", len(got), err)
 	}
-	length, err := ParseTrustedFile(t.Context(), "/etc/hosts", AdministratorsOnly(), 1<<20, func(c []byte) (int, error) { return len(c), nil })
+	// Everyone may read it, so it is taken as a secret only when that is allowed.
+	parse := func(c []byte) (int, error) { return len(c), nil }
+	_, err = ParseTrustedFile(t.Context(), "/etc/hosts", AdministratorsOnly(), 1<<20, parse)
+	requireKeyFileError(t, err, ErrUntrusted, "is not private")
+	length, err := ParseTrustedFile(t.Context(), "/etc/hosts", NewKeyFileTrust(KeyFileTrustOptions{AllowSharedSecrets: true}), 1<<20, parse)
 	if err != nil || length != len(expected) {
 		t.Errorf("ParseTrustedFile: %d, %v; want %d", length, err, len(expected))
 	}

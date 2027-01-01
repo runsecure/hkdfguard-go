@@ -34,7 +34,7 @@ const KeyVersion = 3
 // Store is one store's writer and its fake, fresh for each scenario.
 type Store interface {
 	// NewWriter is the store's writer, reading from this fake.
-	NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string) (hkdfguard.SecretPipelineWriter, error)
+	NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string, allowPartial bool) (hkdfguard.SecretPipelineWriter, error)
 
 	// SetText stores text as the value a name without a key reads.
 	SetText(name, text string)
@@ -180,7 +180,7 @@ type scenario struct {
 
 func (s *scenario) writer(secretNames ...string) hkdfguard.SecretPipelineWriter {
 	s.t.Helper()
-	w, err := s.store.NewWriter(s.protector, secretNames)
+	w, err := s.store.NewWriter(s.protector, secretNames, false)
 	if err != nil {
 		s.t.Fatalf("creating a writer for %q: %v", secretNames, err)
 	}
@@ -313,7 +313,31 @@ var contract = []struct {
 			s.t.Fatalf("kept %q; want only db-login__username", got)
 		}
 
-		// What was found is still written.
+		// An incomplete set isn't written, in any form.
+		jsonFile := filepath.Join(s.folder, "secrets.json")
+		var sent bytes.Buffer
+		for form, write := range map[string]func() error{
+			"files":         func() error { return w.WriteProtectedSecretFiles(s.folder) },
+			"JSON":          func() error { return w.WriteJSONSecrets(jsonFile) },
+			"files, stream": func() error { return w.WriteProtectedSecretFilesTo(s.t.Context(), &sent) },
+			"JSON, stream":  func() error { return w.WriteJSONSecretsTo(s.t.Context(), &sent) },
+		} {
+			if err := write(); !errors.Is(err, pipeline.ErrIncomplete) {
+				s.t.Errorf("%s: %v; want pipeline.ErrIncomplete", form, err)
+			}
+		}
+		if _, err := os.Lstat(s.folder); !errors.Is(err, fs.ErrNotExist) || sent.Len() != 0 {
+			s.t.Fatalf("made the folder (%v), or wrote %d bytes; want nothing", err, sent.Len())
+		}
+
+		// Unless the caller allows it.
+		w, newErr := s.store.NewWriter(s.protector, []string{"absent", "db-login#username"}, true)
+		if newErr != nil {
+			s.t.Fatal(newErr)
+		}
+		if err := w.PullSecrets(s.t.Context()); !errors.Is(err, pipeline.ErrSecretNotFound) {
+			s.t.Fatalf("PullSecrets: %v; want pipeline.ErrSecretNotFound", err)
+		}
 		if err := w.WriteProtectedSecretFiles(s.folder); err != nil {
 			s.t.Fatal(err)
 		}
@@ -628,7 +652,7 @@ var contract = []struct {
 
 	{"AnInvalidName_IsRefused", func(s *scenario) {
 		for _, secretName := range []string{"", "bad name", "#key", "db-login#", "db-login#bad key", "db-login#a:b"} {
-			if _, err := s.store.NewWriter(s.protector, []string{secretName}); !errors.Is(err, pipeline.ErrInvalidArgument) {
+			if _, err := s.store.NewWriter(s.protector, []string{secretName}, false); !errors.Is(err, pipeline.ErrInvalidArgument) {
 				s.t.Errorf("%q: %v; want pipeline.ErrInvalidArgument", secretName, err)
 			}
 		}
@@ -636,12 +660,12 @@ var contract = []struct {
 
 	{"New_ChecksTheListAndTheProtector", func(s *scenario) {
 		for name, try := range map[string]func() error{
-			"no protector":            func() error { _, err := s.store.NewWriter(nil, []string{"item"}); return err },
-			"no names":                func() error { _, err := s.store.NewWriter(s.protector, nil); return err },
-			"an empty list":           func() error { _, err := s.store.NewWriter(s.protector, []string{}); return err },
-			"an empty name":           func() error { _, err := s.store.NewWriter(s.protector, []string{""}); return err },
-			"names differing in case": func() error { _, err := s.store.NewWriter(s.protector, []string{"item", "ITEM"}); return err },
-			"a name twice":            func() error { _, err := s.store.NewWriter(s.protector, []string{"item", "item"}); return err },
+			"no protector":            func() error { _, err := s.store.NewWriter(nil, []string{"item"}, false); return err },
+			"no names":                func() error { _, err := s.store.NewWriter(s.protector, nil, false); return err },
+			"an empty list":           func() error { _, err := s.store.NewWriter(s.protector, []string{}, false); return err },
+			"an empty name":           func() error { _, err := s.store.NewWriter(s.protector, []string{""}, false); return err },
+			"names differing in case": func() error { _, err := s.store.NewWriter(s.protector, []string{"item", "ITEM"}, false); return err },
+			"a name twice":            func() error { _, err := s.store.NewWriter(s.protector, []string{"item", "item"}, false); return err },
 		} {
 			if err := try(); !errors.Is(err, pipeline.ErrInvalidArgument) {
 				s.t.Errorf("%s: %v; want pipeline.ErrInvalidArgument", name, err)
@@ -653,7 +677,7 @@ var contract = []struct {
 		s.store.SetText("item", "s3cret")
 		s.store.SetText("other", "s3cret")
 		names := []string{"item", "x"}
-		w, err := s.store.NewWriter(s.protector, names[:1])
+		w, err := s.store.NewWriter(s.protector, names[:1], false)
 		if err != nil {
 			s.t.Fatal(err)
 		}

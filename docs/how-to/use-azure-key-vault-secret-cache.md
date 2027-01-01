@@ -92,7 +92,9 @@ too, if it isn't cached yet. `New` makes no call: the first lookup does.
   is unchanged. Every lookup takes a `context.Context`, whose cancellation and deadline the SDK
   honours. The SDK sets no overall deadline of its own, so give each lookup a context with one, or
   set `ClientOptions.Retry.TryTimeout`. Whichever transport is used, the cache reads at most 64 KiB
-  of an error response's body.
+  of an error response's body. `New` refuses options that log bodies, or that set
+  `DisableChallengeResourceVerification`, which would send the bearer token to whatever a server's
+  challenge names.
 - **Answers from another vault are refused.** A response's `id` must be an https URL on the vault
   URL's host, and name the secret asked for; anything else fails with `ErrInvalidResponse`.
 - **Logging.** With `Options.Logger` set, a failed fetch is logged at error level and, while
@@ -140,7 +142,7 @@ other failure is returned from the lookup unchanged, and nothing is cached:
 | `DefaultAzureCredential: failed to acquire a token` | No credential could get a token | Step 2 |
 | `dial tcp`, `no such host`, `i/o timeout` | The vault can't be reached: no network route, a proxy, or a wrong vault name | Check the network path to the vault |
 | `cache.ErrInvalidSecretData` | Key Vault's answer isn't a Get Secret response (a proxy's page, say), or the secret is a JSON object holding a member name twice | Check what answers at the vault URL; fix the secret |
-| `azurekeyvault.ErrInvalidArgument` (from `New`) | The vault URL isn't `https://...`, a credential or ring is missing, or the options log bodies | Fix the argument |
+| `azurekeyvault.ErrInvalidArgument` (from `New`) | The vault URL isn't `https://{vault}.vault.azure.net/` alone (no path, query, fragment or credentials), a credential or ring is missing, or the options log bodies or set `DisableChallengeResourceVerification` | Fix the argument |
 
 Use `errors.As` to reach the `*azcore.ResponseError`, whose `StatusCode` and `ErrorCode` say what Key
 Vault refused, and whose `Error()` shows its full answer (an error body never holds a secret).

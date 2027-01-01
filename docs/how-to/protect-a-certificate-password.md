@@ -108,19 +108,21 @@ loader := certificate.NewLoader(passwords, certificate.LoaderOptions{
 })
 ```
 
-To also refuse a PKCS#12 file or PEM private key that other accounts can read, set
-`RequirePrivateSecrets`, and name the group the service reads it through (as in `root:app 0640`):
+A PKCS#12 file or PEM private key that other accounts can read is refused too. Name the group the
+service reads it through (as in `root:app 0640`):
 
 ```go
 FileTrust: securefile.NewKeyFileTrust(securefile.KeyFileTrustOptions{
 	UnixGroupIDs:             []uint32{deployersGID},
-	RequirePrivateSecrets:    true,
 	SecretReaderUnixGroupIDs: []uint32{appGID},
 }),
 ```
 
-It is off by default. The service's own account may always read; on Windows, list any group it
-reads through in `SecretReaderWindowsPrincipals`.
+The service's own account may always read; on Windows, list any group it
+reads through in `SecretReaderWindowsPrincipals`. `AllowSharedSecrets` accepts a file others can read, but only one
+a password protects: use it only with a long random password, as they can try passwords against it.
+
+The password must also be stretched with at least 2,000 iterations, which every current tool writes.
 
 ## If something goes wrong
 

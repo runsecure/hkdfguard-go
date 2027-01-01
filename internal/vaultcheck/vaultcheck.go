@@ -10,22 +10,36 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"net"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"strings"
-	"time"
 
+	"github.com/runsecure/hkdfguard-go/internal/loopback"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 	"github.com/runsecure/hkdfguard-go/internal/vaulttls"
 )
 
+// Allowed is what a module's Options let a client and mount path be; the zero value is the default.
+type Allowed struct {
+	Redirects             bool // a client that follows redirects
+	ReservedMountSegments bool // sys, auth and identity after a mount path's first segment, and in KV version 1 paths
+
+	HTTPSOnly bool // refuse plain http even on loopback
+}
+
 // Check returns why a module's New refuses the *api.Client client - whose address is address, and
 // whose configuration's HttpClient httpClient returns - and the KV engine's mountPath: the first of
-// Address, Proxy, SRVLookup, TLSVerification, TLSFiles, Redirects (unless allowRedirects) and
-// MountPath to refuse; "" when none does.
-func Check(address string, client any, httpClient func() *http.Client, allowRedirects bool, mountPath string) string {
+// Address, HTTPSOnly (when allowed asks), Proxy, SRVLookup, TLSVerification, TLSFiles,
+// vaulttls.CheckEnvironmentRoots (for https, which a client that follows redirects may be sent to from
+// any address), Redirects (unless allowed) and MountPath to refuse; "" when none does.
+func Check(address string, client any, httpClient func() *http.Client, allowed Allowed, mountPath string) string {
 	reason := Address(address)
+	if reason == "" && allowed.HTTPSOnly {
+		reason = HTTPSOnly(address, client)
+	}
 	if reason == "" {
 		reason = Proxy(address, client, httpClient())
 	}
@@ -38,11 +52,14 @@ func Check(address string, client any, httpClient func() *http.Client, allowRedi
 	if reason == "" {
 		reason = TLSFiles(httpClient())
 	}
-	if reason == "" && !allowRedirects {
+	if reason == "" && (!strings.HasPrefix(address, "http://") || allowed.Redirects && Redirects(client, httpClient) != "") {
+		reason = vaulttls.CheckEnvironmentRoots(httpClient(), "hashicorpvault.ConfigureTLS", os.Getenv)
+	}
+	if reason == "" && !allowed.Redirects {
 		reason = Redirects(client, httpClient)
 	}
 	if reason == "" {
-		reason = MountPath(mountPath)
+		reason = MountPath(mountPath, allowed.ReservedMountSegments)
 	}
 	return reason
 }
@@ -55,7 +72,7 @@ func Check(address string, client any, httpClient func() *http.Client, allowRedi
 //
 // Loopback is a loopback IP address, or localhost when every address it resolves to is loopback: a
 // hosts file or resolver that sends localhost elsewhere would otherwise carry the token off the
-// host in the clear. The name is resolved again when the client connects, so prefer the IP address.
+// host in the clear. The name is resolved again when the client connects, which GuardLoopback checks.
 //
 // No message quotes the address whole: it can hold credentials (VAULT_ADDR is often set by hand).
 // One that can't be parsed isn't quoted at all; any other is named by scheme, host and path alone.
@@ -64,13 +81,108 @@ func Address(address string) string {
 	if err != nil || u.Host == "" {
 		return "the Vault client's address isn't absolute, e.g. https://vault.example.com:8200 (it isn't quoted here, since it may hold credentials)."
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname())) {
+	if u.Scheme != "https" && !(u.Scheme == "http" && loopback.IsHost(u.Hostname())) {
 		return fmt.Sprintf("the Vault client's address '%s' must be https; http is allowed only on a loopback address (a local Vault Agent or dev server; localhost only when it resolves to loopback alone), since every request carries a token.", Redact(u))
 	}
 	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return fmt.Sprintf("the Vault client's address '%s' must not hold credentials, a query or a fragment.", Redact(u))
 	}
 	return ""
+}
+
+// HTTPSOnly returns why a Vault client is refused where plain http isn't allowed even on loopback:
+// any local account can listen on a loopback port the Vault Agent isn't holding just then, and be sent
+// the token. A Unix-socket client is accepted, as Address says.
+func HTTPSOnly(address string, client any) string {
+	if u, err := url.Parse(address); err != nil || u.Scheme == "https" || isUnixSocket(client) {
+		return ""
+	}
+	return "the Vault client's address is plain http, and Options.RequireHTTPS is set. Use https, or a Unix socket whose folder only trusted accounts can write."
+}
+
+// isUnixSocket reports whether the *api.Client client's address is a Unix socket.
+func isUnixSocket(client any) bool {
+	field := configField(client, "Address")
+	return field.Kind() == reflect.String && strings.HasPrefix(field.String(), "unix://")
+}
+
+// GuardLoopback is ctx for one request to address, a Vault client's. When address is plain http - which
+// Address allows only on loopback, resolving localhost before the client resolves it again for each
+// connection - the request is ended, with nothing sent, if its connection isn't to loopback or a Unix
+// socket after all: why then returns the reason, and nil otherwise (see loopback.Guard). With redirects,
+// which is Options.AllowRedirects, an https address one leads to may be on any host (see
+// loopback.GuardRedirected). Call end once the response has been read.
+func GuardLoopback(ctx context.Context, address string, redirects bool) (guarded context.Context, why func() error, end func()) {
+	if u, err := url.Parse(address); err == nil && u.Scheme == "https" {
+		return ctx, func() error { return nil }, func() {}
+	}
+	if redirects {
+		return loopback.GuardRedirected(ctx)
+	}
+	return loopback.Guard(ctx)
+}
+
+// MaxErrorBody is the most of an error answer's body read: Vault's own are a few hundred bytes, and a
+// deleted KV version 2 secret's metadata, with its custom metadata, fits well within it.
+const MaxErrorBody = 64 * 1024
+
+// LimitErrorBody cuts the body of response at MaxErrorBody, unless it is a 2xx answer, whose body the
+// module reads itself, with its own limit. The client reads an error's body whole, into memory. One
+// cut short isn't JSON, so the client reports it as an unknown error, which no module quotes.
+func LimitErrorBody(response *http.Response) {
+	if response == nil || response.Body == nil || response.StatusCode >= 200 && response.StatusCode <= 299 {
+		return
+	}
+	response.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(response.Body, MaxErrorBody), response.Body}
+}
+
+// CheckRetry is the type of api.Config's CheckRetry, which the client calls with each answer before it
+// reads an error's body.
+type CheckRetry = func(ctx context.Context, response *http.Response, err error) (bool, error)
+
+// LimitErrorBodies is checkRetry - or fallback, when that is nil - with each answer's body limited first
+// (see LimitErrorBody). A checkRetry that came from here is returned as it is, so that a client given to
+// many caches doesn't gather a layer from each.
+func LimitErrorBodies(checkRetry, fallback CheckRetry) CheckRetry {
+	if checkRetry == nil {
+		checkRetry = fallback
+	}
+	if limitsErrorBodies(checkRetry) {
+		return checkRetry
+	}
+	return limiting(checkRetry)
+}
+
+// limiting is the one place the limiting function is made, so that limitsErrorBodies knows it by its
+// code. Inlined, it could be compiled more than once.
+//
+//go:noinline
+func limiting(checkRetry CheckRetry) CheckRetry {
+	return func(ctx context.Context, response *http.Response, err error) (bool, error) {
+		LimitErrorBody(response)
+		return checkRetry(ctx, response, err)
+	}
+}
+
+func limitsErrorBodies(checkRetry CheckRetry) bool {
+	return reflect.ValueOf(checkRetry).Pointer() == reflect.ValueOf(limiting(nil)).Pointer()
+}
+
+// maxErrorText is the most characters of a server's own error text put in a message.
+const maxErrorText = 1024
+
+// ErrorText is the errors Vault listed in an answer, as a message quotes them: joined, printable, and
+// cut to a sensible length.
+func ErrorText(listed []string) string {
+	trimmed := make([]string, len(listed))
+	for i, e := range listed {
+		// Vault's errors often end in blank lines ("1 error occurred:\n\t* permission denied\n\n").
+		trimmed[i] = strings.TrimSpace(e)
+	}
+	return printable.Limited(strings.Join(trimmed, "; "), maxErrorText)
 }
 
 // Redact is u's scheme, host and path: never its user information, query or fragment.
@@ -96,7 +208,7 @@ func Proxy(address string, client any, httpClient *http.Client) (reason string) 
 	if err != nil || u.Scheme != "http" {
 		return ""
 	}
-	if field := configField(client, "Address"); field.Kind() == reflect.String && strings.HasPrefix(field.String(), "unix://") {
+	if isUnixSocket(client) {
 		return ""
 	}
 	var transport http.RoundTripper = http.DefaultTransport
@@ -129,14 +241,6 @@ func Proxy(address string, client any, httpClient *http.Client) (reason string) 
 	}
 	return ""
 }
-
-// lookupHost resolves a host name; tests replace it.
-var lookupHost = func(ctx context.Context, host string) ([]net.IPAddr, error) {
-	return net.DefaultResolver.LookupIPAddr(ctx, host)
-}
-
-// resolveTimeout bounds resolving localhost.
-const resolveTimeout = 5 * time.Second
 
 // SRVLookup returns why the *api.Client client, whose address is address, is refused for choosing
 // the host its requests go to from DNS SRV records. With SRVLookup set (VAULT_SRV_LOOKUP) and no
@@ -192,29 +296,6 @@ func TLSVerification(httpClient *http.Client) string {
 // read from files no one checked only a trusted account could write.
 func TLSFiles(httpClient *http.Client) string {
 	return vaulttls.Check(httpClient, "hashicorpvault.ConfigureTLS")
-}
-
-// isLoopback reports whether host is a loopback IP address, or localhost resolving to loopback
-// addresses only.
-func isLoopback(host string) bool {
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	if !strings.EqualFold(host, "localhost") {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
-	defer cancel()
-	addresses, err := lookupHost(ctx, host)
-	if err != nil || len(addresses) == 0 {
-		return false
-	}
-	for _, address := range addresses {
-		if !address.IP.IsLoopback() {
-			return false
-		}
-	}
-	return true
 }
 
 // Redirects returns why a Vault client is refused for following a redirect, which would carry
@@ -287,12 +368,44 @@ func followsHTTPRedirects(httpClient *http.Client) (follows bool) {
 }
 
 // MountPath returns why mountPath is refused as a KV engine's mount path: it isn't a Vault path (see
-// IsValidPath).
-func MountPath(mountPath string) string {
+// IsValidPath), or one of its segments is sys, auth or identity, ignoring case. Those are Vault's own
+// APIs, at the top level and under every namespace - Vault Enterprise and HCP Vault take a namespace as
+// a path prefix, so the mount path "admin/sys" is namespace admin's sys API - and never where a KV
+// engine is mounted. allowReserved accepts them after the first segment, for an engine that really is
+// mounted at a path such as "team/sys".
+func MountPath(mountPath string, allowReserved bool) string {
 	if IsValidPath(mountPath) {
+		first, rest, _ := strings.Cut(mountPath, "/")
+		if isReserved(first) {
+			return fmt.Sprintf("the mount path '%s' starts with one of Vault's own APIs (sys, auth or identity), which is never where a KV engine is mounted.", mountPath)
+		}
+		if !allowReserved && HasReservedSegment(rest) {
+			return fmt.Sprintf("the mount path '%s' holds sys, auth or identity, which is Vault's own API if what comes before it is a namespace. Set Options.AllowReservedMountSegments if a KV engine really is mounted there.", mountPath)
+		}
 		return ""
 	}
 	return fmt.Sprintf("the mount path '%s' isn't a Vault path: '/'-separated segments of ASCII letters, digits, '-', '_' and '.', none \".\" or \"..\".", mountPath)
+}
+
+// HasReservedSegment reports whether any of path's segments is sys, auth or identity, ignoring case. A
+// KV version 1 path follows the mount path directly, so if that is really a namespace, or a namespace
+// and part of the path are, such a path reaches the namespace's own API with the client's token.
+func HasReservedSegment(path string) bool {
+	for segment := range strings.SplitSeq(path, "/") {
+		if isReserved(segment) {
+			return true
+		}
+	}
+	return false
+}
+
+// isReserved is for a segment of a valid path, so an ASCII one: lower-casing it ignores ASCII case alone.
+func isReserved(segment string) bool {
+	switch strings.ToLower(segment) {
+	case "sys", "auth", "identity":
+		return true
+	}
+	return false
 }
 
 // IsValidPath reports whether path is '/'-separated segments, none empty, "." or "..", of ASCII
@@ -336,4 +449,23 @@ func IsMissingSecretBody(body []byte) bool {
 	}
 	var metadata map[string]json.RawMessage
 	return json.Unmarshal(data["metadata"], &metadata) == nil && metadata != nil
+}
+
+// IsMissingSecret is IsMissingSecretBody of response, a 404 answer, reading at most MaxErrorBody of it.
+func IsMissingSecret(response *http.Response) bool {
+	if response == nil || response.Body == nil {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, MaxErrorBody))
+	return err == nil && IsMissingSecretBody(body)
+}
+
+// RefusedMessage describes Vault's refusal to read the secret at path: its status, and the errors it
+// listed, if any.
+func RefusedMessage(path string, status int, listed []string) string {
+	detail := ""
+	if len(listed) > 0 {
+		detail = ": " + ErrorText(listed)
+	}
+	return fmt.Sprintf("Vault refused to read '%s': %d %s%s", path, status, http.StatusText(status), detail)
 }

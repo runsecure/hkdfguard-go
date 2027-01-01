@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -64,6 +65,9 @@ func (f *DefaultFormatProvider) Format(ctx context.Context, value hkdfguard.KeyT
 	diagnostics.DataProtection.LogSensitiveOperation(span, diagnostics.SpanDataProtectionFormatProviderFormat,
 		diagnostics.AttrKeyVersion.Int(value.KeyVersion), diagnostics.AttrValueLength.Int(len(value.Value)))
 
+	if value.KeyVersion < math.MinInt32 || value.KeyVersion > math.MaxInt32 {
+		return "", recordError(span, fmt.Errorf("%w: key version %d doesn't fit 32 bits, so nothing could parse the value", ErrInvalidFormat, value.KeyVersion))
+	}
 	formatted := encPrefix + delimiter + versionPrefix + strconv.Itoa(value.KeyVersion) + delimiter + string(value.Value)
 	if len(formatted) > f.maxEncryptedLength {
 		return "", recordError(span, fmt.Errorf("%w: the formatted value would be %d characters, over the %d-character limit", ErrInvalidFormat, len(formatted), f.maxEncryptedLength))

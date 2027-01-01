@@ -5,11 +5,14 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"time"
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"github.com/googleapis/gax-go/v2"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
+	httptransport "google.golang.org/api/transport/http"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,6 +20,7 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/internal/gsmcheck"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // MaxSecretNameLength is the longest ID Secret Manager accepts for a secret.
@@ -50,6 +54,10 @@ type Options struct {
 	// logging is enabled (diagnostics.Cache), and an error record per failed fetch; see
 	// cache.RemoteOptions. It is the cache's logger, never given to the client.
 	Logger *slog.Logger
+
+	// MissLifetime is how long a secret or key the store doesn't have is remembered as missing; see
+	// cache.RemoteOptions. cache.DefaultMissLifetime (5 seconds) when zero, not at all when negative.
+	MissLifetime time.Duration
 }
 
 // newClient makes the Secret Manager client New uses: gRPC unless rest, with
@@ -58,9 +66,31 @@ type Options struct {
 func newClient(ctx context.Context, rest bool, options []option.ClientOption) (*secretmanager.Client, error) {
 	options = append(slices.Clone(options), option.WithLogger(slog.New(slog.DiscardHandler)))
 	if rest {
-		return secretmanager.NewRESTClient(ctx, options...)
+		return newRESTClient(ctx, options)
 	}
 	return secretmanager.NewClient(ctx, options...)
+}
+
+// newRESTClient is secretmanager.NewRESTClient with every answer limited in size (see
+// gsmcheck.LimitResponses), which no option of the SDK's does. So the HTTP client is made here, as
+// NewRESTClient makes it - its default options first, which it doesn't export - and given to
+// NewRESTClient with the endpoint alone: the other options are already in it, and some are refused
+// beside option.WithHTTPClient. An HTTP client among options is copied, not changed.
+func newRESTClient(ctx context.Context, options []option.ClientOption) (*secretmanager.Client, error) {
+	httpClient, endpoint, err := httptransport.NewClient(ctx, append([]option.ClientOption{
+		internaloption.WithDefaultEndpoint("https://secretmanager.googleapis.com"),
+		internaloption.WithDefaultEndpointTemplate("https://secretmanager.UNIVERSE_DOMAIN"),
+		internaloption.WithDefaultMTLSEndpoint("https://secretmanager.mtls.googleapis.com"),
+		internaloption.WithDefaultUniverseDomain("googleapis.com"),
+		internaloption.WithDefaultAudience("https://secretmanager.googleapis.com/"),
+		internaloption.WithDefaultScopes(secretmanager.DefaultAuthScopes()...),
+		internaloption.EnableNewAuthLibrary(),
+	}, options...)...)
+	if err != nil {
+		return nil, err
+	}
+	return secretmanager.NewRESTClient(ctx, option.WithEndpoint(endpoint),
+		option.WithHTTPClient(gsmcheck.LimitResponses(httpClient)), option.WithLogger(slog.New(slog.DiscardHandler)))
 }
 
 // New returns a cache.RemoteCache over the secrets in one Google Cloud project's Secret Manager,
@@ -114,10 +144,10 @@ func newClient(ctx context.Context, rest bool, options []option.ClientOption) (*
 // to close the client. The ring is the caller's: the cache never closes keys. New makes no call
 // to Secret Manager.
 //
-// It fails with ErrInvalidArgument when ring is nil, or projectID is empty or holds anything but
-// ASCII letters, digits, hyphens, dots and colons (a project ID, a project number, or a legacy
-// domain-scoped ID such as "example.com:my-project") - it is spliced into every resource name, so
-// nothing that could change the path is allowed; and with the SDK's error when it can't make the
+// It fails with ErrInvalidArgument when ring is nil, or projectID isn't a project number, a
+// project ID (lowercase ASCII letters, digits and hyphens, starting with a letter and not ending
+// with a hyphen) or a legacy domain-scoped ID such as "example.com:my-project" - it is spliced into
+// every resource name, so nothing that could change the path is allowed; and with the SDK's error when it can't make the
 // client (no Application Default Credentials, say).
 func New(ctx context.Context, projectID string, ring hkdfguard.KeyRing, options Options) (*cache.RemoteCache, error) {
 	if ring == nil {
@@ -150,10 +180,11 @@ func newCacheWithClient(client secretClient, projectID string, ring hkdfguard.Ke
 		return nil, invalidArgument("'%s' isn't a Google Cloud project ID or number.", projectID)
 	}
 	return cache.NewRemote(ring, &secretStore{
-		client:      client,
-		projectID:   projectID,
-		callOptions: []gax.CallOption{gax.WithGRPCOptions(grpc.ForceCodecV2(receiveBufferScrubber{}))},
-	}, cache.RemoteOptions{Matching: cache.Exact, Logger: options.Logger})
+		client:    client,
+		projectID: projectID,
+		callOptions: []gax.CallOption{gax.WithGRPCOptions(
+			grpc.ForceCodecV2(receiveBufferScrubber{}), grpc.MaxCallRecvMsgSize(gsmcheck.MaxResponseBytes))},
+	}, cache.RemoteOptions{Matching: cache.Exact, MissLifetime: options.MissLifetime, Logger: options.Logger})
 }
 
 // IsValidSecretName reports whether Secret Manager accepts name as a secret ID: 1-255 ASCII letters,
@@ -189,7 +220,7 @@ func (s *secretStore) Fetch(ctx context.Context, name string, sink *cache.Secret
 		if status.Code(err) == codes.NotFound && ctx.Err() == nil {
 			return nil
 		}
-		return failed(ctx, name, err)
+		return gsmcheck.Failed(ctx, name, err)
 	}
 
 	// The bytes the client decoded the payload into, which nothing else holds: zeroed whatever
@@ -212,7 +243,7 @@ func checkResponse(response *secretmanagerpb.AccessSecretVersionResponse, name s
 		checksum = p.DataCrc32C
 	}
 	if reason := gsmcheck.Response(name, response.GetName(), checksum, payload); reason != "" {
-		return invalidResponse("%s", reason)
+		return printable.Errorf(ErrInvalidResponse, "%s", reason)
 	}
 	return nil
 }

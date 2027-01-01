@@ -7,11 +7,14 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"hash"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -323,20 +326,24 @@ func TestTheBMPPassword_IsBigEndianUTF16_WithATerminator(t *testing.T) {
 
 func TestAnIterationCount_IsBounded(t *testing.T) {
 	budget := &iterationBudget{}
-	for _, n := range []int{0, -1, maxIterations + 1} {
+	for _, n := range []int{0, -1, 1, minIterations - 1, maxIterations + 1} {
 		if err := budget.spend(n, 1); !errors.Is(err, ErrInvalidFile) {
 			t.Fatalf("%d iterations: %v", n, err)
 		}
 	}
-	if err := budget.spend(1, 0); !errors.Is(err, ErrInvalidFile) {
+	if err := budget.spend(minIterations, 0); !errors.Is(err, ErrInvalidFile) {
 		t.Fatalf("no chains: %v", err)
+	}
+	// No password, nothing for the count to protect.
+	if err := (&iterationBudget{passwordless: true}).spend(1, 1); err != nil {
+		t.Fatalf("with no password: %v", err)
 	}
 	for range maxTotalIterations / maxIterations {
 		if err := budget.spend(maxIterations, 1); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := budget.spend(1, 1); err == nil {
+	if err := budget.spend(minIterations, 1); err == nil {
 		t.Fatal("a file's total isn't bounded")
 	}
 }
@@ -364,7 +371,7 @@ func TestTheBudget_ChargesEveryHashChain(t *testing.T) {
 	if err := budget.spend(maxIterations, 2); err != nil {
 		t.Fatal(err)
 	}
-	if err := budget.spend(1, 1); err == nil {
+	if err := budget.spend(minIterations, 1); err == nil {
 		t.Fatal("charged per derivation, not per chain")
 	}
 }
@@ -411,6 +418,46 @@ func TestAPfxWithNoMAC_IsReadWhenItHasNoPassword(t *testing.T) {
 	}
 }
 
+// A file with no password, read for its certificate alone, must be protected all the same unless
+// AllowUnprotectedPrivateKey is set.
+func TestAPfxReadForItsCertificateAlone_MustBeProtected_WithOrWithoutAPassword(t *testing.T) {
+	certificate := selfSigned(t, testKey(), testSubject, -10, 300)
+	loader := loaderFor(newFakePasswords(), platformWindows, nil)
+	for name, pfx := range map[string][]byte{
+		"no MAC, no key":    withoutMAC(t, encodePFX(t, nil, nil, certificate)),
+		"no MAC, plain key": withoutMAC(t, encodePFXWithKeyBag(t, testKey(), nil, true, certificate)),
+		"MAC, plain key":    encodePFXWithKeyBag(t, testKey(), ptr(""), true, certificate),
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeFile(t, "tls.pfx", pfx)
+			_, err := loader.Load(pfxOptions(path, "", false, false), "")
+			if !errors.Is(err, ErrInvalidFile) || !strings.Contains(err.Error(), "AllowUnprotectedPrivateKey") {
+				t.Fatalf("got %v", err)
+			}
+			mustLoad(t, loader, pfxOptions(path, "", true, false))
+		})
+	}
+
+	// Under a MAC, with nothing in the clear but the certificate, it needs no password.
+	protected := writeFile(t, "ca.pfx", encodePFX(t, nil, ptr(""), certificate))
+	mustLoad(t, loader, pfxOptions(protected, "", false, false))
+}
+
+// A key encrypted under the empty password is as good as plaintext: it loads only when
+// AllowUnprotectedPrivateKey is set, and is otherwise left behind.
+func TestAPfxThatOpensWithNoPassword_GivesItsKeyOnlyWhenAllowed(t *testing.T) {
+	certificate := selfSigned(t, testKey(), testSubject, -10, 300)
+	path := writeFile(t, "tls.pfx", encodePFX(t, testKey(), ptr(""), certificate))
+	loader := loaderFor(newFakePasswords(), platformWindows, nil)
+
+	if alone := mustLoad(t, loader, pfxOptions(path, "", false, false)); alone.HasPrivateKey() {
+		t.Error("the key was loaded without AllowUnprotectedPrivateKey")
+	}
+	if allowed := mustLoad(t, loader, pfxOptions(path, "", true, false)); !allowed.HasPrivateKey() {
+		t.Error("the key wasn't loaded with AllowUnprotectedPrivateKey")
+	}
+}
+
 // A password that only keys the MAC leaves the key plaintext on disk - what a plain PEM key given
 // a password is refused for.
 func TestAPfxWhoseKeyIsNotEncrypted_IsRefusedWhenItHasAPassword(t *testing.T) {
@@ -427,5 +474,64 @@ func TestAPfxWhoseKeyIsNotEncrypted_IsRefusedWhenItHasAPassword(t *testing.T) {
 	}
 	if len(contents.keys) != 1 {
 		t.Fatalf("%d keys", len(contents.keys))
+	}
+}
+
+// A key whose decrypted padding is wrong and one whose padding is right but contents aren't a key fail
+// alike, so altering the file and watching how it fails tells nothing about what is in it.
+func TestAKeyThatDoesntDecrypt_FailsAlike_WhateverIsWrongWithIt(t *testing.T) {
+	encrypted := func(contents []byte) []byte {
+		algorithm, ciphertext := pbes2Encrypt(t, testPassword, minIterations, contents)
+		return mustMarshal(t, struct {
+			Algorithm pkix.AlgorithmIdentifier
+			Data      []byte
+		}{algorithm, ciphertext})
+	}
+	failure := func(der []byte) error {
+		_, err := decryptPKCS8(der, []byte(testPassword), &iterationBudget{})
+		return err
+	}
+
+	badContents := failure(encrypted([]byte("not a key at all")))
+	// Without its last block, the ciphertext ends in "...at all": no padding.
+	var parsed struct {
+		Algorithm pkix.AlgorithmIdentifier
+		Data      []byte
+	}
+	if _, err := asn1.Unmarshal(encrypted([]byte("not a key at all")), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	parsed.Data = parsed.Data[:16]
+	badPadding := failure(mustMarshal(t, parsed))
+
+	if !errors.Is(badContents, ErrWrongPassword) || !errors.Is(badPadding, ErrWrongPassword) || badContents.Error() != badPadding.Error() {
+		t.Fatalf("told apart:\n%v\n%v", badContents, badPadding)
+	}
+}
+
+func TestAPemKey_WithTooFewIterations_IsRefused(t *testing.T) {
+	original := selfSigned(t, testKey(), testSubject, -10, 300)
+	for _, iterations := range []int{1, minIterations - 1} {
+		_, err := loaderFor(newFakePasswords(), platformWindows, nil).Load(&Options{File: &FileOptions{
+			Format: FormatPEM, Path: writeFile(t, "tls.crt", certificatePEM(original)),
+			KeyPath: writeFile(t, "tls.key", encryptedPKCS8PEM(t, testKey(), testPassword, iterations)), PasswordSecretName: "tls-password",
+		}}, "")
+		if !errors.Is(err, ErrInvalidFile) || !strings.Contains(err.Error(), "iteration count") {
+			t.Errorf("%d: %v", iterations, err)
+		}
+	}
+}
+
+// Who asked for a certificate chose its subject, so a message never holds it raw.
+func TestASubjectInAMessage_HasItsControlCharactersEscaped(t *testing.T) {
+	certificate := &x509.Certificate{Subject: pkix.Name{CommonName: "app\nlevel=ERROR forged\x1b[2J"}}
+	raw, err := asn1.Marshal(certificate.Subject.ToRDNSequence())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]*x509.Certificate{"parsed": {RawSubject: raw, Subject: certificate.Subject}, "not": certificate} {
+		if got := describeSubject(c); strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, "app") {
+			t.Errorf("%s: %q", name, got)
+		}
 	}
 }

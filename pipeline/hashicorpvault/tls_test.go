@@ -1,9 +1,12 @@
 package hashicorpvault
 
 import (
+	"bytes"
+	"context"
 	"encoding/pem"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,7 +32,7 @@ func tlsVault(t *testing.T, vault *fakeVault) (address string, caPEM []byte) {
 
 // unsetVaultTLSEnvironment keeps a VAULT_* TLS variable the developer set from reaching the test.
 func unsetVaultTLSEnvironment(t *testing.T) {
-	for _, name := range []string{"VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_SKIP_VERIFY"} {
+	for _, name := range []string{"VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_SKIP_VERIFY", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
 		t.Setenv(name, "")
 	}
 }
@@ -117,7 +120,7 @@ func TestConfigureTLS_RefusesAFileInAnUntrustedLocation(t *testing.T) {
 	}
 	check("in the options", TLSOptions{CACert: path})
 	t.Setenv("VAULT_CACERT", path)
-	check("in VAULT_CACERT", TLSOptions{})
+	check("in VAULT_CACERT", TLSOptions{AllowEnvironmentCA: true})
 }
 
 func TestConfigureTLS_RefusesWhatCantMakeTLSSettings(t *testing.T) {
@@ -178,5 +181,121 @@ func TestNew_RefusesAPlainHTTPClient_ThatWouldSendTheTokenThroughAProxy(t *testi
 	client := newClient(t, vault.server.URL)
 	if _, err := New(client, pipelinetest.NewProtector(t), []string{"myapp/db#password"}, Options{}); err != nil {
 		t.Fatalf("no proxy: %v", err)
+	}
+}
+
+// The environment chooses the CA only when asked to: each variable that would is refused by name, and a
+// warning names it when it is allowed.
+func TestConfigureTLS_TakesACAFromTheEnvironment_OnlyWhenAllowed(t *testing.T) {
+	vault := newFakeVault(t)
+	_, caPEM := tlsVault(t, vault)
+	for name, value := range map[string]string{
+		"VAULT_CACERT": "/ca.pem", "VAULT_CAPATH": "/ca", "VAULT_CACERT_BYTES": string(caPEM), "SSL_CERT_FILE": "/ca.pem", "SSL_CERT_DIR": "/ca",
+	} {
+		t.Run(name, func(t *testing.T) {
+			unsetVaultTLSEnvironment(t)
+			config := api.DefaultConfig()
+			t.Setenv(name, value)
+			err := ConfigureTLS(t.Context(), config, TLSOptions{})
+			if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), name) {
+				t.Fatalf("got %v; want ErrInvalidArgument naming the variable", err)
+			}
+			if err := ConfigureTLS(t.Context(), config, TLSOptions{CACertPEM: caPEM}); err != nil {
+				t.Errorf("with a CA named: %v", err)
+			}
+			var logged bytes.Buffer
+			err = ConfigureTLS(t.Context(), config, TLSOptions{AllowEnvironmentCA: true, Logger: slog.New(slog.NewTextHandler(&logged, nil))})
+			if errors.Is(err, ErrInvalidArgument) || !strings.Contains(logged.String(), "level=WARN") ||
+				!strings.Contains(logged.String(), "event.id=4 event.name=CertificateAuthoritiesFromEnvironment variable="+name) || strings.Contains(logged.String(), value) {
+				t.Errorf("allowed: %v, logged %q", err, logged.String())
+			}
+		})
+	}
+}
+
+func TestNew_RefusesAnHTTPSClient_WhoseRootsTheEnvironmentChose(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	configured := func(options TLSOptions) *api.Client {
+		return newClient(t, "https://vault.example.com:8200", func(config *api.Config) {
+			if err := ConfigureTLS(t.Context(), config, options); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	plain := newClient(t, "https://vault.example.com:8200")
+	t.Setenv("SSL_CERT_FILE", "/ca.pem")
+	allowed := configured(TLSOptions{AllowEnvironmentCA: true})
+	if _, err := New(plain, pipelinetest.NewProtector(t), []string{"item"}, Options{}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "SSL_CERT_FILE") {
+		t.Errorf("got %v; want ErrInvalidArgument naming the variable", err)
+	}
+	if _, err := New(allowed, pipelinetest.NewProtector(t), []string{"item"}, Options{}); err != nil {
+		t.Errorf("allowed: %v", err)
+	}
+}
+
+// An error's body isn't read whole: a client ConfigureTLS configured stops at 64 KiB.
+func TestConfigureTLS_LimitsAnErrorsBody(t *testing.T) {
+	unsetVaultTLSEnvironment(t)
+	var sent atomic.Int64
+	server := httptest.NewTLSServer(endlessRefusal(&sent))
+	t.Cleanup(server.Close)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	client := newClient(t, server.URL, func(config *api.Config) {
+		if err := ConfigureTLS(t.Context(), config, TLSOptions{CACertPEM: caPEM}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var e *Error
+	if err := readItem(t, client, Options{}); !errors.As(err, &e) || e.StatusCode != http.StatusForbidden {
+		t.Errorf("got %v", err)
+	}
+	if got := sent.Load(); got > 64<<20 {
+		t.Errorf("%d MiB of an error's body were read", got>>20)
+	}
+}
+
+// endlessRefusal answers 403 with a body of 256 MiB, counting what was sent.
+func endlessRefusal(sent *atomic.Int64) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		for chunk := make([]byte, 64*1024); sent.Load() < 256<<20; sent.Add(int64(len(chunk))) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	})
+}
+
+// So does one ConfigureTLS never saw, such as a local Vault Agent's over plain http; the application's
+// own CheckRetry still decides.
+func TestNew_LimitsAnErrorsBody_OfAClientConfigureTLSNeverSaw(t *testing.T) {
+	var sent, checked atomic.Int64
+	server := httptest.NewServer(endlessRefusal(&sent))
+	t.Cleanup(server.Close)
+	client := newClient(t, server.URL)
+	client.SetCheckRetry(func(ctx context.Context, response *http.Response, err error) (bool, error) {
+		checked.Add(1)
+		return api.DefaultRetryPolicy(ctx, response, err)
+	})
+	var e *Error
+	if err := readItem(t, client, Options{}); !errors.As(err, &e) || e.StatusCode != http.StatusForbidden {
+		t.Errorf("got %v", err)
+	}
+	if got := sent.Load(); got > 64<<20 {
+		t.Errorf("%d MiB of an error's body were read", got>>20)
+	}
+	if checked.Load() != 1 {
+		t.Errorf("the application's CheckRetry was called %d times", checked.Load())
+	}
+}
+
+func TestNew_LeavesAClientItRefusesAsItWas(t *testing.T) {
+	client := newClient(t, "http://127.0.0.1:1")
+	client.SetCheckRetry(nil)
+	if _, err := New(client, pipelinetest.NewProtector(t), []string{"item"}, Options{KVVersion: 3}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("got %v; want ErrInvalidArgument", err)
+	}
+	if client.CheckRetry() != nil {
+		t.Error("a refused client was changed")
 	}
 }

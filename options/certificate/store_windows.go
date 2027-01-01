@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -59,6 +60,8 @@ func readStore(location StoreLocation, name StoreName) ([]storeCertificate, erro
 		return nil, fmt.Errorf("%w: the store name %q", ErrInvalidOptions, name)
 	}
 	store, err := windows.CertOpenStore(windows.CERT_STORE_PROV_SYSTEM, 0, 0, flags, uintptr(unsafe.Pointer(storeName)))
+	// CertOpenStore takes the name as a uintptr, which doesn't keep it from being collected meanwhile.
+	runtime.KeepAlive(storeName)
 	if err != nil {
 		return nil, nil
 	}

@@ -172,6 +172,8 @@ one that drops them still works, but the receive buffer is left uncleared.
 
 ## Limitations
 
+- **A response over 1 MiB is refused**, over gRPC or REST. A secret is at most 64 KiB. Over REST, at most
+  64 KiB of an error response is read.
 - **Copies the cache can't zero.** Below the codec: the connection's read buffer and TLS's
   decryption buffers, and - if a gRPC compressor such as `google.golang.org/grpc/encoding/gzip` is
   registered in the process, so that Google may compress responses - the compressed bytes gRPC

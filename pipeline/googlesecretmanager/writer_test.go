@@ -25,8 +25,8 @@ type contractStore struct {
 	fake *fakeSecretManager
 }
 
-func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string) (hkdfguard.SecretPipelineWriter, error) {
-	w, err := New(c.t.Context(), testProjectID, protector, secretNames, Options{ClientOptions: c.fake.grpcOptions()})
+func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string, allowPartial bool) (hkdfguard.SecretPipelineWriter, error) {
+	w, err := New(c.t.Context(), testProjectID, protector, secretNames, Options{AllowPartial: allowPartial, ClientOptions: c.fake.grpcOptions()})
 	if err == nil {
 		c.t.Cleanup(func() { _ = w.Close() })
 	}
@@ -53,7 +53,7 @@ func TestContract(t *testing.T) {
 
 func newWriter(t *testing.T, client secretClient, protector hkdfguard.PipelineDataProtector, names ...string) *pipeline.Writer {
 	t.Helper()
-	w, err := newWriterWithClient(client, testProjectID, protector, names)
+	w, err := newWriterWithClient(client, testProjectID, protector, names, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,10 +253,10 @@ func TestNew_ChecksTheClientAndProject(t *testing.T) {
 	protector := pipelinetest.NewProtector(t)
 	for name, create := range map[string]func() error{
 		"no client": func() error {
-			_, err := newWriterWithClient(nil, testProjectID, protector, []string{"item"})
+			_, err := newWriterWithClient(nil, testProjectID, protector, []string{"item"}, false)
 			return err
 		},
-		"no project": func() error { _, err := newWriterWithClient(stub, "", protector, []string{"item"}); return err },
+		"no project": func() error { _, err := newWriterWithClient(stub, "", protector, []string{"item"}, false); return err },
 		// Through New, the arguments are refused before a client is made.
 		"a project path": func() error {
 			_, err := New(t.Context(), "projects/x", protector, []string{"item"}, Options{})
@@ -278,5 +278,19 @@ func TestNew_ChecksTheClientAndProject(t *testing.T) {
 func TestCRC32C_IsCastagnolis(t *testing.T) {
 	if got := gsmcheck.CRC32C([]byte("123456789")); got != 0xE3069283 {
 		t.Fatalf("crc32c = %#x; want 0xe3069283", got)
+	}
+}
+
+// An answer far over what a secret can hold is refused before it is read whole into memory. The client
+// retries the refusal, as it would a quota's, until the context ends.
+func TestOverGRPC_AnOversizedAnswer_IsRefused(t *testing.T) {
+	fake := newFakeSecretManager().serve(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	fake.set("item", make([]byte, gsmcheck.MaxResponseBytes))
+	err := newWriter(t, fake.client(t), pipelinetest.NewProtector(t), "item").PullSecrets(ctx)
+	// Any other error would mean the answer was received, and refused only then.
+	if !errors.Is(err, context.DeadlineExceeded) || len(fake.accessed()) == 0 {
+		t.Fatalf("got %v after %d calls; want the answer never received", err, len(fake.accessed()))
 	}
 }

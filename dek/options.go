@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 	"github.com/runsecure/hkdfguard-go/internal/secretjson"
 )
 
@@ -197,7 +198,7 @@ func OptionsFromJSON(document []byte, section string) (Options, error) {
 	// .NET's configuration refuses it. Option names aren't secret, so it is named.
 	if json.Valid(document) {
 		if name, dup := secretjson.DuplicateMember(document); dup {
-			return Options{}, fmt.Errorf("dek: the JSON document names '%s' more than once in one object", name)
+			return Options{}, fmt.Errorf("dek: the JSON document names '%s' more than once in one object", printable.Text(name))
 		}
 	}
 	raw := json.RawMessage(document)
@@ -205,7 +206,7 @@ func OptionsFromJSON(document []byte, section string) (Options, error) {
 		for _, name := range strings.Split(section, ":") {
 			var object map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &object); err != nil {
-				return Options{}, fmt.Errorf("dek: reading options section '%s': %w", section, err)
+				return Options{}, fmt.Errorf("dek: reading options section '%s': %w", printable.Text(section), err)
 			}
 			var matched []string
 			for key, value := range object {
@@ -216,11 +217,11 @@ func OptionsFromJSON(document []byte, section string) (Options, error) {
 			}
 			switch len(matched) {
 			case 0:
-				return Options{}, fmt.Errorf("dek: the JSON document has no '%s' section", section)
+				return Options{}, fmt.Errorf("dek: the JSON document has no '%s' section", printable.Text(section))
 			case 1:
 			default:
 				slices.Sort(matched)
-				return Options{}, fmt.Errorf("dek: the JSON document's '%s' section is ambiguous: %q all match '%s' ignoring case", section, matched, name)
+				return Options{}, fmt.Errorf("dek: the JSON document's '%s' section is ambiguous: %q all match '%s' ignoring case", printable.Text(section), matched, printable.Text(name))
 			}
 		}
 	}
@@ -228,7 +229,7 @@ func OptionsFromJSON(document []byte, section string) (Options, error) {
 	var options Options
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if err := decoder.Decode(&options); err != nil {
-		return Options{}, fmt.Errorf("dek: reading options section '%s': %w", section, err)
+		return Options{}, fmt.Errorf("dek: reading options section '%s': %w", printable.Text(section), err)
 	}
 	return options, nil
 }

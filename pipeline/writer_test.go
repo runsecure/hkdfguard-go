@@ -61,8 +61,8 @@ var errDown = errors.New("the store is down")
 // contractStore is the contract's view of the fake.
 type contractStore struct{ *fakeStore }
 
-func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string) (hkdfguard.SecretPipelineWriter, error) {
-	return pipeline.New(protector, secretNames, c.fakeStore, pipeline.Options{})
+func (c contractStore) NewWriter(protector hkdfguard.PipelineDataProtector, secretNames []string, allowPartial bool) (hkdfguard.SecretPipelineWriter, error) {
+	return pipeline.New(protector, secretNames, c.fakeStore, pipeline.Options{AllowPartial: allowPartial})
 }
 func (c contractStore) SetText(name, text string)    { c.set(name, text) }
 func (c contractStore) SetKeys(name, json string)    { c.set(name, json) }

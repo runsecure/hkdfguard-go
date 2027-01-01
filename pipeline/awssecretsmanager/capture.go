@@ -3,6 +3,7 @@ package awssecretsmanager
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 
@@ -13,6 +14,7 @@ import (
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/answercheck"
+	"github.com/runsecure/hkdfguard-go/internal/awscheck"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -32,19 +34,28 @@ type captureMiddleware struct {
 	secret *pipeline.Secret
 	ran    bool // a 2xx body was read: the output holds nothing the SDK could have parsed
 
+	// guard ends a plain-http attempt whose connection leaves this host. The store ends it once
+	// GetSecretValue has returned, not HandleDeserialize: the SDK reads an error answer's body after that.
+	guard awscheck.RequestGuard
+
 	// answered is the body's Name, the secret it answers for, read before the SDK is handed the
 	// empty object; nil when it has none.
 	answered *string
 }
 
-// apply is the per-call optFn: it turns response-body logging off and adds the middleware at the
+// apply is the per-call optFn: it turns response-body logging off, refuses an HTTPClient that doesn't
+// verify certificates - here as well as in New, for a Client New can't see into - and adds the middleware at the
 // innermost end of the Deserialize step. The SDK applies APIOptions after its own middleware, and
 // this optFn after the client's options - the application's APIOptions included - so Add(After)
 // puts it after every other Deserialize middleware: next is the HTTP client itself, and the
 // RequestResponseLogger, the interceptors and OperationDeserializer all see the empty object.
 func (m *captureMiddleware) apply(o *secretsmanager.Options) {
 	o.ClientLogMode &^= aws.LogResponseWithBody
+	httpClient := o.HTTPClient
 	o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+		if reason := awscheck.HTTPClient(httpClient); reason != "" {
+			return fmt.Errorf("%w: %s", ErrInvalidArgument, reason)
+		}
 		return stack.Deserialize.Add(m, middleware.After)
 	})
 }
@@ -54,7 +65,18 @@ func (*captureMiddleware) ID() string { return captureMiddlewareID }
 func (m *captureMiddleware) HandleDeserialize(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (
 	out middleware.DeserializeOutput, metadata middleware.Metadata, err error,
 ) {
+	// Checked on the request itself, whatever chose its endpoint: BaseEndpoint, AWS_ENDPOINT_URL, a
+	// profile, or a resolver.
+	if request, ok := in.Request.(*smithyhttp.Request); ok {
+		var reason string
+		if ctx, reason = m.guard.Begin(ctx, request.URL); reason != "" {
+			return out, metadata, fmt.Errorf("%w: %s", ErrInvalidArgument, reason)
+		}
+	}
 	out, metadata, err = next.HandleDeserialize(ctx, in)
+	if reason := m.guard.Err(); reason != nil {
+		return out, metadata, fmt.Errorf("%w: %w", ErrInvalidArgument, reason)
+	}
 	if err != nil {
 		return out, metadata, err
 	}

@@ -45,8 +45,9 @@
 // signature (Authenticode on Windows, Developer ID on macOS) and whether its certificate or
 // notarization has been revoked, the dynamic linker's environment, and - after loading - which file
 // the dynamic linker actually mapped. The library must also be release 0.9.4 or later on every
-// platform: its signed version on Windows and macOS, and the installed libhkdfguard1 package's
-// version, as dpkg (or, on an RPM distribution, rpm) records it, on Linux. LibraryCapabilities reports which function groups it
+// platform: its signed version on Windows and macOS, and on Linux the version the
+// library states itself, or for 0.9.4, which states none, its installed package's version, as dpkg
+// (or, on an RPM distribution, rpm) records it. LibraryCapabilities reports which function groups it
 // exports; a group missing from a library that passed the version check means a broken install, and
 // a call that needs it fails with hkdfguard.ErrUnsupported.
 //

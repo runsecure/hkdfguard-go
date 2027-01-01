@@ -135,9 +135,10 @@ func TestNewSecretSource_RefusesBadArguments(t *testing.T) {
 		{"test.service", map[string]string{"pw": "relative.secret"}, fs.ErrInvalid},
 		{"test.service", map[string]string{"pw": ""}, fs.ErrInvalid},
 		{"test.service", map[string]string{"pw": "/a\x00b"}, fs.ErrInvalid},
+		{"test.service", map[string]string{"a\nb": secretPath}, fs.ErrInvalid},
 	}
 	for _, c := range checks {
-		if _, err := newSecretSource(load, "linux", c.service, c.files); !errors.Is(err, c.want) {
+		if _, err := newSecretSource(load, "linux", c.service, c.files); !errors.Is(err, c.want) || strings.ContainsAny(err.Error(), "\x00\n") {
 			t.Errorf("%q %v: error = %v, want %v", c.service, c.files, err, c.want)
 		}
 	}

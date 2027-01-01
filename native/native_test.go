@@ -227,7 +227,9 @@ func TestTheInstalledLibrary_HasEveryGroup_AndSecretsOnLinuxOnly(t *testing.T) {
 
 func TestTheInstalledLibrary_RefusesAMissingKeyFile_WithADescribedError(t *testing.T) {
 	// Opening a key file reads it before anything needs a KEK: a file that isn't there is refused
-	// with a status this platform describes - which proves the binding reached the library.
+	// with a status this platform describes - which proves the binding reached the library. On Linux the
+	// library needs a policy file before it does anything, and its package installs none: on a host
+	// without one, that is the refusal.
 	library := installedLibrary(t)
 	path := filepath.Join(keyFileDirectory(t), "missing", "dek.bin")
 
@@ -237,7 +239,11 @@ func TestTheInstalledLibrary_RefusesAMissingKeyFile_WithADescribedError(t *testi
 	if provider != nil || !errors.As(err, &nativeErr) {
 		t.Fatalf("OpenKeyFile = %v, %v; want an *Error", provider, err)
 	}
-	if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
+	if _, statErr := os.Lstat("/etc/hkdfguard/policy.toml"); runtime.GOOS == "linux" && errors.Is(statErr, fs.ErrNotExist) {
+		if nativeErr.Status != errPolicyInvalid || !strings.Contains(err.Error(), "missing") {
+			t.Errorf("error = %v (status %d), want the library's refusal of a missing policy (%d)", err, nativeErr.Status, errPolicyInvalid)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("error = %v (status %d), want fs.ErrNotExist or fs.ErrPermission", err, nativeErr.Status)
 	}
 	if library.describeStatus(nativeErr.Status) == "" || !strings.Contains(err.Error(), path) {

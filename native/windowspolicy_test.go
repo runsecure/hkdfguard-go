@@ -203,7 +203,9 @@ func TestWinADLLForAnotherArchitecture_IsRefused(t *testing.T) {
 
 func TestWinRevocationDecision_RefusesOnlyADefiniteRevocation(t *testing.T) {
 	const path = `C:\Program Files\HkdfGuard\v1\HkdfGuard.dll`
-	requireUntrusted(t, winRevocationDecision(path, 0x800B010C), path, "revoked") // CERT_E_REVOKED
+	requireUntrusted(t, winRevocationDecision(path, 0x800B010C), path, "revoked")              // CERT_E_REVOKED
+	requireUntrusted(t, winRevocationDecision(path, 0x80092010), path, "revoked")              // CRYPT_E_REVOKED
+	requireUntrusted(t, winRevocationDecision(path, 0x800B0111), path, "explicitly distrusts") // TRUST_E_EXPLICIT_DISTRUST
 
 	for _, status := range []uint32{
 		0,          // success: not revoked

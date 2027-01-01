@@ -37,10 +37,11 @@
 // another. Any other name, a missing file, a missing folder and an empty file are all reported
 // missing - Decrypt returns 0 - so the cache can sit in a cache.Collection beside sources with other
 // naming rules. A missing secret isn't remembered: its file is looked for again on the next lookup.
-// Names are matched exactly in the cache, and files are found as the filesystem finds them: exactly
-// on Linux, ignoring case on Windows and, by default, macOS. A file longer than MaxFileLength bytes
-// is refused with an error
-// matching securefile.ErrTooLarge, reading no more than one byte past that; a value that isn't in
+// Names match ignoring ASCII case on every platform, as a value's binding does: "DB-PASSWORD" finds
+// the file db-password, on Linux too, and every spelling shares one cached value. So a folder
+// holding two files whose names differ only in case - possible on Linux - is refused for that name
+// with ErrAmbiguousName: either file would read as the other. A file longer than MaxFileLength bytes
+// is refused with an error matching securefile.ErrTooLarge, reading no more than one byte past that; a value that isn't in
 // the format provider's form fails with the provider's error (dek.ErrInvalidFormat), and one under
 // a key version the ring doesn't hold with hkdfguard.ErrKeyNotFound. Any other failure to read a
 // file is returned as securefile reports it, and nothing is cached.

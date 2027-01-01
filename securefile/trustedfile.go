@@ -36,7 +36,7 @@ import (
 // open for writing or without sharing it for reading, still after waits of 25, 50, 100 and 200 ms,
 // or under an opportunistic lock it hasn't released within 5 seconds. Any account that may read a
 // file can hold it either way, so on Windows keep a file the service depends on readable by no
-// untrusted account (or set RequirePrivateSecrets for a secret one). The read is never left waiting
+// untrusted account. The read is never left waiting
 // on such a lock. An empty path, one holding a NUL, or a maxBytes that isn't positive (or is
 // math.MaxInt) fails with an error wrapping fs.ErrInvalid; a trust naming a Windows principal that
 // can't be trusted, ErrInvalidTrust; a platform other than Windows, Linux or Apple silicon macOS,
@@ -56,9 +56,9 @@ func ReadTrustedFile(ctx context.Context, path string, trust KeyFileTrust, maxBy
 // the slice, and should zero any copy it makes. Go's collector never moves a heap buffer, so there
 // is no copy of it elsewhere to zero.
 //
-// With trust's RequirePrivateSecrets set, it also refuses - with ErrUntrusted, as a location that
+// It also refuses - with ErrUntrusted, as a location that
 // isn't trusted - a file that anyone but the administrators, the trusted principals, this process's
-// account and the secret reader groups may read (KeyFileTrustOptions.RequirePrivateSecrets).
+// account and the secret reader groups may read, unless trust allows it (KeyFileTrustOptions.AllowSharedSecrets).
 //
 // It fails as ReadTrustedFile does, and with an error wrapping fs.ErrInvalid when parse is nil; an
 // error parse returns is returned as it is. parse isn't called for a file it refuses.
@@ -66,8 +66,8 @@ func ParseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrus
 	return parseTrustedFile(ctx, path, trust, maxBytes, true, parse)
 }
 
-// parseTrustedFile is ParseTrustedFile; secret marks contents that are themselves secret, which
-// trust's RequirePrivateSecrets holds to who may read them.
+// parseTrustedFile is ParseTrustedFile; secret marks contents that are themselves secret, which are held
+// to who may read them unless trust allows sharing.
 func parseTrustedFile[T any](ctx context.Context, path string, trust KeyFileTrust, maxBytes int, secret bool, parse func(contents []byte) (T, error)) (T, error) {
 	var result T
 	if err := checkMaxBytes(maxBytes); err != nil {

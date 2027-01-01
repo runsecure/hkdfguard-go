@@ -223,7 +223,8 @@ const (
 // and the password comes from the secret PasswordSecretName names, never from configuration. An
 // unprotected key file is refused unless AllowUnprotectedPrivateKey is set.
 type FileOptions struct {
-	// Path is the certificate file - PKCS#12, or a PEM certificate.
+	// Path is the certificate file - PKCS#12, or a PEM certificate, which must not hold the
+	// private key too: a PEM file with one is refused.
 	Path string `json:"Path,omitempty"`
 
 	// Format is the file's format; empty for FormatPKCS12. Matched ignoring case.
@@ -241,7 +242,9 @@ type FileOptions struct {
 
 	// AllowUnprotectedPrivateKey accepts a key file with no password - a PKCS#12 file without one,
 	// or a plain PEM key - whose private key is then plaintext on disk, protected only by file
-	// permissions. Default false; set it only for development.
+	// permissions. Unless it is set, a PKCS#12 file must have its integrity check (MAC) and any key in
+	// it encrypted, even when read for its certificate alone. Default false; set it only for
+	// development.
 	AllowUnprotectedPrivateKey bool `json:"AllowUnprotectedPrivateKey,omitempty"`
 }
 

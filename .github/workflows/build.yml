@@ -11,6 +11,9 @@
 # round trips are reported as skipped too: this workflow sets no HKDFGUARD_TEST_* variable and holds
 # no AWS, Azure, Google or Vault credentials.
 #
+# The pipeline-agent job runs the tests check.sh skips for want of hkdfguard-pipeline: it builds the
+# real tool, from a pinned commit of hkdfguard-native-linux, and runs scripts/check-pipeline-agent.sh.
+#
 # Holds no secrets and needs no write permission.
 name: Build
 
@@ -49,6 +52,7 @@ jobs:
             go.sum
             securefile/go.sum
             cryptoprovider/managed/go.sum
+            cryptoprovider/pipelineagent/go.sum
             native/go.sum
             cache/awssecretsmanager/go.sum
             cache/azurekeyvault/go.sum
@@ -68,3 +72,49 @@ jobs:
       - name: Check every module
         shell: bash
         run: scripts/check.sh
+
+  pipeline-agent:
+    name: pipeline agent, with the native tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A commit, not a branch, so that a change there can't fail (or alter) a build here, a release's
+      # included. Nothing moves it by itself: Dependabot doesn't. Move it when hkdfguard-pipeline
+      # changes, and to the release's commit once a release has the tool.
+      - name: Check out hkdfguard-native-linux
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: runsecure/hkdfguard-native-linux
+          ref: 53667edaa6f2be69254e6da71a3cddf22e902a15 # 0.9.5, before its release
+          path: native-linux
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache-dependency-path: integration/go.sum
+
+      - name: Install the Rust toolchain hkdfguard-native-linux pins
+        working-directory: native-linux
+        run: rustup toolchain install
+
+      # The agent accepts only a folder that nobody but this user or root can change, all the way up.
+      # One beneath / is that whatever the runner's home folder allows.
+      - name: Make a private folder for the tests
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /hkdfguard-tests
+
+      - name: Test the agent against the native tools
+        env:
+          HKDFGUARD_TEST_TMPDIR: /hkdfguard-tests
+        run: |
+          echo "RLIMIT_MEMLOCK: $(ulimit -l) KiB (the agent needs 4096)"
+          scripts/check-pipeline-agent.sh native-linux

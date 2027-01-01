@@ -3,14 +3,15 @@
 # Turns a release tag into the module it releases, and checks that module can be released. Prints
 # key=value lines (what the release workflow writes to $GITHUB_OUTPUT):
 #
-#   module_dir    the module's directory: ".", securefile, cryptoprovider/managed, native,
+#   module_dir    the module's directory: ".", securefile, cryptoprovider/managed,
+#                 cryptoprovider/pipelineagent, native,
 #                 cache/awssecretsmanager, cache/azurekeyvault, cache/googlesecretmanager,
 #                 cache/hashicorpvault, cache/filepersecret, cache/jsonsecretsfile, pipeline,
 #                 pipeline/awssecretsmanager, pipeline/azurekeyvault, pipeline/googlesecretmanager,
 #                 pipeline/hashicorpvault, integration/configurationresolver or options/certificate
 #   module_path   its module path
 #   artifact      the name of its source archive: hkdfguard-go, hkdfguard-go-managed,
-#                 hkdfguard-go-native, ...; a cache module's carries "cache-"
+#                 hkdfguard-go-pipelineagent, hkdfguard-go-native, ...; a cache module's carries "cache-"
 #                 (hkdfguard-go-cache-azurekeyvault), a pipeline module's is
 #                 hkdfguard-go-pipeline or carries "pipeline-" (hkdfguard-go-pipeline-azurekeyvault),
 #                 integration/configurationresolver's is hkdfguard-go-integration-configurationresolver,
@@ -22,6 +23,7 @@
 #
 #   vMAJOR.MINOR.PATCH[-suffix]                          the root module
 #   cryptoprovider/managed/vMAJOR.MINOR.PATCH[-suffix]   that nested module
+#   cryptoprovider/pipelineagent/vMAJOR.MINOR.PATCH[-suffix] that nested module
 #   native/vMAJOR.MINOR.PATCH[-suffix]                   that nested module
 #   cache/<store>/vMAJOR.MINOR.PATCH[-suffix]            that nested module: awssecretsmanager,
 #                                                        azurekeyvault, googlesecretmanager,
@@ -55,7 +57,7 @@ readonly SEMVER='v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?'
 if [[ ${tag} =~ ^${SEMVER}$ ]]; then
     module_dir="."
     artifact="hkdfguard-go"
-elif [[ ${tag} =~ ^(securefile|cryptoprovider/managed|native)/${SEMVER}$ ]]; then
+elif [[ ${tag} =~ ^(securefile|cryptoprovider/managed|cryptoprovider/pipelineagent|native)/${SEMVER}$ ]]; then
     module_dir="${BASH_REMATCH[1]}"
     artifact="hkdfguard-go-$(basename "${module_dir}")"
 elif [[ ${tag} =~ ^(cache/(awssecretsmanager|azurekeyvault|googlesecretmanager|hashicorpvault|filepersecret|jsonsecretsfile))/${SEMVER}$ ]]; then
@@ -71,7 +73,7 @@ elif [[ ${tag} =~ ^(options/certificate)/${SEMVER}$ ]]; then
     module_dir="${BASH_REMATCH[1]}"
     artifact="hkdfguard-go-options-certificate"
 else
-    die "tag '${tag}' is not vMAJOR.MINOR.PATCH (optionally -suffix), on its own or under securefile/, cryptoprovider/managed/, native/, cache/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault,filepersecret,jsonsecretsfile}/, pipeline/, pipeline/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault}/, integration/configurationresolver/ or options/certificate/"
+    die "tag '${tag}' is not vMAJOR.MINOR.PATCH (optionally -suffix), on its own or under securefile/, cryptoprovider/managed/, cryptoprovider/pipelineagent/, native/, cache/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault,filepersecret,jsonsecretsfile}/, pipeline/, pipeline/{awssecretsmanager,azurekeyvault,googlesecretmanager,hashicorpvault}/, integration/configurationresolver/ or options/certificate/"
 fi
 version="${tag##*/}"
 
@@ -88,7 +90,7 @@ expected_path="github.com/runsecure/hkdfguard-go"
 # Anything else - another module, a remote target, a version on either side, or a path that isn't
 # that sibling's own directory - would build here differently from how it builds for a consumer.
 repo_root="$(pwd -P)"
-while read -r old_path old_version new_path new_version; do
+while IFS=$'\t' read -r old_path old_version new_path new_version; do
     [[ -n ${old_path} ]] || continue
     [[ ${old_path} == github.com/runsecure/hkdfguard-go || ${old_path} == github.com/runsecure/hkdfguard-go/* ]] ||
         die "${gomod} replaces '${old_path}'; only this repository's own modules may be replaced"
@@ -97,17 +99,20 @@ while read -r old_path old_version new_path new_version; do
     target="$(cd "${module_dir}/${new_path}" 2>/dev/null && pwd -P)" || die "${gomod} replaces '${old_path}' with '${new_path}', which does not exist"
     want="${repo_root}${old_path#github.com/runsecure/hkdfguard-go}"
     [[ ${target} == "${want}" ]] || die "${gomod} replaces '${old_path}' with '${new_path}', not that module's directory in this repository"
-# Each replace as "old-path old-version new-path new-version", "-" for a version not given, from
-# go mod edit -json's fixed layout: one tab-indented object per replace, Old then New.
+# Each replace as "old-path old-version new-path new-version", tab-separated as a path may hold spaces,
+# "-" for a version not given, from go mod edit -json's fixed layout: one tab-indented object per replace, Old then New.
 done < <(go mod edit -json "${gomod}" | awk '
+    # The value of a line reading "name": "value", whole, whatever it holds.
+    function value() { sub(/^[^:]*: "/, ""); sub(/",?$/, ""); return $0 }
+    BEGIN { OFS = "\t" }
     /^\t"Replace": \[/ { inreplace = 1; next }
     !inreplace { next }
     /^\t\]/ { inreplace = 0; next }
     /^\t\t\{/ { oldpath = oldversion = newpath = newversion = "-" }
-    /"Old": \{/ { side = "old" }
-    /"New": \{/ { side = "new" }
-    /"Path":/ { gsub(/[",]/, "", $2); if (side == "old") oldpath = $2; else newpath = $2 }
-    /"Version":/ { gsub(/[",]/, "", $2); if (side == "old") oldversion = $2; else newversion = $2 }
+    /^\t+"Old": \{/ { side = "old" }
+    /^\t+"New": \{/ { side = "new" }
+    /^\t+"Path":/ { if (side == "old") oldpath = value(); else newpath = value() }
+    /^\t+"Version":/ { if (side == "old") oldversion = value(); else newversion = value() }
     /^\t\t\}/ { print oldpath, oldversion, newpath, newversion }
 ')
 if grep -q 'v0.0.0-00010101000000-000000000000' "${gomod}"; then

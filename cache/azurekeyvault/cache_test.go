@@ -3,7 +3,6 @@ package azurekeyvault
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -83,10 +82,10 @@ func TestAJSONSecret_IsCachedWholeAndByKey_FromOneCall_AndTheSDKNeverSeesIt(t *t
 	mustGet(t, c, "App-Credentials#port", "5432")
 	mustGet(t, c, "App-Credentials", keyValueSecret)
 
-	// Secret names ignore case; keys don't. A key the secret doesn't hold costs a fetch.
+	// Secret names ignore case; keys don't. A key the secret doesn't hold costs one fetch.
 	requireMissing(t, c, "App-Credentials#PORT")
 
-	requireGets(t, vault, "App-Credentials", "App-Credentials", "App-Credentials")
+	requireGets(t, vault, "App-Credentials", "App-Credentials")
 	for _, body := range vault.bodies() {
 		if strings.Contains(body, "credential") {
 			t.Fatalf("the SDK was given the secret: %s", body)
@@ -145,8 +144,21 @@ func TestNamesDifferingInCase_AreOneEntry_AndOneFetch(t *testing.T) {
 	requireGets(t, vault, "db-password")
 }
 
-func TestAMissingSecret_IsMissing_AndIsLookedUpAgainUntilItExists(t *testing.T) {
+func TestAMissingSecret_IsMissing_AndIsRememberedForAWhile(t *testing.T) {
 	c, vault := newCache(t, fakeCredential{}, nil)
+
+	requireMissing(t, c, "later") // Decrypt and MaxDecryptedLength: one fetch
+	vault.set("later", "now here")
+	requireMissing(t, c, "later")
+	requireGets(t, vault, "later")
+}
+
+func TestAMissingSecret_IsLookedUpAgainUntilItExists_WhenMissesArentRemembered(t *testing.T) {
+	vault := newFakeVault()
+	c, err := New(vaultURL, fakeCredential{}, newRing(t), Options{ClientOptions: vault.options(), MissLifetime: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	requireMissing(t, c, "later") // Decrypt and MaxDecryptedLength: two fetches
 
@@ -385,6 +397,15 @@ func TestOptionsThatLogResponseBodies_AreRefused(t *testing.T) {
 	}
 }
 
+// It would send the bearer token to whatever a server's challenge names.
+func TestDisablingChallengeResourceVerification_IsRefused(t *testing.T) {
+	options := &azsecrets.ClientOptions{DisableChallengeResourceVerification: true}
+
+	if _, err := New(vaultURL, fakeCredential{}, newRing(t), Options{ClientOptions: options}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "DisableChallengeResourceVerification") {
+		t.Fatalf("got %v; want ErrInvalidArgument", err)
+	}
+}
+
 type markerPolicy struct{}
 
 func (markerPolicy) Do(req *policy.Request) (*http.Response, error) { return req.Next() }
@@ -444,9 +465,10 @@ func TestTheDefaultOptions_MakeNoCallUntilASecretIsRequested(t *testing.T) {
 	requireMissing(t, c, "not:a:secret")
 }
 
-// A refused vault URL is named by scheme, host and path alone: it may carry credentials.
+// A refused vault URL is never quoted with what may be credentials.
 func TestNew_ARefusedVaultURL_IsNeverQuotedWhole(t *testing.T) {
-	for _, vaultURL := range []string{"http://user:hunter2@myvault.vault.azure.net/?sig=hunter2#hunter2", "https://user:hunter2@[::1/"} {
+	for _, vaultURL := range []string{"http://user:hunter2@myvault.vault.azure.net/?sig=hunter2#hunter2", "https://user:hunter2@[::1/",
+		"https://user:hunter2@myvault.vault.azure.net/", "https://myvault.vault.azure.net/hunter2", "https://myvault.vault.azure.net/?sig=hunter2", "https://myvault.vault.azure.net/#hunter2"} {
 		_, err := New(vaultURL, fakeCredential{}, newRing(t), Options{})
 		if !errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("got %v", err)
@@ -515,15 +537,37 @@ func TestAResponseForAnotherSecret_IsRefused_AndNothingIsCached(t *testing.T) {
 	}
 }
 
-// azcore reads an error response's body whole and quotes it; under the client's transport it is cut
-// at errorbody.MaxBytes.
-func TestAnErrorResponsesBody_IsReadOnlyUpToItsLimit(t *testing.T) {
-	c, vault := newCache(t, fakeCredential{}, nil)
-	vault.okStatus = http.StatusInternalServerError
-	vault.rawBody = `{"error":{"code":"Huge","message":"` + strings.Repeat("x", 4*errorbody.MaxBytes) + `"}}`
+// azcore reads an error response's body whole and quotes it; under the client's transport only Key
+// Vault's own error, of at most errorbody.MaxBytes, reaches it.
+func TestAnErrorBodyThatIsntKeyVaults_StaysOutOfTheError(t *testing.T) {
+	for _, body := range []string{
+		`{"value":"S3CRET"}`, `{"error":{"code":"Forbidden"},"value":"S3CRET"}`, "S3CRET",
+		`{"error":{"code":"Huge","message":"S3CRET` + strings.Repeat("x", 4*errorbody.MaxBytes) + `"}}`,
+	} {
+		c, vault := newCache(t, fakeCredential{}, nil)
+		vault.okStatus = http.StatusForbidden
+		vault.rawBody = body
 
-	_, err := c.Decrypt(t.Context(), "item", make([]byte, 16))
-	if err == nil || len(err.Error()) > errorbody.MaxBytes+4096 {
-		t.Fatalf("got an error of %d bytes", len(fmt.Sprint(err)))
+		_, err := c.Decrypt(t.Context(), "item", make([]byte, 16))
+		if err == nil || strings.Contains(err.Error(), "S3CRET") || !strings.Contains(err.Error(), "ResponseWithheld") {
+			t.Errorf("got %.300v", err)
+		}
+	}
+}
+
+// A 404 is a missing secret only when Key Vault says so itself.
+func TestA404ThatIsNotKeyVaults_IsAFailure(t *testing.T) {
+	for _, body := range []string{
+		"<html><body><h1>404 Not Found</h1></body></html>", `{"message":"SecretNotFound"}`, `{"code":"SecretNotFound"}`,
+		`{"error":{"code":"ResourceNotFound","message":"No such host."}}`,
+	} {
+		c, vault := newCache(t, fakeCredential{}, nil)
+		vault.okStatus = http.StatusNotFound
+		vault.rawBody = body
+
+		var responseErr *azcore.ResponseError
+		if _, err := c.Decrypt(t.Context(), "item", make([]byte, 16)); !errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: got %v", body, err)
+		}
 	}
 }

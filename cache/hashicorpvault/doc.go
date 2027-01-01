@@ -11,7 +11,7 @@
 //
 //	config := api.DefaultConfig() // VAULT_ADDR, VAULT_NAMESPACE, ... from the environment
 //	config.DisableRedirects = true // or VAULT_DISABLE_REDIRECTS=true; New refuses a client that follows redirects
-//	// VAULT_CACERT, VAULT_CLIENT_CERT, ... read again, each only from where no untrusted account could write it
+//	// the CA in TLSOptions, VAULT_CLIENT_CERT, ... read, each only from where no untrusted account could write it
 //	if err := hashicorpvault.ConfigureTLS(ctx, config, hashicorpvault.TLSOptions{FileTrust: deployers}); err != nil { ... }
 //	client, err := api.NewClient(config) // VAULT_TOKEN, or log in with an auth method and SetToken
 //	if err != nil { ... }
@@ -28,7 +28,8 @@
 //   - The address (the .NET constructor's address): api.Config.Address or VAULT_ADDR, or
 //     AgentAddress / VAULT_AGENT_ADDR for a local Vault Agent - a path kept as a prefix, as in .NET.
 //   - TLS (.NET's VaultTlsOptions): ConfigureTLS, which reads the CA file or folder and the client
-//     certificate and key - from TLSOptions, or VAULT_CACERT and the other VAULT_* TLS variables -
+//     certificate and key - from TLSOptions, or the VAULT_* TLS variables (for a CA, only with
+//     TLSOptions.AllowEnvironmentCA) -
 //     each through securefile.ReadTrustedFile, refusing one that anyone but administrators and the
 //     principals TLSOptions.FileTrust names could have written (.NET's FileTrust). New refuses a
 //     client whose CA pool or client certificate came from anywhere else - api.DefaultConfig and

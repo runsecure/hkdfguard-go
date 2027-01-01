@@ -11,6 +11,8 @@ import (
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/internal/answercheck"
+	"github.com/runsecure/hkdfguard-go/internal/awscheck"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 )
 
@@ -44,6 +46,13 @@ type Client interface {
 }
 
 var _ Client = (*secretsmanager.Client)(nil)
+
+// Options are the writer's optional settings; the zero value is the default.
+type Options struct {
+	// AllowPartial lets the secrets a pull found be written when it found no value for some of the
+	// others; see pipeline.Options.
+	AllowPartial bool
+}
 
 // New returns a *pipeline.Writer pulling secretNames from AWS Secrets Manager through client, every
 // value encrypted by protector - the Go port of the .NET AwsSecretsManagerSecretPipelineWriter.
@@ -82,15 +91,28 @@ var _ Client = (*secretsmanager.Client)(nil)
 // Identity on EKS through the default chain - region, retries, timeouts, HTTP client). The
 // protector is the caller's too: the writer never closes it. New makes no call.
 //
-// It fails with ErrInvalidArgument when client is nil; and, matching pipeline.ErrInvalidArgument
-// too, when pipeline.New refuses the protector or secretNames: no protector, no names, a name
-// Secrets Manager can't hold (see IsValidSecretName) with a key after '#' if any, one whose file
-// name cache/filepersecret can't read, or two with the same file name in any case.
-func New(client Client, protector hkdfguard.PipelineDataProtector, secretNames []string) (*pipeline.Writer, error) {
+// It fails with ErrInvalidArgument when client is nil, when it doesn't verify the server's
+// certificate (InsecureSkipVerify), or when its endpoint is plain http anywhere but loopback -
+// checked again on each request, for an endpoint New can't see; and, matching
+// pipeline.ErrInvalidArgument too, when pipeline.New refuses the protector or secretNames: no
+// protector, no names, a name Secrets Manager can't hold (see IsValidSecretName) with a key after
+// '#' if any, one whose file name cache/filepersecret can't read, or two with the same file name
+// in any case.
+func New(client Client, protector hkdfguard.PipelineValueEncryptor, secretNames []string, options Options) (*pipeline.Writer, error) {
 	if client == nil {
 		return nil, fmt.Errorf("%w: a Secrets Manager client is required (a *secretsmanager.Client)", ErrInvalidArgument)
 	}
-	writer, err := pipeline.New(protector, secretNames, &secretStore{client: client}, pipeline.Options{})
+	if c, ok := client.(interface{ Options() secretsmanager.Options }); ok {
+		options := c.Options()
+		reason := awscheck.BaseEndpoint(options.BaseEndpoint)
+		if reason == "" {
+			reason = awscheck.HTTPClient(options.HTTPClient)
+		}
+		if reason != "" {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidArgument, reason)
+		}
+	}
+	writer, err := pipeline.New(protector, secretNames, &secretStore{client: client}, pipeline.Options{AllowPartial: options.AllowPartial})
 	if err != nil {
 		return nil, &argumentError{err: err}
 	}
@@ -125,13 +147,14 @@ func (s *secretStore) ReadSecret(ctx context.Context, name string, secret *pipel
 	// The value reaches secret through the capture middleware; the output holds nothing, so it isn't
 	// read here.
 	capture := &captureMiddleware{ctx: ctx, secret: secret}
+	defer capture.guard.End()
 	out, err := s.client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{SecretId: aws.String(name)}, capture.apply)
 	if err != nil {
 		secret.Reset()
 		if notFound := (*types.ResourceNotFoundException)(nil); errors.As(err, &notFound) {
 			return nil // missing: nothing handed over
 		}
-		return err
+		return printable.Error(err) // it quotes the server's message
 	}
 	if !capture.ran {
 		secret.Reset()

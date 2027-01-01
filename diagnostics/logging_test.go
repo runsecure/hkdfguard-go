@@ -185,7 +185,7 @@ func TestNativeKeyEvents_HaveTheirIDsAndLevels(t *testing.T) {
 		logger, h := newCapturingLogger(true)
 		c.log(logger)
 		r, attrs := single(t, h, c.level, c.id)
-		if attrs[LogKeyEventName].String() != c.name || !strings.Contains(r.Message, "k") {
+		if attrs[LogKeyEventName].String() != c.name || !strings.Contains(r.Message, "k") || attrs[LogKeyKey].String() != "k" {
 			t.Errorf("event %d: name %q, message %q", c.id, attrs[LogKeyEventName].String(), r.Message)
 		}
 	}

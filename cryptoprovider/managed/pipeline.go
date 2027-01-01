@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"sync"
 
 	"github.com/runsecure/hkdfguard-go"
@@ -24,6 +26,9 @@ import (
 // protector encrypts under K_chacha, derived from the DEK, but hands over the DEK itself: the host
 // derives K_chacha the same way. Close zeroes the DEK, K_chacha and the base64 form; every later
 // operation fails with hkdfguard.ErrClosed. Safe for concurrent use.
+//
+// Printing or logging a protector, with any fmt verb or through log/slog, shows its algorithm and key
+// version, never the DEK.
 type PipelineDataProtector struct {
 	formatProvider hkdfguard.EncryptedFormatProvider
 	keyVersion     int
@@ -42,9 +47,13 @@ var _ hkdfguard.PipelineDataProtector = (*PipelineDataProtector)(nil)
 // NewPipelineDataProtector returns a protector with a fresh random DEK, used with algorithm
 // (hkdfguard.AES256GCM unless the pipeline chose otherwise), that stamps every value with
 // keyVersion - the version the host registers this DEK's key file under, with the same algorithm.
+// keyVersion must fit 32 bits, signed, as every port reads it and a KeyRing takes it.
 func NewPipelineDataProtector(formatProvider hkdfguard.EncryptedFormatProvider, keyVersion int, algorithm hkdfguard.AeadAlgorithm) (*PipelineDataProtector, error) {
 	if err := hkdfguard.CheckAeadAlgorithm(algorithm); err != nil {
 		return nil, err
+	}
+	if keyVersion < math.MinInt32 || keyVersion > math.MaxInt32 {
+		return nil, fmt.Errorf("managed: the key version must be between %d and %d, got %d: no host could read the values it stamps", math.MinInt32, math.MaxInt32, keyVersion)
 	}
 	key := make([]byte, KeySize)
 	if _, err := rand.Read(key); err != nil {
@@ -72,6 +81,26 @@ func newPipelineDataProtector(formatProvider hkdfguard.EncryptedFormatProvider, 
 	}
 	return &PipelineDataProtector{formatProvider: formatProvider, keyVersion: keyVersion, algorithm: algorithm, key: key, budget: budget, session: s}, nil
 }
+
+// String describes the protector without its key: fmt prints a struct's unexported fields, the DEK
+// among them, unless the type says otherwise.
+func (p *PipelineDataProtector) String() string {
+	if p == nil {
+		return "managed.PipelineDataProtector(nil)"
+	}
+	return fmt.Sprintf("managed.PipelineDataProtector(%v, key version %d, key redacted)", p.algorithm, p.keyVersion)
+}
+
+// GoString is String, for %#v.
+func (p *PipelineDataProtector) GoString() string { return p.String() }
+
+// Format writes String whatever the verb, so none of them - %x and %d included - prints the key.
+func (p *PipelineDataProtector) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, p.String())
+}
+
+// LogValue is String, for log/slog.
+func (p *PipelineDataProtector) LogValue() slog.Value { return slog.StringValue(p.String()) }
 
 // Algorithm is the one algorithm the DEK is used with - the one the host must configure for its
 // key file.

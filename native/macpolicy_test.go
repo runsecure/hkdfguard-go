@@ -34,12 +34,12 @@ func regularStatus(owner, group, perm uint32) fileStatus {
 	return fileStatus{uid: owner, gid: group, perm: perm, typ: fileRegular}
 }
 
-// A standard system install: /Library/Application Support is root:admin and group-writable.
+// A standard system install, on folders as macOS ships them.
 func macSystemInstall() map[string]fileStatus {
 	return map[string]fileStatus{
 		"/":                                      dirStatus(macRoot, macWheel, 0o755),
 		"/Library":                               dirStatus(macRoot, macWheel, 0o755),
-		"/Library/Application Support":           dirStatus(macRoot, macAdmin, 0o775),
+		"/Library/Application Support":           dirStatus(macRoot, macAdmin, 0o755),
 		"/Library/Application Support/HkdfGuard": dirStatus(macRoot, macWheel, 0o755),
 		macSystemDirectory:                       dirStatus(macRoot, macWheel, 0o755),
 		macSystemPath:                            regularStatus(macRoot, macWheel, 0o644),
@@ -328,36 +328,43 @@ func TestMacAGroupWritableComponentOwnedByAUser_IsRefused(t *testing.T) {
 
 func TestMacAGroupWritableRootDirectory_IsRefused_UnlessTheGroupIsWheelOrAdmin(t *testing.T) {
 	fs := macSystemInstall()
-	fs["/Library/Application Support"] = dirStatus(macRoot, macStaff, 0o775)
+	fs["/Library/Application Support"] = dirStatus(macRoot, macStaff, 0o1775)
 	requireUntrusted(t, macVerify(fs, macSystemPath, macSystemOwners))
 
-	fs["/Library/Application Support"] = dirStatus(macRoot, macWheel, 0o775)
+	fs["/Library/Application Support"] = dirStatus(macRoot, macWheel, 0o1775)
 	if err := macVerify(fs, macSystemPath, macSystemOwners); err != nil {
 		t.Error(err)
 	}
 }
 
-func TestMacTheSystemDirectoriesAboveAnInstall_MayBeAdminWritable(t *testing.T) {
+// Without the sticky bit an administrator could rename the install's folder aside with no password.
+func TestMacTheSystemDirectoriesAboveAnInstall_MayBeAdminWritable_OnlyIfSticky(t *testing.T) {
 	for _, directory := range []string{"/", "/Library", "/Library/Application Support"} {
 		fs := macSystemInstall()
-		fs[directory] = dirStatus(macRoot, macAdmin, 0o775)
+		fs[directory] = dirStatus(macRoot, macAdmin, 0o1775)
 		if err := macVerify(fs, macSystemPath, macSystemOwners); err != nil {
 			t.Errorf("%s: %v", directory, err)
+		}
+		for _, group := range []uint32{macWheel, macAdmin} {
+			fs[directory] = dirStatus(macRoot, group, 0o775)
+			requireUntrusted(t, macVerify(fs, macSystemPath, macSystemOwners), fmt.Sprintf("'%s' is writable by group %d", directory, group), "only if sticky", "chmod g-w")
 		}
 	}
 
 	fs := macUserInstall()
-	fs["/Users"] = dirStatus(macRoot, macAdmin, 0o775)
+	fs["/Users"] = dirStatus(macRoot, macAdmin, 0o1775)
 	if err := macVerify(fs, macUserPath(macHome), macUserOwners); err != nil {
 		t.Errorf("/Users: %v", err)
 	}
+	fs["/Users"] = dirStatus(macRoot, macAdmin, 0o775)
+	requireUntrusted(t, macVerify(fs, macUserPath(macHome), macUserOwners), "'/Users' is writable by group 80")
 }
 
 func TestMacTheInstallsOwnDirectories_AreNeverAdminWritable(t *testing.T) {
 	for _, directory := range []string{"/Library/Application Support/HkdfGuard", macSystemDirectory} {
 		for _, group := range []uint32{macWheel, macAdmin} {
 			fs := macSystemInstall()
-			fs[directory] = dirStatus(macRoot, group, 0o775)
+			fs[directory] = dirStatus(macRoot, group, 0o1775)
 
 			requireUntrusted(t, macVerify(fs, macSystemPath, macSystemOwners), fmt.Sprintf("'%s' is writable by group %d", directory, group))
 		}
@@ -374,7 +381,7 @@ func TestMacTheLibraryFile_IsNeverAdminWritable(t *testing.T) {
 func TestMacAnotherRootOwnedDirectory_GetsNoAdminException(t *testing.T) {
 	// The exception is by exact path: a root-owned, admin-writable home gets none.
 	fs := macUserInstall()
-	fs[macHome] = dirStatus(macRoot, macAdmin, 0o775)
+	fs[macHome] = dirStatus(macRoot, macAdmin, 0o1775)
 
 	requireUntrusted(t, macVerify(fs, macUserPath(macHome), macUserOwners))
 }
@@ -601,9 +608,9 @@ func TestTheProbeExport_IsOneTheBindingCalls(t *testing.T) {
 	}
 }
 
-// An extended ACL entry grants what the mode bits don't show, so the same rule applies to it: a
-// user only as a trusted owner, a group only as an administrative group on a shared system
-// directory, and never a principal that maps to no user or group.
+// An extended ACL entry grants what the mode bits don't show, so only a trusted owner may hold one:
+// never a group, whose entry could grant deleting what is in a sticky folder, nor a principal that
+// maps to no user or group.
 func TestMacAnACLEntryLettingAnotherPrincipalWrite_IsRefused(t *testing.T) {
 	withGrants := func(status fileStatus, grants ...aclWriteGrant) fileStatus {
 		status.aclWriteGrants = grants
@@ -617,6 +624,8 @@ func TestMacAnACLEntryLettingAnotherPrincipalWrite_IsRefused(t *testing.T) {
 		"another user on the library": {macUserPath(macHome), aclWriteGrant{id: macOtherUser}, "lets uid 502 change it"},
 		"a group on the install":      {macHome + "/.hkdfguard", aclWriteGrant{group: true, id: macStaff}, "lets group 20 change it"},
 		"admin on the home folder":    {macHome, aclWriteGrant{group: true, id: macAdmin}, "lets group 80 change it"},
+		"admin on a shared folder":    {"/Users", aclWriteGrant{group: true, id: macAdmin}, "lets group 80 change it"},
+		"wheel on a shared folder":    {"/", aclWriteGrant{group: true, id: macWheel}, "lets group 0 change it"},
 		"everyone":                    {"/", aclWriteGrant{group: true, id: 12}, "lets group 12 change it"},
 		"an unresolvable principal":   {macHome, unknownACLGrantee, "lets an unresolvable principal change it"},
 	} {
@@ -629,9 +638,8 @@ func TestMacAnACLEntryLettingAnotherPrincipalWrite_IsRefused(t *testing.T) {
 
 	fs := macUserInstall()
 	fs[macHome] = withGrants(fs[macHome], aclWriteGrant{id: macUser}, aclWriteGrant{id: macRoot})
-	fs["/Users"] = withGrants(fs["/Users"], aclWriteGrant{group: true, id: macAdmin})
 	if err := macVerify(fs, macUserPath(macHome), macUserOwners); err != nil {
-		t.Errorf("the owner, root, and admin on a shared system directory: %v", err)
+		t.Errorf("the owner and root: %v", err)
 	}
 	system := macSystemInstall()
 	system[macSystemPath] = withGrants(system[macSystemPath], aclWriteGrant{id: macUser})

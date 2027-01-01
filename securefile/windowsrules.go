@@ -145,6 +145,7 @@ const (
 	rightAppendData                   = 0x0004 // FILE_APPEND_DATA; FILE_ADD_SUBDIRECTORY on a folder
 	rightWriteExtendedAttributes      = 0x0010 // FILE_WRITE_EA
 	rightDeleteSubdirectoriesAndFiles = 0x0040 // FILE_DELETE_CHILD
+	rightWriteAttributes              = 0x0100 // FILE_WRITE_ATTRIBUTES
 	rightDelete                       = 0x0001_0000
 	rightChangePermissions            = 0x0004_0000 // WRITE_DAC
 	rightTakeOwnership                = 0x0008_0000 // WRITE_OWNER
@@ -162,6 +163,22 @@ const guardedRights = rightWriteData | rightAppendData | rightWriteExtendedAttri
 // guardedRootRights is, on the drive root, only what lets a principal rename or delete an entry
 // directly beneath it.
 const guardedRootRights = rightDeleteSubdirectoriesAndFiles | rightChangePermissions | rightTakeOwnership | rightGenericAll
+
+// guardedParentRights is, on a folder above one being written into, what lets a principal delete or
+// rename that folder, or an entry in it, or take over the ACL to grant it.
+const guardedParentRights = guardedRootRights | rightDelete
+
+// guardedFolderRights is guardedRights and, for a folder being written into, writing its attributes:
+// enough to turn an empty folder into a junction.
+const guardedFolderRights = guardedRights | rightWriteAttributes
+
+// sidOwnerRights is OWNER RIGHTS: whoever owns the item at the time.
+const sidOwnerRights = "S-1-3-4"
+
+// sidCreatorOwner is CREATOR OWNER: in an inherit-only entry, replaced by whoever creates the file.
+// (CREATOR GROUP becomes that user's primary group, which can be every user of a domain, so it isn't
+// trusted.)
+const sidCreatorOwner = "S-1-3-0"
 
 // ACE types (winnt.h).
 const (
@@ -207,7 +224,7 @@ type winSecurity struct {
 // messages.
 type accountNameFunc func(sid string) string
 
-// secretReaders returns who may read a secret file under KeyFileTrust.RequirePrivateSecrets, as
+// secretReaders returns who may read a secret file, as
 // canonical SID strings: the trusted principals, the account this process runs as (processUser,
 // "" if it can't be read), and SecretReaderWindowsPrincipals, each of which must be a SID and not
 // one every account is in (ErrInvalidTrust).
@@ -313,12 +330,21 @@ func pathPrefixes(fullPath string) []string {
 // so both are ignored. A missing DACL grants everyone everything, and an entry whose trustee can't
 // be read the plain way (an object ACE) can't be evaluated: both are refused.
 func verifyTrustedOnly(security winSecurity, fullPath, item string, guarded uint32, trusted []string, accountName accountNameFunc) error {
+	const owners = "SYSTEM, Administrators, TrustedInstaller or a trusted deployer"
+	if why := whyUntrustedWindows(security, item, guarded, trusted, owners, accountName); why != "" {
+		return untrustedWindows(fullPath, "%s", why)
+	}
+	return nil
+}
+
+// whyUntrustedWindows is why item fails verifyTrustedOnly's rules, or "" if it passes; owners names
+// who may own it.
+func whyUntrustedWindows(security winSecurity, item string, guarded uint32, trusted []string, owners string, accountName accountNameFunc) string {
 	if security.owner == "" || !slices.Contains(trusted, security.owner) {
-		return untrustedWindows(fullPath, "'%s' is owned by %s, not SYSTEM, Administrators, TrustedInstaller or a trusted deployer",
-			item, describePrincipal(security.owner, accountName))
+		return fmt.Sprintf("'%s' is owned by %s, not %s", item, describePrincipal(security.owner, accountName), owners)
 	}
 	if security.daclAbsent {
-		return untrustedWindows(fullPath, "'%s' has no DACL, which grants every user full control", item)
+		return fmt.Sprintf("'%s' has no DACL, which grants every user full control", item)
 	}
 
 	for _, ace := range security.aces {
@@ -330,13 +356,104 @@ func verifyTrustedOnly(security winSecurity, fullPath, item string, guarded uint
 			continue // can only remove access
 		case aceAllowed, aceAllowedCallback:
 			if ace.mask&guarded != 0 && (ace.sid == "" || !slices.Contains(trusted, ace.sid)) {
-				return untrustedWindows(fullPath, "'%s' grants %s to %s", item, describeRights(ace.mask), describePrincipal(ace.sid, accountName))
+				return fmt.Sprintf("'%s' grants %s to %s", item, describeRights(ace.mask), describePrincipal(ace.sid, accountName))
 			}
 		default:
-			return untrustedWindows(fullPath, "'%s' has an access control entry of type 0x%02X, which this check can't evaluate", item, ace.aceType)
+			return fmt.Sprintf("'%s' has an access control entry of type 0x%02X, which this check can't evaluate", item, ace.aceType)
+		}
+	}
+	return ""
+}
+
+// verifyPrivateWindowsFolder fails, with an error wrapping ErrUntrusted, unless the last of folders -
+// the drive root, then each folder down to the one to write into - is one only user, the SID of the
+// account writing, and the administrators can change:
+//
+//   - It, and every folder above it, is owned by SYSTEM, Administrators, TrustedInstaller or user.
+//   - It grants no one else guardedFolderRights, on itself or, through an inherit-only entry, on what
+//     is created in it, since each file written there would take that entry. A folder above it grants no one else
+//     guardedParentRights; creating new entries there is allowed, since it can't affect a folder that
+//     already exists. On the drive root Delete is ignored too: a root can't be deleted or renamed,
+//     and a data drive's grants it to Authenticated Users.
+//   - None of them, the drive root aside, is a symbolic link, junction or other reparse point.
+//
+// They are checked from the root down, so once one has passed, no one else can swap what is below it
+// for another, during the check or the writes that follow it.
+//
+// When asParent, the last of folders is only to have a folder created in it, so it is held to what a
+// folder above the one written into is.
+func verifyPrivateWindowsFolder(folders []string, asParent bool, user string, getSecurity func(string) (winSecurity, error),
+	getAttributes func(string) (uint32, error), accountName accountNameFunc) error {
+	trusted := append(slices.Clone(alwaysTrusted), sidOwnerRights) // whoever owns it is one of the trusted
+	if user != "" {
+		trusted = append(trusted, user)
+	}
+	refused := func(why string) error {
+		return keyFileError(ErrUntrusted, folders[len(folders)-1], "%s. Remove that access, with inherited permissions if it comes from them, "+
+			"or write to a folder under this user's profile.", why)
+	}
+
+	for i, folder := range folders {
+		// Permissions first: they are read through a link, so a link put there afterwards is seen.
+		security, err := getSecurity(folder)
+		if err != nil {
+			return err
+		}
+		guarded := uint32(guardedParentRights)
+		if i == 0 {
+			guarded = guardedRootRights
+		} else {
+			attributes, err := getAttributes(folder)
+			if err != nil {
+				return err
+			}
+			if attributes&fileAttributeReparsePoint != 0 {
+				return refused(fmt.Sprintf("'%s' is a symbolic link, junction or other reparse point; write to the real folder", folder))
+			}
+		}
+		writtenInto := i == len(folders)-1 && !asParent
+		if writtenInto {
+			guarded = guardedFolderRights
+		}
+		const owners = "this user, SYSTEM, Administrators or TrustedInstaller"
+		if why := whyUntrustedWindows(security, folder, guarded, trusted, owners, accountName); why != "" {
+			return refused(why)
+		}
+		if writtenInto {
+			created := append(slices.Clone(trusted), sidCreatorOwner)
+			if why := whyUntrustedWindows(onlyInherited(security), folder, guarded, created, owners, accountName); why != "" {
+				return refused(why + ", on what is created in it")
+			}
 		}
 	}
 	return nil
+}
+
+// onlyInherited is security with its inherit-only entries alone, as they apply to what is created in
+// the folder.
+func onlyInherited(security winSecurity) winSecurity {
+	var aces []winACE
+	for _, ace := range security.aces {
+		if ace.flags&inheritOnlyACE != 0 {
+			ace.flags &^= inheritOnlyACE
+			aces = append(aces, ace)
+		}
+	}
+	security.aces = aces
+	return security
+}
+
+// extendedLength is a long path (absolute and normalized) in its extended-length form, which Win32
+// calls need past MAX_PATH; a shorter one, or one already in it, as it is.
+func extendedLength(path string) string {
+	const longPath = 248
+	if len(path) < longPath || strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+		return path
+	}
+	if strings.HasPrefix(path, `\\`) {
+		return `\\?\UNC\` + path[2:]
+	}
+	return `\\?\` + path
 }
 
 // File read rights (winnt.h): what lets a principal read a file's contents. MAXIMUM_ALLOWED in an
@@ -350,7 +467,7 @@ const (
 // readRights is any right that lets a principal read a file's contents.
 const readRights = rightReadData | rightMaximumAllowed | rightGenericAll | rightGenericRead
 
-// verifyPrivate refuses a secret file, under KeyFileTrust.RequirePrivateSecrets, whose DACL lets
+// verifyPrivate refuses a secret file whose DACL lets
 // anyone but readers (secretReaders) read it: an Allow entry granting any of readRights to another
 // principal. Inherit-only and Deny entries are ignored, and a missing DACL or an entry that can't be
 // evaluated refused, as verifyTrustedOnly does.
@@ -376,11 +493,10 @@ func verifyPrivate(security winSecurity, fullPath string, readers []string, acco
 	return nil
 }
 
-// notPrivateWindows is the refusal of a secret file others may read, under
-// KeyFileTrust.RequirePrivateSecrets.
+// notPrivateWindows is the refusal of a secret file others may read.
 func notPrivateWindows(path, format string, args ...any) *KeyFileError {
 	return keyFileError(ErrUntrusted, path, "'%s' is not private: %s. Let only administrators, the service's account and "+
-		"KeyFileTrustOptions.SecretReaderWindowsPrincipals read it, or turn off RequirePrivateSecrets.", path, fmt.Sprintf(format, args...))
+		"KeyFileTrustOptions.SecretReaderWindowsPrincipals read it, or, if a strong password protects it, set AllowSharedSecrets.", path, fmt.Sprintf(format, args...))
 }
 
 // rightNames names an access mask's bits, as describeRights does: .NET's FileSystemRights names,

@@ -185,6 +185,23 @@ func parseCertificates(data []byte) ([]*x509.Certificate, error) {
 	return certificates, nil
 }
 
+// holdsPrivateKey reports whether any PEM block in data is labelled a private key ("PRIVATE KEY",
+// "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", ...). Nothing is decoded, so a
+// block too malformed to decode counts too.
+func holdsPrivateKey(data []byte) bool {
+	for {
+		_, rest, found := bytes.Cut(data, []byte("-----BEGIN "))
+		if !found {
+			return false
+		}
+		label, _, ended := bytes.Cut(rest, []byte("-----"))
+		if ended && bytes.HasSuffix(label, []byte("PRIVATE KEY")) {
+			return true
+		}
+		data = rest
+	}
+}
+
 // isPEM reports whether data is read as PEM rather than one DER certificate.
 func isPEM(data []byte) bool { return bytes.Contains(data, []byte("-----BEGIN")) }
 

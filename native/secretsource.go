@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/runsecure/hkdfguard-go"
+	"github.com/runsecure/hkdfguard-go/internal/printable"
 )
 
 // SecretSource is a hkdfguard.ProtectedReadOnlyCache over protected-secret files - passwords
@@ -80,10 +81,10 @@ func newSecretSource(load func() (kmsLibrary, error), goos, serviceName string, 
 	for name, path := range protectedSecretFiles {
 		if !IsValidSecretName(name) {
 			return nil, fmt.Errorf("native: '%s' isn't a secret name: 1 to %d lowercase ASCII letters, digits, '.', '_' and '-', exactly as given to hkdfguard protect -sid: %w",
-				name, SecretNameMaxLength, fs.ErrInvalid)
+				printable.Text(name), SecretNameMaxLength, fs.ErrInvalid)
 		}
 		if path == "" || strings.IndexByte(path, 0) >= 0 || !filepath.IsAbs(path) {
-			return nil, fmt.Errorf("native: the protected-secret file for '%s' must be an absolute path, not '%s': %w", name, path, fs.ErrInvalid)
+			return nil, fmt.Errorf("native: the protected-secret file for '%s' must be an absolute path, not '%s': %w", name, printable.Text(path), fs.ErrInvalid)
 		}
 		files[name] = protectedSecret{name: name, path: path}
 	}

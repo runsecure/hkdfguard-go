@@ -29,6 +29,11 @@ const MaxFileLength = 64 * 1024
 // or no key ring or format provider.
 var ErrInvalidArgument = errors.New("filepersecret: invalid argument")
 
+// ErrAmbiguousName reports a lookup of a name that more than one file in the folder has, ignoring
+// ASCII case. A value is bound to its name ignoring case, so either file would read as the other.
+var ErrAmbiguousName = errors.New("filepersecret: the folder holds more than one file with this name in different cases, " +
+	"each of which would read as the other: remove all but one")
+
 // Options are a Cache's settings; the zero value logs nothing.
 type Options struct {
 	// Logger receives a debug record per loaded name while sensitive logging is enabled
@@ -45,9 +50,13 @@ type Cache struct {
 	formatProvider hkdfguard.EncryptedFormatProvider
 	logger         *slog.Logger
 
-	// Each loaded secret's value as its file held it - encrypted, bound to its name - by exact name,
-	// since each spelling is bound, and authenticated, separately. Each a *hkdfguard.KeyTrackingValue.
+	// Each loaded secret's value as its file held it - encrypted, bound to its name - by name in
+	// lower case, as the binding ignores ASCII case: one entry for a file, however its name is spelled.
+	// Each a *hkdfguard.KeyTrackingValue.
 	values sync.Map
+
+	// The names in the folder, so a run of misses doesn't list it once each.
+	listing folderListing
 }
 
 var _ hkdfguard.ProtectedReadOnlyCache = (*Cache)(nil)
@@ -121,8 +130,9 @@ func IsValidName(name string) bool {
 // It fails with hkdfguard.ErrAuthenticationFailed when the file's value wasn't encrypted for this
 // name, or was altered; with a *securefile.KeyFileError when the file's location isn't trusted
 // (securefile.ErrUntrusted), this account may not read it (fs.ErrPermission) or it is over
-// MaxFileLength (securefile.ErrTooLarge); and with hkdfguard.ErrKeyNotFound when the value's key
-// version isn't in the ring.
+// MaxFileLength (securefile.ErrTooLarge); with ErrAmbiguousName when the folder holds this
+// name in more than one case; and with hkdfguard.ErrKeyNotFound when the value's key version isn't
+// in the ring.
 func (c *Cache) Decrypt(ctx context.Context, name string, result []byte) (int, error) {
 	telemetry := diagnostics.Cache
 	ctx, span := telemetry.Start(ctx, diagnostics.SpanCacheDecrypt)
@@ -159,13 +169,17 @@ func (c *Cache) MaxDecryptedLength(ctx context.Context, name string) (int, bool,
 // can't be a file name or there is no value. Concurrent misses may each load the file; the first
 // stored is kept.
 func (c *Cache) value(ctx context.Context, name string) (*hkdfguard.KeyTrackingValue, bool, error) {
-	if cached, ok := c.values.Load(name); ok {
-		return cached.(*hkdfguard.KeyTrackingValue), true, nil
+	// Checked first: only an ASCII name is valid, so lower-casing one is ignoring ASCII case alone.
+	valid := IsValidName(name)
+	if valid {
+		if cached, ok := c.values.Load(strings.ToLower(name)); ok {
+			return cached.(*hkdfguard.KeyTrackingValue), true, nil
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if !IsValidName(name) {
+	if !valid {
 		return nil, false, nil
 	}
 	return c.load(ctx, name)
@@ -177,10 +191,7 @@ func (c *Cache) load(ctx context.Context, name string) (*hkdfguard.KeyTrackingVa
 	telemetry := diagnostics.Cache
 	ctx, span := telemetry.Start(ctx, diagnostics.SpanCachePopulate)
 	defer span.End()
-	if telemetry.SensitiveLoggingEnabled() {
-		telemetry.LogSensitiveOperation(span, diagnostics.SpanCachePopulate, diagnostics.AttrName.String(name))
-		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCachePopulate, name)
-	}
+	telemetry.LogSensitiveOperation(span, diagnostics.SpanCachePopulate, diagnostics.AttrName.String(name))
 
 	value, found, err := c.readValue(ctx, name)
 	if err != nil {
@@ -191,19 +202,27 @@ func (c *Cache) load(ctx context.Context, name string) (*hkdfguard.KeyTrackingVa
 		cachevalue.RecordPopulate(ctx, diagnostics.ResultError)
 		return nil, false, err
 	}
+	if telemetry.SensitiveLoggingEnabled() {
+		// Only once the file has been read: a record that says "completed" must not precede the outcome.
+		diagnostics.SensitiveOperationLogged(ctx, c.logger, diagnostics.SpanCachePopulate, name)
+	}
 	if !found {
 		cachevalue.RecordPopulate(ctx, diagnostics.ResultNotFound)
 		return nil, false, nil
 	}
 	cachevalue.RecordPopulate(ctx, diagnostics.ResultSuccess)
-	stored, _ := c.values.LoadOrStore(name, value)
+	stored, _ := c.values.LoadOrStore(strings.ToLower(name), value)
 	return stored.(*hkdfguard.KeyTrackingValue), true, nil
 }
 
 // readValue is name's value from its trusted file, parsed and authenticated; found is false if the
 // file or folder doesn't exist, or the file is empty.
 func (c *Cache) readValue(ctx context.Context, name string) (*hkdfguard.KeyTrackingValue, bool, error) {
-	contents, err := securefile.ReadTrustedFile(ctx, filepath.Join(c.folderPath, name), c.trust, MaxFileLength)
+	file, err := c.fileFor(name)
+	if err != nil || file == "" {
+		return nil, false, err
+	}
+	contents, err := securefile.ReadTrustedFile(ctx, filepath.Join(c.folderPath, file), c.trust, MaxFileLength)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -225,6 +244,22 @@ func (c *Cache) readValue(ctx context.Context, name string) (*hkdfguard.KeyTrack
 		return nil, false, err
 	}
 	return &value, true, nil
+}
+
+// fileFor is the name, as the folder spells it, of the one entry whose name is name ignoring ASCII
+// case, and "" when there is none or no folder. It fails with ErrAmbiguousName when there is more
+// than one, as a filesystem that matches names exactly can hold. Only names are listed here; whether
+// the file is trusted is for the read to decide.
+func (c *Cache) fileFor(name string) (string, error) {
+	names, err := c.listing.names(c.folderPath)
+	if err != nil {
+		return "", err
+	}
+	entry := names[strings.ToLower(name)]
+	if entry.ambiguous {
+		return "", ErrAmbiguousName
+	}
+	return entry.name, nil
 }
 
 // isReservedDeviceName reports whether Windows reserves name for a device: its stem - what comes
